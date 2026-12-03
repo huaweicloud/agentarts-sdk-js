@@ -38,12 +38,12 @@ handler.run('0.0.0.0', 8080);
 
 ## 安装依赖
 
-每个示例的 `package.json` 都把 SDK 声明为 monorepo 依赖：
+示例源码使用 `agentarts-sdk` 作为本地导入名。使用工作区方式时，将示例的 SDK 依赖指向实际的工作区包：
 
 ```json
 {
   "dependencies": {
-    "agentarts-sdk": "workspace:*"
+    "agentarts-sdk": "workspace:@huaweicloud/agentarts-sdk@*"
   }
 }
 ```
@@ -64,9 +64,9 @@ cd examples/basic_agent
 pnpm install
 # 注意：file: 依赖读取打包产物，因此仍需先在仓库根执行 pnpm build
 
-# 方式 C：使用已发布版本（版本号与 packages/agentarts-sdk/package.json 一致）
+# 方式 C：使用已发布版本，通过 npm 别名保留示例使用的导入名
 cd examples/basic_agent
-pnpm add agentarts-sdk@^0.1.11
+pnpm add agentarts-sdk@npm:@huaweicloud/agentarts-sdk@0.0.7
 ```
 
 > `@langchain/langgraph` / `@langchain/core` 已在本仓库根 `devDependencies` 中；`@langchain/openai`
@@ -180,8 +180,8 @@ agentarts destroy
 > CMD ["npx", "tsx", "agent.ts"]
 > ```
 >
-> 注意：`"agentarts-sdk": "workspace:*"` 在镜像里无法安装，构建前请把依赖改成已发布版本
-> （`^0.1.11`）或 `file:` 指向已构建的本地包；`agentarts dev` 不受此限制。
+> 镜像内独立安装时，使用方式 C 的 npm 别名，例如
+> `"agentarts-sdk": "npm:@huaweicloud/agentarts-sdk@0.0.7"`。这样示例里的导入路径仍可解析。
 
 ## 环境变量总览
 

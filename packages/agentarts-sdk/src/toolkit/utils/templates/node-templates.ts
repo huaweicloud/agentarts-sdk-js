@@ -8,6 +8,8 @@
  * loader such as `tsx` or a compilation step.
  */
 
+import { SDK_DISTRIBUTION, SDK_VERSION } from '../../../version.js';
+
 export interface NodeTemplate {
   /** `agent.ts` content; `{{ name }}` is replaced with the project name. */
   agentTs: string;
@@ -47,7 +49,7 @@ const BASIC_AGENT = `/**
 
 import { pathToFileURL } from 'node:url';
 
-import { AgentArtsRuntimeApp, type RequestContext } from 'agentarts-sdk';
+import { AgentArtsRuntimeApp, type RequestContext } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 
 const app = new AgentArtsRuntimeApp();
 
@@ -87,7 +89,7 @@ const LANGCHAIN_AGENT = `/**
 
 import { pathToFileURL } from 'node:url';
 
-import { AgentArtsRuntimeApp, type RequestContext } from 'agentarts-sdk';
+import { AgentArtsRuntimeApp, type RequestContext } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 import { ChatOpenAI } from '@langchain/openai';
 import type { BaseMessage } from '@langchain/core/messages';
 import { HumanMessage, SystemMessage } from '@langchain/core/messages';
@@ -147,7 +149,7 @@ const LANGGRAPH_AGENT = `/**
 
 import { pathToFileURL } from 'node:url';
 
-import { AgentArtsRuntimeApp, type RequestContext } from 'agentarts-sdk';
+import { AgentArtsRuntimeApp, type RequestContext } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
 import { ChatOpenAI } from '@langchain/openai';
 import { HumanMessage, type BaseMessage } from '@langchain/core/messages';
@@ -209,7 +211,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 }
 `;
 
-const AGENTARTS_DEP = { 'agentarts-sdk': '^0.1.11' };
+const AGENTARTS_DEP = { [SDK_DISTRIBUTION]: SDK_VERSION };
 
 /** TypeScript templates by template type (mirrors `TEMPLATES` for Python). */
 export const NODE_TEMPLATES: Readonly<Record<string, NodeTemplate>> = {
