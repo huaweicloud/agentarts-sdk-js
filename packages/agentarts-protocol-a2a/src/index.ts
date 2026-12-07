@@ -618,7 +618,7 @@ export function createA2aAdapter(options: A2aAdapterOptions): RuntimeProtocol {
 }
 
 export { AgentCard } from '@a2a-js/sdk';
-export { createA2aService } from './service.js';
+export { createA2aService, mountA2aHttp } from './service.js';
 export type { A2aServiceOptions, A2aService } from './service.js';
 export type { A2aAgentContext, A2aAgentResult, A2aEngineOptions } from './engine.js';
 export { TaskState, Role, Task, Message, Artifact, Part } from '@a2a-js/sdk';

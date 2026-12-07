@@ -1,7 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
-import { createServer } from 'node:http';
 import { AgentArtsRuntimeApp, FileProtocolStorage, type ProtocolAuthenticator } from '@huaweicloud/agentarts-sdk/sdk/runtime';
-import { AgentCard, TaskState, createA2aService } from '@huaweicloud/agentarts-protocol-a2a';
+import { AgentCard, TaskState, mountA2aHttp } from '@huaweicloud/agentarts-protocol-a2a';
 import { createAguiAgent, EventType } from '@huaweicloud/agentarts-protocol-agui';
 
 const token = process.env.AGENTARTS_PROTOCOL_TOKEN;
@@ -20,7 +19,7 @@ const storage = new FileProtocolStorage(process.env.AGENTARTS_PROTOCOL_STORAGE_D
   ...(key ? { encryptionKey: Buffer.from(key, 'hex') } : {}),
 });
 const origins = process.env.AGENTARTS_PROTOCOL_ORIGINS?.split(',').filter(Boolean);
-app.use(createAguiAgent({ authenticate, storage, allowedOrigins: origins, execute(input, context) {
+app.use(createAguiAgent({ maxRequests: 32, authenticate, storage, allowedOrigins: origins, execute(input, context) {
   // Application code chooses which operations to expose. Never execute arbitrary client-supplied code.
   if (!context.checkpoint) {
     context.emit({ type: EventType.STATE_SNAPSHOT, snapshot: { stage: 'awaiting-approval' } });
@@ -32,9 +31,9 @@ app.use(createAguiAgent({ authenticate, storage, allowedOrigins: origins, execut
   context.emitText('Approved. The saved checkpoint and shared state survived the previous run.');
   return { result: { approved: true } };
 } }));
-const a2aPort = Number(process.env.A2A_PORT ?? 8001);
-const origin = process.env.AGENTARTS_PROTOCOL_PUBLIC_ORIGIN ?? `http://127.0.0.1:${a2aPort}`;
-const service = createA2aService({ runtime: app, authenticate, storage, allowedOrigins: origins,
+const port = Number(process.env.PORT ?? 8000);
+const origin = process.env.AGENTARTS_PROTOCOL_PUBLIC_ORIGIN ?? `http://127.0.0.1:${port}`;
+mountA2aHttp(app, { authenticate, storage, allowedOrigins: origins,
   agentCard: AgentCard.fromJSON({ name: 'Persistent AgentArts demo', version: '1.0', description: 'Local approval workflow',
     supportedInterfaces: [
       { url: origin + '/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0' },
@@ -49,11 +48,11 @@ const service = createA2aService({ runtime: app, authenticate, storage, allowedO
   },
 });
 const host = process.env.AGENTARTS_BIND_IP ?? '127.0.0.1';
-const aguiServer = app.run(host, Number(process.env.PORT ?? 8000));
-const a2aServer = createServer(service.http).listen(a2aPort, host);
+const server = app.run(host, port);
 const stop = async () => {
   await app.shutdown(); // Closes both protocol engines and waits for actual execution cleanup.
-  for (const server of [aguiServer, a2aServer]) { server.closeAllConnections(); server.close(); }
+  server.closeAllConnections();
+  server.close();
 };
 process.once('SIGINT', () => { void stop(); });
 process.once('SIGTERM', () => { void stop(); });

@@ -44,7 +44,7 @@ export function createAguiAdapter(options: AguiAdapterOptions): RuntimeProtocol 
       try {
         cors = protocolCors(request, origins, ['POST'], ['authorization', 'content-type']);
         if (request.method === 'OPTIONS') return new Response({ statusCode: 204, headers: cors });
-        const principal = await authenticateProtocol(request, options.authenticate);
+        const principal = await authenticateProtocol(request, options.authenticate, undefined, 'ag-ui');
         const raw = await request.json(options.maxBodyBytes, options.bodyTimeoutMs);
         const input = textInput(raw, (message) => host.logger.warn(message));
         requireIdentifier(input.threadId, 'threadId');

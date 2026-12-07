@@ -20,7 +20,11 @@
 
 ## 完整 API 的使用
 
-可运行示例：[protocol_agent/full.ts](../../../examples/protocol_agent/full.ts)，命令见该目录 README。它在 8000 提供 AG-UI，在 8001 提供 A2A JSON-RPC / REST，并将两者接入同一个 runtime 和本地存储。无需真实模型或云凭据。
+可运行示例：[protocol_agent/full.ts](../../../examples/protocol_agent/full.ts)，命令见该目录 README。它通过一次 `app.run()` 在 8000 同时提供 AG-UI、A2A Agent Card、JSON-RPC 和 REST，两者共用运行时和本地存储。
+
+使用 `app.registerProtocol(createAguiAgent(options))` 或 `mountA2aHttp(app, options)` 获取注销句柄。
+`await handle.dispose()` 先停止对应路由接收新请求，再等待该协议收尾。重新挂载时创建新实例。
+两者共用 `maxConcurrency`。设置 AG-UI 的 `maxRequests` 可启用独立 HTTP 请求额度，A2A HTTP 默认拥有独立的 64 个请求额度。同一个认证回调最多同时处理 64 次认证，挂载的 A2A HTTP 和 AG-UI 各最多占用其中 32 个。认证超时或请求中断后，额度会在回调实际结束时释放。无需真实模型或云凭据。
 
 ```ts
 import { AgentArtsRuntimeApp, FileProtocolStorage } from '@huaweicloud/agentarts-sdk/sdk/runtime';

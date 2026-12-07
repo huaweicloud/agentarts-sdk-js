@@ -27,6 +27,8 @@ export interface AguiAgentContext {
 }
 export interface AguiAgentResult { result?: unknown; outcome?: RunFinishedOutcome }
 export interface AguiAgentOptions {
+  /** Independent HTTP request limit, including open event streams. */
+  maxRequests?: number;
   authenticate: ProtocolAuthenticator;
   execute: (input: RunAgentInput, context: AguiAgentContext) => AguiAgentResult | void | Promise<AguiAgentResult | void>;
   storage?: ProtocolStorage;
@@ -65,6 +67,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
   if (typeof options.authenticate !== 'function' || typeof options.execute !== 'function') throw new TypeError('authenticate and execute are required');
   return {
     routes: [{ path, methods: ['POST', 'OPTIONS'] }],
+    maxRequests: options.maxRequests,
     async shutdown() {
       stopping = true;
       await Promise.all(claims);
@@ -77,7 +80,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
         cors = protocolCors(request, origins, ['POST'], ['authorization', 'content-type']);
         if (request.method === 'OPTIONS') return new Response({ statusCode: 204, headers: cors });
         if (stopping) throw new ProtocolHttpError(503, 'SHUTTING_DOWN', 'Agent is shutting down');
-        const principal = await authenticateProtocol(request, options.authenticate);
+        const principal = await authenticateProtocol(request, options.authenticate, undefined, 'ag-ui');
         const input = textInput(await request.json(options.maxBodyBytes, options.bodyTimeoutMs), message => host.logger.warn(message), true);
         requireIdentifier(input.threadId, 'threadId'); requireIdentifier(input.runId, 'runId');
         const scope = createHash('sha256').update(JSON.stringify([namespace, principal.tenantId, principal.subject])).digest('hex');

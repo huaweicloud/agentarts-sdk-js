@@ -49,7 +49,7 @@ pnpm --filter agentarts-protocol-example start:full
 Use Ctrl+C to stop the example and keep the same environment variables when restarting.
 In another PowerShell window, set the same token and use `Invoke-RestMethod` with a JSON body from `ConvertTo-Json` for A2A requests. Use `curl.exe -N` with a JSON file and `--data-binary '@request.json'` for AG-UI SSE.
 
-AG-UI listens on 8000; A2A JSON-RPC and REST on 8001. State is saved in `.agentarts-protocol` relative to the example working directory. Keep one process per storage directory. `PORT`, `A2A_PORT`, `AGENTARTS_PROTOCOL_STORAGE_DIR` and `AGENTARTS_PROTOCOL_PUBLIC_ORIGIN` override defaults. The static token maps to one local identity.
+AG-UI, A2A JSON-RPC and REST share port 8000. State is saved in `.agentarts-protocol` relative to the example working directory. Keep one process per storage directory. `PORT`, `AGENTARTS_PROTOCOL_STORAGE_DIR` and `AGENTARTS_PROTOCOL_PUBLIC_ORIGIN` override defaults. The static token maps to one local identity.
 
 First request pauses for approval:
 
@@ -66,11 +66,11 @@ curl -N http://127.0.0.1:8000/ag-ui \
   -H "Authorization: Bearer $AGENTARTS_PROTOCOL_TOKEN" -H 'Content-Type: application/json' \
   --data '{"threadId":"approval-demo","runId":"resume","messages":[],"resume":[{"interruptId":"approval","status":"resolved","payload":true}]}'
 
-curl http://127.0.0.1:8001/a2a \
+curl http://127.0.0.1:8000/a2a \
   -H "Authorization: Bearer $AGENTARTS_PROTOCOL_TOKEN" -H 'A2A-Version: 1.0' -H 'Content-Type: application/json' \
   --data '{"jsonrpc":"2.0","id":"first","method":"SendMessage","params":{"message":{"messageId":"first","role":"ROLE_USER","parts":[{"text":"start"}]}}}'
 ```
 
-The A2A response is INPUT_REQUIRED. Send another SendMessage with a fresh messageId, the returned taskId, and `parts: [{"text":"approve"}]`; the same task completes using its saved checkpoint. REST can perform the initial send at `POST http://127.0.0.1:8001/a2a/rest/message:send` with `{"message": ...}`. The full service also exports gRPC service definitions, signing hooks and opt-in push; see the SDK protocol guide for host/TLS and allowlist configuration.
+The A2A response is INPUT_REQUIRED. Send another SendMessage with a fresh messageId, the returned taskId, and `parts: [{"text":"approve"}]`; the same task completes using its saved checkpoint. REST can perform the initial send at `POST http://127.0.0.1:8000/a2a/rest/message:send` with `{"message": ...}`. The full service also exports gRPC service definitions, signing hooks and opt-in push; see the SDK protocol guide for host/TLS and allowlist configuration.
 
 These examples do not execute arbitrary client tools or download attachments. Full capability contracts, resource limits and remaining deployment acceptance are documented in `docs/cn/sdk_user_guide/runtime_protocols.md`.

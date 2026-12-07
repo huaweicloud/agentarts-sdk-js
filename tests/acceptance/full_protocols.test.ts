@@ -7,9 +7,9 @@ import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
-import { AgentArtsRuntimeApp, FileProtocolStorage, MemoryProtocolStorage, ProtocolEventJournal, type ProtocolStorage } from 'agentarts-sdk/sdk/runtime';
+import { AgentArtsRuntimeApp, authenticateProtocol, FileProtocolStorage, MemoryProtocolStorage, ProtocolEventJournal, type ProtocolStorage, type ProtocolAuthenticator } from 'agentarts-sdk/sdk/runtime';
 import { createAguiAgent, type AguiAgentOptions } from '../../packages/agentarts-protocol-agui/src/agent.js';
-import { createA2aService, type A2aServiceOptions } from '../../packages/agentarts-protocol-a2a/src/service.js';
+import { createA2aService, mountA2aHttp, type A2aServiceOptions } from '../../packages/agentarts-protocol-a2a/src/service.js';
 import { A2aPushDispatcher } from '../../packages/agentarts-protocol-a2a/src/push.js';
 const a2areq = createRequire(new URL('../../packages/agentarts-protocol-a2a/package.json', import.meta.url));
 const aguireq = createRequire(new URL('../../packages/agentarts-protocol-agui/package.json', import.meta.url));
@@ -49,18 +49,21 @@ async function a2aServer(execute: A2aServiceOptions['execute'], extra: Partial<A
   let listener: ReturnType<typeof createA2aService>['http'];
   const server = createServer((req, res) => listener(req, res)); server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const agentCard = sdk.AgentCard.fromJSON({ name: 'Full test', description: 'test', version: '1.0', supportedInterfaces: [
+  const agentCard = testCard(url, grpcUrl);
+  configureCard?.(agentCard);
+  const service = createA2aService({ runtime, agentCard, authenticate, execute, ...extra }); listener = service.http;
+  let closed = false;
+  const close = async () => { if (closed) return; closed = true; await service.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); };
+  cleanup.push(close); return { runtime, service, url, close };
+}
+function testCard(url: string, grpcUrl?: string) {
+  return sdk.AgentCard.fromJSON({ name: 'Full test', description: 'test', version: '1.0', supportedInterfaces: [
     { url: url + '/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0' },
     { url: url + '/a2a/rest', protocolBinding: 'HTTP+JSON', protocolVersion: '1.0' },
     ...(grpcUrl ? [{ url: grpcUrl, protocolBinding: 'GRPC', protocolVersion: '1.0' }] : []),
   ], defaultInputModes: ['text/plain', 'image/png', 'application/json', 'application/octet-stream'], defaultOutputModes: ['text/plain', 'application/json', 'application/pdf'],
     securitySchemes: { bearer: { httpAuthSecurityScheme: { scheme: 'bearer' } } }, securityRequirements: [{ schemes: { bearer: { list: [] } } }], skills: [],
   });
-  configureCard?.(agentCard);
-  const service = createA2aService({ runtime, agentCard, authenticate, execute, ...extra }); listener = service.http;
-  let closed = false;
-  const close = async () => { if (closed) return; closed = true; await service.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); };
-  cleanup.push(close); return { runtime, service, url, close };
 }
 function message(id = 'm', extra: Record<string, unknown> = {}) { return { messageId: id, role: 'ROLE_USER', parts: [{ text: 'hello' }], ...extra }; }
 
@@ -480,4 +483,201 @@ it('routing tenants are propagated consistently through JSON-RPC, REST and gRPC 
   const metadata = new grpc.Metadata(); metadata.set('authorization', 'Bearer alice'); metadata.set('a2a-version', '1.0');
   const viaGrpc: any = await new Promise((resolve, reject) => client.sendMessage(sdk.SendMessageRequest.fromJSON({ tenant: 'route', message: message('grpc-route') }), metadata, (error: Error | null, result: unknown) => error ? reject(error) : resolve(result)));
   expect(viaGrpc.payload.value.status.state).toBe(sdk.TaskState.TASK_STATE_COMPLETED);
+});
+
+it('mounts A2A HTTP alongside AG-UI, isolates request limits and disposes the A2A route group', async () => {
+  const app = new AgentArtsRuntimeApp({ maxConcurrency: 2, maxProtocolRequests: 1 });
+  const server = app.run('127.0.0.1', 0);
+  cleanup.push(async () => {
+    server.closeAllConnections();
+    await app.shutdown();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+  await once(server, 'listening');
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  let finishAgui!: () => void;
+  const aguiWait = new Promise<void>(resolve => { finishAgui = resolve; });
+  let finishA2a!: () => void;
+  const a2aWait = new Promise<void>(resolve => { finishA2a = resolve; });
+  const aguiRegistration = app.registerProtocol(createAguiAgent({
+    authenticate, maxRequests: 1,
+    async execute(_input, context) {
+      context.emitText('AG-UI working');
+      await aguiWait;
+      return { result: 'AG-UI complete' };
+    },
+  }));
+  const options: Omit<A2aServiceOptions, 'runtime'> = {
+    authenticate, agentCard: testCard(url), maxRequests: 1,
+    async execute(message, context) {
+      if (message.messageId === 'held') {
+        await Promise.race([a2aWait, new Promise<void>(resolve => {
+          if (context.signal.aborted) resolve();
+          else context.signal.addEventListener('abort', () => resolve(), { once: true });
+        })]);
+      }
+      return 'A2A complete';
+    },
+  };
+  const registration = mountA2aHttp(app, options);
+  const headers = { authorization: 'Bearer alice', 'a2a-version': '1.0' };
+  try {
+    const card = await json(await fetch(url + '/.well-known/agent-card.json', { headers }));
+    expect(card.supportedInterfaces.map((entry: { url: string }) => entry.url)).toEqual([url + '/a2a', url + '/a2a/rest']);
+    const sent = await json(await post(card.supportedInterfaces[0].url, rpc('SendMessage', { message: message() })));
+    const taskPath = card.supportedInterfaces[1].url + '/tasks/' + sent.result.task.id;
+    expect((await fetch(taskPath, { headers })).status).toBe(200);
+    expect((await post(taskPath + ':cancel', {})).status).not.toBe(404);
+    expect((await fetch(url + '/a2a/rest-other', { headers })).status).toBe(404);
+    expect(() => app.registerHttpProtocol({
+      routes: [{ path: '/free', methods: ['GET'] }, { path: '/a2a/rest/conflict', methods: ['GET'] }],
+      maxRequests: 1,
+      handleHttp() {},
+    })).toThrow(/Conflicting/);
+    expect((await fetch(url + '/free')).status).toBe(404);
+
+    const stream = await post(url + '/a2a/rest/message:stream', { message: message('held') });
+    expect(stream.headers.get('content-type')).toContain('text/event-stream');
+    expect((await post(url + '/a2a', rpc('ListTasks', {}))).status).toBe(503);
+
+    const ui = await post(url + '/ag-ui', input('held-agui'));
+    expect(ui.headers.get('content-type')).toContain('text/event-stream');
+    expect((await post(url + '/ag-ui', input('excess-agui'))).status).toBe(503);
+    expect(() => app.acquireSlot()).toThrow();
+    finishA2a();
+    expect(await frames(stream)).not.toHaveLength(0);
+    await vi.waitFor(async () => {
+      expect((await post(url + '/a2a', rpc('ListTasks', {}))).status).toBe(200);
+    });
+
+    await registration.dispose();
+    for (const path of ['/.well-known/agent-card.json', '/a2a', '/a2a/rest/tasks/old']) {
+      expect((await fetch(url + path, { headers })).status).toBe(404);
+    }
+    expect((await fetch(url + '/ping')).status).toBe(200);
+    mountA2aHttp(app, options);
+    await registration.dispose();
+    expect((await post(url + '/a2a', rpc('ListTasks', {}))).status).toBe(200);
+    finishAgui();
+    expect((await frames(ui)).at(-1)?.type).toBe(E.RUN_FINISHED);
+    await aguiRegistration.dispose();
+    expect((await post(url + '/ag-ui', input('removed'))).status).toBe(404);
+  } finally {
+    finishA2a();
+    finishAgui();
+  }
+});
+
+it('withdraws AG-UI while awaiting an open run and releases its shared execution slot', async () => {
+  const app = new AgentArtsRuntimeApp({ maxConcurrency: 1 });
+  const server = app.run('127.0.0.1', 0);
+  cleanup.push(async () => {
+    server.closeAllConnections();
+    await app.shutdown();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+  await once(server, 'listening');
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  let abortObserved!: () => void;
+  const aborted = new Promise<void>(resolve => { abortObserved = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const handle = app.registerProtocol(createAguiAgent({
+    authenticate,
+    async execute(_input, context) {
+      context.signal.addEventListener('abort', abortObserved, { once: true });
+      context.emitText('working');
+      await gate;
+    },
+  }));
+  try {
+    const stream = await post(url + '/ag-ui', input('disposing'));
+    expect(stream.status).toBe(200);
+    const disposal = handle.dispose();
+    expect(handle.dispose()).toBe(disposal);
+    await aborted;
+    expect((await post(url + '/ag-ui', input('new'))).status).toBe(404);
+    expect(() => app.acquireSlot()).toThrow();
+    expect(() => app.use(createAguiAgent({ authenticate, execute() {} }))).toThrow();
+    release();
+    await disposal;
+    expect((await frames(stream)).at(-1)).toMatchObject({ type: E.RUN_FINISHED, outcome: { type: 'cancelled' } });
+    app.acquireSlot().release();
+    app.use(createAguiAgent({ authenticate, execute() {} }));
+    await disposal;
+    expect((await frames(await post(url + '/ag-ui', input('replacement')))).at(-1)?.type).toBe(E.RUN_FINISHED);
+  } finally {
+    release();
+  }
+});
+
+it.each(['a2a', 'agui'] as const)('isolates shared authentication when %s saturates first', async first => {
+  const app = new AgentArtsRuntimeApp({ maxConcurrency: 1 });
+  const server = app.run('127.0.0.1', 0);
+  cleanup.push(async () => {
+    server.closeAllConnections();
+    await app.shutdown();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+  await once(server, 'listening');
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const blocked = { a2a: 0, agui: 0 };
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const shared: ProtocolAuthenticator = async request => {
+    const side = request.headers['x-test-slow-auth'];
+    if (side === 'a2a' || side === 'agui') {
+      blocked[side]++;
+      await gate;
+    }
+    return authenticate(request);
+  };
+  mountA2aHttp(app, { authenticate: shared, agentCard: testCard(url), execute: () => 'ok' });
+  app.use(createAguiAgent({ authenticate: shared, maxRequests: 64, execute() {} }));
+  const requests: Array<Promise<unknown>> = [];
+  const request = (side: 'a2a' | 'agui', index: number, slow = false, signal = AbortSignal.timeout(8000)) => {
+    const path = side === 'a2a' ? '/.well-known/agent-card.json' : '/ag-ui';
+    const headers = { authorization: 'Bearer alice', 'content-type': 'application/json',
+      ...(slow ? { 'x-test-slow-auth': side } : {}) };
+    return fetch(url + path, {
+      headers, signal,
+      ...(side === 'agui' ? { method: 'POST', body: JSON.stringify({
+        ...input(`auth-${index}`), threadId: `auth-${index}`,
+      }) } : {}),
+    });
+  };
+  const second = first === 'a2a' ? 'agui' : 'a2a';
+  const aborted = new AbortController();
+  try {
+    for (let index = 0; index < 32; index++) {
+      requests.push(request(first, index, true, index === 0 ? aborted.signal : undefined)
+        .then(response => response.text(), () => undefined));
+    }
+    await vi.waitFor(() => expect(blocked[first]).toBe(32), { timeout: 3000 });
+    aborted.abort();
+    const refused = await request(first, 100);
+    expect(refused.status).toBe(503);
+    expect(await refused.json()).toMatchObject({ error: 'AUTHENTICATION_CAPACITY' });
+
+    const otherProtocol = await request(second, 101);
+    expect(otherProtocol.status).toBe(200);
+    await otherProtocol.text();
+
+    for (let index = 0; index < 32; index++) {
+      requests.push(request(second, index + 200, true).then(response => response.text(), () => undefined));
+    }
+    await vi.waitFor(() => expect(blocked[second]).toBe(32), { timeout: 3000 });
+    await expect(authenticateProtocol({
+      method: 'GET', path: '/', headers: { authorization: 'Bearer alice' },
+      signal: AbortSignal.timeout(5000), async json() { return null; },
+    }, shared))
+      .rejects.toMatchObject({ code: 'AUTHENTICATION_CAPACITY' });
+    app.acquireSlot().release();
+  } finally {
+    release();
+    await Promise.all(requests);
+  }
+  const recovered = await request(first, 102);
+  expect(recovered.status).toBe(200);
+  await recovered.text();
 });

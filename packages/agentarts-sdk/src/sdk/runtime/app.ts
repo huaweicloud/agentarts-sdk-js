@@ -29,7 +29,7 @@ import type { RawData, WebSocket as WsWebSocket } from 'ws';
 
 import { AgentArtsRuntimeContext, RequestContext } from './context.js';
 import { ExecutionCoordinator, boundedInteger, type ExecutionLimits } from './execution.js';
-import { ProtocolHttpError, makeProtocolRequest, type RuntimeProtocol } from './protocol.js';
+import { ProtocolHttpError, makeProtocolRequest, type RuntimeProtocol, type RuntimeHttpProtocol, type ProtocolRegistration } from './protocol.js';
 import {
   ACCESS_TOKEN_HEADER,
   PingStatus,
@@ -823,6 +823,20 @@ function normalizeForJson(value: any, ancestors: Set<unknown>): any {
 // Application
 // ---------------------------------------------------------------------------
 
+interface MountedProtocol {
+  protocol: RuntimeProtocol | RuntimeHttpProtocol;
+  paths: readonly string[];
+  maxRequests?: number;
+  requests: Set<Promise<void>>;
+  disposal?: Promise<void>;
+}
+
+interface MountedProtocolRoute {
+  registration: MountedProtocol;
+  methods: readonly string[];
+  prefix: boolean;
+}
+
 /**
  * HTTP/WebSocket application hosting an agent entrypoint.
  *
@@ -877,7 +891,9 @@ export class AgentArtsRuntimeApp {
   private _nextTaskId = 1;
   private _activeInvocations = 0;
   readonly executions: ExecutionCoordinator;
-  private readonly _protocolRoutes = new Map<string, { protocol: RuntimeProtocol; methods: readonly string[] }>();
+  private readonly _protocolRoutes = new Map<string, MountedProtocolRoute>();
+  private readonly _protocolRegistrations = new Map<MountedProtocol["protocol"], MountedProtocol>();
+  private _protocolsStopping = false;
   private _protocolRequests = 0;
   private readonly _maxProtocolRequests: number;
   private readonly _protocolShutdownHooks = new Set<() => Promise<void>>();
@@ -931,20 +947,57 @@ export class AgentArtsRuntimeApp {
 
   /** Mount an optional protocol without importing its dependencies into the base SDK. */
   use(protocol: RuntimeProtocol): this {
-    if (!protocol || typeof protocol.handle !== 'function' || !protocol.routes.length) throw new TypeError('Invalid runtime protocol');
-    const paths = new Set<string>();
+    this.registerProtocol(protocol);
+    return this;
+  }
+
+  registerProtocol(protocol: RuntimeProtocol): ProtocolRegistration {
+    if (typeof protocol?.handle !== 'function') throw new TypeError('Invalid runtime protocol');
+    return this._registerProtocol(protocol);
+  }
+
+  registerHttpProtocol(protocol: RuntimeHttpProtocol): ProtocolRegistration {
+    if (typeof protocol?.handleHttp !== 'function') throw new TypeError('Invalid HTTP protocol');
+    boundedInteger(protocol.maxRequests, 'maxRequests');
+    return this._registerProtocol(protocol);
+  }
+
+  private _registerProtocol(protocol: MountedProtocol['protocol']): ProtocolRegistration {
+    if (this._protocolsStopping) throw new Error('Runtime protocols are shutting down');
+    if (!protocol.routes.length || this._protocolRegistrations.has(protocol)) throw new TypeError('Invalid or already registered runtime protocol');
+    const maxRequests = protocol.maxRequests === undefined ? undefined : boundedInteger(protocol.maxRequests, 'maxRequests');
+    const routes = new Map<string, Omit<MountedProtocolRoute, 'registration'>>();
     for (const route of protocol.routes) {
+      const prefix = 'handleHttp' in protocol && 'prefix' in route && route.prefix === true;
       if (!/^\/(?:[A-Za-z0-9_.~-]+\/)*[A-Za-z0-9_.~-]+$/.test(route.path) ||
           new URL(route.path, 'http://localhost').pathname !== route.path ||
-          ['/invocations', '/ping', '/ws'].includes(route.path) ||
-          this._protocolRoutes.has(route.path) || paths.has(route.path) || !route.methods.length ||
-          route.methods.some(method => !/^(GET|POST|DELETE|OPTIONS)$/.test(method))) {
+          ['/invocations', '/ping', '/ws'].some(path => route.path === path || (prefix && path.startsWith(route.path + '/'))) ||
+          !route.methods.length || route.methods.some(method => !/^(GET|POST|DELETE|OPTIONS)$/.test(method))) {
         throw new Error('Conflicting or invalid protocol route');
       }
-      paths.add(route.path);
+      for (const [path, other] of [...this._protocolRoutes, ...routes]) {
+        if (path === route.path || (prefix && path.startsWith(route.path + '/')) ||
+            (other.prefix && route.path.startsWith(path + '/'))) {
+          throw new Error('Conflicting or invalid protocol route');
+        }
+      }
+      routes.set(route.path, { prefix, methods: [...route.methods] });
     }
-    for (const route of protocol.routes) this._protocolRoutes.set(route.path, { protocol, methods: [...route.methods] });
-    return this;
+    const registration: MountedProtocol = { protocol, paths: [...routes.keys()], maxRequests, requests: new Set() };
+    this._protocolRegistrations.set(protocol, registration);
+    for (const [path, route] of routes) this._protocolRoutes.set(path, { ...route, registration });
+    return { dispose: () => this._disposeProtocol(registration) };
+  }
+
+  private _disposeProtocol(registration: MountedProtocol): Promise<void> {
+    // Setting disposal synchronously hides every route before running any hooks.
+    registration.disposal ??= Promise.resolve().then(async () => {
+      await registration.protocol.shutdown?.();
+      await Promise.all(registration.requests);
+      for (const path of registration.paths) this._protocolRoutes.delete(path);
+      this._protocolRegistrations.delete(registration.protocol);
+    });
+    return registration.disposal;
   }
 
   /**
@@ -1491,8 +1544,11 @@ export class AgentArtsRuntimeApp {
     req.once('aborted', cancel);
     res.once('close', cancel);
     try {
-      const mounted = this._protocolRoutes.get(pathname);
-      if (mounted) {
+      const mounted = this._protocolRoutes.get(pathname) ??
+        [...this._protocolRoutes].find(([path, route]) => route.prefix && pathname.startsWith(path + '/'))?.[1];
+      if (mounted && !mounted.registration.disposal) {
+        const registration = mounted.registration;
+        const isolated = registration.maxRequests !== undefined;
         // Aborted request bodies may emit a later ECONNRESET after a parser has
         // removed its listeners. Keep an observer until IncomingMessage closes.
         const observeRequestError = () => {};
@@ -1502,15 +1558,28 @@ export class AgentArtsRuntimeApp {
           await this._writeResponse(res, new JsonResponse({ statusCode: 405, content: { error: 'METHOD_NOT_ALLOWED' }, headers: { allow: mounted.methods.join(', ') } }));
           return;
         }
-        if (this._protocolRequests >= this._maxProtocolRequests) {
+        if (isolated ? registration.requests.size >= registration.maxRequests! : this._protocolRequests >= this._maxProtocolRequests) {
           await this._writeResponse(res, new JsonResponse({ statusCode: 503, content: { error: 'PROTOCOL_CAPACITY' }, headers: { connection: 'close' } }));
           return;
         }
-        this._protocolRequests++;
+        if (!isolated) this._protocolRequests++;
+        let complete!: () => void;
+        const done = new Promise<void>(resolve => { complete = resolve; });
+        registration.requests.add(done);
         try {
+          const protocol = registration.protocol;
+          if ('handleHttp' in protocol) {
+            const rawPath = req.url?.split('?', 1)[0];
+            if (rawPath !== pathname) {
+              await this._writeResponse(res, new JsonResponse({ statusCode: 400, content: { error: 'INVALID_PATH' } }));
+              return;
+            }
+            await this._dispatchProtocolHttp(protocol, req, res);
+            return;
+          }
           let response: Response;
           try {
-            response = await AgentArtsRuntimeContext.runInNewContext(() => mounted.protocol.handle(
+            response = await AgentArtsRuntimeContext.runInNewContext(() => protocol.handle(
               makeProtocolRequest(req, pathname, cancellation.signal), { executions: this.executions, logger: this.logger, acquireSlot: () => this.acquireSlot() },
             ));
           } catch (error) {
@@ -1521,7 +1590,11 @@ export class AgentArtsRuntimeApp {
           }
           if (!req.complete) response.headers.connection = 'close';
           await this._writeResponse(res, response);
-        } finally { this._protocolRequests--; }
+        } finally {
+          if (!isolated) this._protocolRequests--;
+          registration.requests.delete(done);
+          complete();
+        }
         return;
       }
       if (pathname === '/invocations') {
@@ -1588,6 +1661,24 @@ export class AgentArtsRuntimeApp {
     } finally {
       req.off('aborted', cancel);
       res.off('close', cancel);
+    }
+  }
+
+  private async _dispatchProtocolHttp(protocol: RuntimeHttpProtocol, req: IncomingMessage, res: ServerResponse): Promise<void> {
+    let finish!: () => void;
+    const finished = new Promise<void>(resolve => { finish = resolve; });
+    res.once('finish', finish);
+    res.once('close', finish);
+    try {
+      if (res.destroyed || res.writableFinished) return;
+      await AgentArtsRuntimeContext.runInNewContext(() => protocol.handleHttp(req, res));
+      await finished;
+    } catch {
+      if (res.headersSent) res.destroy();
+      else await this._writeResponse(res, new JsonResponse({ statusCode: 500, content: { error: 'INTERNAL_ERROR' } }));
+    } finally {
+      res.off('finish', finish);
+      res.off('close', finish);
     }
   }
 
@@ -1938,10 +2029,10 @@ export class AgentArtsRuntimeApp {
 
   /** Cancel mounted protocol executions and wait for their actual cleanup. */
   async shutdown(): Promise<void> {
-    const protocols = new Set([...this._protocolRoutes.values()].map(route => route.protocol));
+    this._protocolsStopping = true;
     const cleanup = [
       () => this.executions.shutdown(),
-      ...[...protocols].map(protocol => () => protocol.shutdown?.()),
+      ...[...this._protocolRegistrations.values()].map(registration => () => this._disposeProtocol(registration)),
       ...this._protocolShutdownHooks,
     ];
     const results = await Promise.allSettled(cleanup.map(async handler => handler()));
