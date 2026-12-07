@@ -7,7 +7,7 @@ import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
-import { AgentArtsRuntimeApp, authenticateProtocol, FileProtocolStorage, MemoryProtocolStorage, ProtocolEventJournal, type ProtocolStorage, type ProtocolAuthenticator } from 'agentarts-sdk/sdk/runtime';
+import { AgentArtsRuntimeApp, AgentArtsRuntimeContext, Response, authenticateProtocol, FileProtocolStorage, MemoryProtocolStorage, ProtocolEventJournal, type ProtocolStorage, type ProtocolAuthenticator } from 'agentarts-sdk/sdk/runtime';
 import { createAguiAgent, type AguiAgentOptions } from '../../packages/agentarts-protocol-agui/src/agent.js';
 import { createA2aService, mountA2aHttp, type A2aServiceOptions } from '../../packages/agentarts-protocol-a2a/src/service.js';
 import { A2aPushDispatcher } from '../../packages/agentarts-protocol-a2a/src/push.js';
@@ -611,7 +611,9 @@ it('withdraws AG-UI while awaiting an open run and releases its shared execution
   }
 });
 
-it.each(['a2a', 'agui'] as const)('isolates shared authentication when %s saturates first', async first => {
+it.each([
+  ['a2a', false], ['agui', false], ['a2a', true], ['agui', true],
+] as const)('isolates shared authentication when %s saturates first (standalone A2A: %s)', async (first, standalone) => {
   const app = new AgentArtsRuntimeApp({ maxConcurrency: 1 });
   const server = app.run('127.0.0.1', 0);
   cleanup.push(async () => {
@@ -632,14 +634,17 @@ it.each(['a2a', 'agui'] as const)('isolates shared authentication when %s satura
     }
     return authenticate(request);
   };
-  mountA2aHttp(app, { authenticate: shared, agentCard: testCard(url), execute: () => 'ok' });
+  const a2aUrl = standalone
+    ? (await a2aServer(() => 'ok', { authenticate: shared, runtime: app })).url
+    : url;
+  if (!standalone) mountA2aHttp(app, { authenticate: shared, agentCard: testCard(url), execute: () => 'ok' });
   app.use(createAguiAgent({ authenticate: shared, maxRequests: 64, execute() {} }));
   const requests: Array<Promise<unknown>> = [];
   const request = (side: 'a2a' | 'agui', index: number, slow = false, signal = AbortSignal.timeout(8000)) => {
     const path = side === 'a2a' ? '/.well-known/agent-card.json' : '/ag-ui';
     const headers = { authorization: 'Bearer alice', 'content-type': 'application/json',
       ...(slow ? { 'x-test-slow-auth': side } : {}) };
-    return fetch(url + path, {
+    return fetch((side === 'a2a' ? a2aUrl : url) + path, {
       headers, signal,
       ...(side === 'agui' ? { method: 'POST', body: JSON.stringify({
         ...input(`auth-${index}`), threadId: `auth-${index}`,
@@ -668,8 +673,7 @@ it.each(['a2a', 'agui'] as const)('isolates shared authentication when %s satura
     }
     await vi.waitFor(() => expect(blocked[second]).toBe(32), { timeout: 3000 });
     await expect(authenticateProtocol({
-      method: 'GET', path: '/', headers: { authorization: 'Bearer alice' },
-      signal: AbortSignal.timeout(5000), async json() { return null; },
+      headers: { authorization: 'Bearer alice' }, signal: AbortSignal.timeout(5000),
     }, shared))
       .rejects.toMatchObject({ code: 'AUTHENTICATION_CAPACITY' });
     app.acquireSlot().release();
@@ -680,4 +684,108 @@ it.each(['a2a', 'agui'] as const)('isolates shared authentication when %s satura
   const recovered = await request(first, 102);
   expect(recovered.status).toBe(200);
   await recovered.text();
+});
+
+it.each(['a2a-http', 'ag-ui'] as const)('preserves all 64 provider slots for %s and restores them after its peer is disposed', async protocol => {
+  const app = new AgentArtsRuntimeApp();
+  const peer = protocol === 'ag-ui' ? 'a2a-http' : 'ag-ui';
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const provider: ProtocolAuthenticator = async () => {
+    await gate;
+    return { tenantId: 'tenant', subject: 'test' };
+  };
+  const register = (kind: typeof protocol) => app.registerProtocol({
+    authentication: { authenticate: provider, protocol: kind },
+    routes: [{ path: '/' + kind, methods: ['GET'] }],
+    async handle() { return new Response(); },
+  });
+  register(protocol);
+  await register(peer).dispose();
+  const request = { headers: {}, signal: AbortSignal.timeout(5000) };
+  const admitted = Array.from({ length: 64 }, () => authenticateProtocol(request, provider, 5000, protocol));
+  try {
+    await expect(authenticateProtocol(request, provider, 5000, protocol))
+      .rejects.toMatchObject({ code: 'AUTHENTICATION_CAPACITY' });
+  } finally {
+    release();
+    expect(await Promise.all(admitted)).toHaveLength(64);
+    await app.shutdown();
+  }
+});
+
+it('reclaims every route and returns the original error when protocol shutdown fails', async () => {
+  const app = new AgentArtsRuntimeApp();
+  const server = app.run('127.0.0.1', 0);
+  cleanup.push(async () => {
+    server.closeAllConnections();
+    await app.shutdown();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+  await once(server, 'listening');
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const error = new Error('failed teardown');
+  const routes = ['/first', '/second'].map(path => ({ path, methods: ['GET'] }));
+  let entered!: () => void;
+  const handling = new Promise<void>(resolve => { entered = resolve; });
+  const handle = app.registerProtocol({
+    routes,
+    async handle(request) {
+      entered();
+      if (!request.signal.aborted) await once(request.signal, 'abort');
+      return new Response();
+    },
+    async shutdown() { throw error; },
+  });
+  const pending = fetch(url + '/first', { signal: AbortSignal.timeout(5000) }).catch(() => null);
+  await handling;
+  await expect(handle.dispose()).rejects.toBe(error);
+  expect(await pending).toBeNull();
+  for (const { path } of routes) expect((await fetch(url + path)).status).toBe(404);
+  app.registerProtocol({ routes, async handle() { return new Response(); } });
+  await expect(handle.dispose()).rejects.toBe(error);
+  expect((await fetch(url + '/first')).status).toBe(200);
+  expect((await fetch(url + '/ping')).status).toBe(200);
+});
+
+it.each([false, true])('propagates workload credentials in isolated HTTP contexts (standalone A2A: %s)', async standalone => {
+  const app = new AgentArtsRuntimeApp();
+  app.entrypoint(async () => AgentArtsRuntimeContext.getWorkloadAccessToken());
+  const server = app.run('127.0.0.1', 0);
+  cleanup.push(async () => {
+    server.closeAllConnections();
+    await app.shutdown();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+  await once(server, 'listening');
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const a2aTokens: Array<string | null> = [];
+  const aguiTokens: Array<string | null> = [];
+  const execute = async () => {
+    await Promise.resolve();
+    a2aTokens.push(AgentArtsRuntimeContext.getWorkloadAccessToken());
+    return 'ok';
+  };
+  const a2aUrl = standalone ? (await a2aServer(execute, { runtime: app })).url : url;
+  if (!standalone) mountA2aHttp(app, { authenticate, agentCard: testCard(url), execute });
+  app.use(createAguiAgent({ authenticate, async execute() {
+    await Promise.resolve();
+    aguiTokens.push(AgentArtsRuntimeContext.getWorkloadAccessToken());
+  } }));
+  const tokenHeader = 'X-HW-AgentGateway-Workload-Access-Token';
+  const [invocation, a2a, aguiResponse] = await Promise.all([
+    post(url + '/invocations', {}, 'alice', { [tokenHeader]: 'invoke-test-token' }).then(json),
+    post(a2aUrl + '/a2a', rpc('SendMessage', { message: message() }), 'alice', { [tokenHeader]: 'a2a-test-token' }).then(json),
+    post(url + '/ag-ui', input('wat'), 'alice', { [tokenHeader]: 'agui-test-token' }).then(frames),
+  ]);
+  expect(invocation).toBe('invoke-test-token');
+  expect(a2a.result).toBeDefined();
+  expect(aguiResponse.at(-1)?.type).toBe(E.RUN_FINISHED);
+  expect(a2aTokens).toEqual(['a2a-test-token']);
+  expect(aguiTokens).toEqual(['agui-test-token']);
+
+  await json(await post(a2aUrl + '/a2a', rpc('SendMessage', { message: message('no-wat') })));
+  await frames(await post(url + '/ag-ui', input('no-wat')));
+  expect(a2aTokens.at(-1)).toBeNull();
+  expect(aguiTokens.at(-1)).toBeNull();
 });

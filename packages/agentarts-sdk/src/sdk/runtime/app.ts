@@ -29,7 +29,7 @@ import type { RawData, WebSocket as WsWebSocket } from 'ws';
 
 import { AgentArtsRuntimeContext, RequestContext } from './context.js';
 import { ExecutionCoordinator, boundedInteger, type ExecutionLimits } from './execution.js';
-import { ProtocolHttpError, makeProtocolRequest, type RuntimeProtocol, type RuntimeHttpProtocol, type ProtocolRegistration } from './protocol.js';
+import { ProtocolHttpError, makeProtocolRequest, registerProtocolAuthentication, type RuntimeProtocol, type RuntimeHttpProtocol, type ProtocolRegistration } from './protocol.js';
 import {
   ACCESS_TOKEN_HEADER,
   PingStatus,
@@ -827,7 +827,8 @@ interface MountedProtocol {
   protocol: RuntimeProtocol | RuntimeHttpProtocol;
   paths: readonly string[];
   maxRequests?: number;
-  requests: Set<Promise<void>>;
+  requests: Map<Promise<void>, () => void>;
+  unregisterAuthentication?: () => void;
   disposal?: Promise<void>;
 }
 
@@ -983,7 +984,10 @@ export class AgentArtsRuntimeApp {
       }
       routes.set(route.path, { prefix, methods: [...route.methods] });
     }
-    const registration: MountedProtocol = { protocol, paths: [...routes.keys()], maxRequests, requests: new Set() };
+    const registration: MountedProtocol = {
+      protocol, paths: [...routes.keys()], maxRequests, requests: new Map(),
+      unregisterAuthentication: protocol.authentication && registerProtocolAuthentication(protocol.authentication),
+    };
     this._protocolRegistrations.set(protocol, registration);
     for (const [path, route] of routes) this._protocolRoutes.set(path, { ...route, registration });
     return { dispose: () => this._disposeProtocol(registration) };
@@ -992,10 +996,19 @@ export class AgentArtsRuntimeApp {
   private _disposeProtocol(registration: MountedProtocol): Promise<void> {
     // Setting disposal synchronously hides every route before running any hooks.
     registration.disposal ??= Promise.resolve().then(async () => {
-      await registration.protocol.shutdown?.();
-      await Promise.all(registration.requests);
-      for (const path of registration.paths) this._protocolRoutes.delete(path);
-      this._protocolRegistrations.delete(registration.protocol);
+      try {
+        await registration.protocol.shutdown?.();
+      } catch (error) {
+        // A failed shutdown hook may leave streams open. Disconnect only
+        // requests owned by this registration and still wait for cleanup.
+        for (const abort of registration.requests.values()) abort();
+        throw error;
+      } finally {
+        await Promise.all(registration.requests.keys());
+        for (const path of registration.paths) this._protocolRoutes.delete(path);
+        this._protocolRegistrations.delete(registration.protocol);
+        registration.unregisterAuthentication?.();
+      }
     });
     return registration.disposal;
   }
@@ -1122,6 +1135,14 @@ export class AgentArtsRuntimeApp {
       requestId,
       request,
       signal: request.signal,
+    });
+  }
+
+  /** Run a transport handler and its asynchronous work in an isolated request context. */
+  runWithRequestContext<T>(request: HttpRequestLike, handle: () => Promise<T> | T): Promise<T> {
+    return AgentArtsRuntimeContext.runInNewContext(() => {
+      this._buildRequestContext(request);
+      return handle();
     });
   }
 
@@ -1565,7 +1586,7 @@ export class AgentArtsRuntimeApp {
         if (!isolated) this._protocolRequests++;
         let complete!: () => void;
         const done = new Promise<void>(resolve => { complete = resolve; });
-        registration.requests.add(done);
+        registration.requests.set(done, () => { cancellation.abort(); res.destroy(); });
         try {
           const protocol = registration.protocol;
           if ('handleHttp' in protocol) {
@@ -1577,19 +1598,22 @@ export class AgentArtsRuntimeApp {
             await this._dispatchProtocolHttp(protocol, req, res);
             return;
           }
-          let response: Response;
-          try {
-            response = await AgentArtsRuntimeContext.runInNewContext(() => protocol.handle(
-              makeProtocolRequest(req, pathname, cancellation.signal), { executions: this.executions, logger: this.logger, acquireSlot: () => this.acquireSlot() },
-            ));
-          } catch (error) {
-            // Never reflect provider/SDK exception messages or stack traces.
-            const known = error instanceof ProtocolHttpError;
-            response = new JsonResponse({ statusCode: known ? error.status : 500,
-              content: { error: known ? error.code : 'INTERNAL_ERROR' }, headers: { ...(known ? error.headers : {}), connection: 'close' } });
-          }
-          if (!req.complete) response.headers.connection = 'close';
-          await this._writeResponse(res, response);
+          const request = makeProtocolRequest(req, pathname, cancellation.signal);
+          await this.runWithRequestContext(request, async () => {
+            let response: Response;
+            try {
+              response = await protocol.handle(request, {
+                executions: this.executions, logger: this.logger, acquireSlot: () => this.acquireSlot(),
+              });
+            } catch (error) {
+              // Never reflect provider/SDK exception messages or stack traces.
+              const known = error instanceof ProtocolHttpError;
+              response = new JsonResponse({ statusCode: known ? error.status : 500,
+                content: { error: known ? error.code : 'INTERNAL_ERROR' }, headers: { ...(known ? error.headers : {}), connection: 'close' } });
+            }
+            if (!req.complete) response.headers.connection = 'close';
+            await this._writeResponse(res, response);
+          });
         } finally {
           if (!isolated) this._protocolRequests--;
           registration.requests.delete(done);
@@ -1671,7 +1695,7 @@ export class AgentArtsRuntimeApp {
     res.once('close', finish);
     try {
       if (res.destroyed || res.writableFinished) return;
-      await AgentArtsRuntimeContext.runInNewContext(() => protocol.handleHttp(req, res));
+      await this.runWithRequestContext(req, () => protocol.handleHttp(req, res));
       await finished;
     } catch {
       if (res.headersSent) res.destroy();

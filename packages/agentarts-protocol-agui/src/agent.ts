@@ -67,6 +67,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
   if (typeof options.authenticate !== 'function' || typeof options.execute !== 'function') throw new TypeError('authenticate and execute are required');
   return {
     routes: [{ path, methods: ['POST', 'OPTIONS'] }],
+    authentication: { authenticate: options.authenticate, protocol: 'ag-ui' },
     maxRequests: options.maxRequests,
     async shutdown() {
       stopping = true;

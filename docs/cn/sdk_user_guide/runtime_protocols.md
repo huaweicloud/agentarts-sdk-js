@@ -24,7 +24,7 @@
 
 使用 `app.registerProtocol(createAguiAgent(options))` 或 `mountA2aHttp(app, options)` 获取注销句柄。
 `await handle.dispose()` 先停止对应路由接收新请求，再等待该协议收尾。重新挂载时创建新实例。
-两者共用 `maxConcurrency`。设置 AG-UI 的 `maxRequests` 可启用独立 HTTP 请求额度，A2A HTTP 默认拥有独立的 64 个请求额度。同一个认证回调最多同时处理 64 次认证，挂载的 A2A HTTP 和 AG-UI 各最多占用其中 32 个。认证超时或请求中断后，额度会在回调实际结束时释放。无需真实模型或云凭据。
+两者共用 `maxConcurrency`。设置 AG-UI 的 `maxRequests` 可启用独立 HTTP 请求额度，A2A HTTP 默认拥有独立的 64 个请求额度。同一个认证回调最多同时处理 64 次认证。当 A2A 与 AG-UI 同时注册并共用这个回调时，各最多占用其中 32 个。只有一类协议使用该回调时，可以使用完整的 64 个名额。A2A 独立服务在同一进程中参与相同的额度分配。认证超时或请求中断后，额度会在回调实际结束时释放。无需真实模型或云凭据。
 
 ```ts
 import { AgentArtsRuntimeApp, FileProtocolStorage } from '@huaweicloud/agentarts-sdk/sdk/runtime';

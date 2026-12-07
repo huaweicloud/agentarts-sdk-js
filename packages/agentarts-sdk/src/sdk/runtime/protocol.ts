@@ -38,6 +38,7 @@ export interface ProtocolRoute {
 }
 
 export interface RuntimeProtocol {
+  readonly authentication?: ProtocolAuthentication;
   readonly routes: readonly ProtocolRoute[];
   /** Use a per-registration HTTP limit instead of the runtime default pool. */
   readonly maxRequests?: number;
@@ -47,6 +48,7 @@ export interface RuntimeProtocol {
 
 /** A native HTTP handler owns the body and response for its registered paths. */
 export interface RuntimeHttpProtocol {
+  readonly authentication?: ProtocolAuthentication;
   readonly routes: ReadonlyArray<ProtocolRoute & { readonly prefix?: boolean }>;
   readonly maxRequests: number;
   handleHttp(request: IncomingMessage, response: ServerResponse): void | Promise<void>;
@@ -68,9 +70,30 @@ const authentications = new WeakMap<ProtocolAuthenticator, {
 export type ProtocolAuthenticator = (
   request: Pick<ProtocolRequest, 'headers' | 'signal'>,
 ) => ExecutionPrincipal | null | Promise<ExecutionPrincipal | null>;
+export interface ProtocolAuthentication {
+  readonly authenticate: ProtocolAuthenticator;
+  readonly protocol: HttpAuthenticationProtocol;
+}
+
+const registeredAuthenticators = new WeakMap<ProtocolAuthenticator, { 'a2a-http': number; 'ag-ui': number }>();
+
+/** Reserve provider capacity when both protocol families are registered. */
+export function registerProtocolAuthentication({ authenticate, protocol }: ProtocolAuthentication): () => void {
+  const registered = registeredAuthenticators.get(authenticate) ?? { 'a2a-http': 0, 'ag-ui': 0 };
+  registered[protocol]++;
+  registeredAuthenticators.set(authenticate, registered);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    registered[protocol]--;
+    if (!registered['a2a-http'] && !registered['ag-ui']) registeredAuthenticators.delete(authenticate);
+  };
+}
+
 /** Auth providers verify credentials; identity is never inferred from JSON or tenant query fields. */
 export async function authenticateProtocol(
-  request: ProtocolRequest,
+  request: Pick<ProtocolRequest, 'headers' | 'signal'>,
   authenticate: ProtocolAuthenticator,
   timeoutMs = 5000,
   protocol?: HttpAuthenticationProtocol,
@@ -79,8 +102,10 @@ export async function authenticateProtocol(
   if (request.signal.aborted)
     throw new ProtocolHttpError(408, 'REQUEST_ABORTED', 'Request aborted');
   const pending = authentications.get(authenticate) ?? { total: 0, 'a2a-http': 0, 'ag-ui': 0 };
+  const registered = registeredAuthenticators.get(authenticate);
+  const shared = registered && registered['a2a-http'] > 0 && registered['ag-ui'] > 0;
   if (pending.total >= MAX_PROVIDER_AUTHENTICATIONS ||
-      (protocol !== undefined && pending[protocol] >= MAX_HTTP_PROTOCOL_AUTHENTICATIONS))
+      (shared && protocol !== undefined && pending[protocol] >= MAX_HTTP_PROTOCOL_AUTHENTICATIONS))
     throw new ProtocolHttpError(503, 'AUTHENTICATION_CAPACITY', 'Authentication capacity reached');
   const controller = new AbortController();
   const abort = () => controller.abort();

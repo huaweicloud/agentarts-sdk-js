@@ -162,6 +162,7 @@ export function createA2aAdapter(options: A2aAdapterOptions): RuntimeProtocol {
     }
   }
   return {
+    authentication: { authenticate: options.authenticate, protocol: 'a2a-http' },
     routes: [
       { path, methods: ['POST', 'OPTIONS'] },
       { path: cardPath, methods: ['GET', 'OPTIONS'] },
@@ -178,13 +179,13 @@ export function createA2aAdapter(options: A2aAdapterOptions): RuntimeProtocol {
         );
         if (request.method === 'OPTIONS') return new Response({ statusCode: 204, headers: cors });
         if (request.path === cardPath) {
-          if (!options.publicAgentCard) await authenticateProtocol(request, options.authenticate);
+          if (!options.publicAgentCard) await authenticateProtocol(request, options.authenticate, undefined, 'a2a-http');
           return new JsonResponse({
             content: AgentCard.toJSON(card),
             headers: { ...cors, 'cache-control': 'no-store', 'a2a-version': '1.0' },
           });
         }
-        const principal = await authenticateProtocol(request, options.authenticate);
+        const principal = await authenticateProtocol(request, options.authenticate, undefined, 'a2a-http');
         const body = await request.json(options.maxBodyBytes, options.bodyTimeoutMs);
         if (!body || typeof body !== 'object' || Array.isArray(body))
           throw new ProtocolHttpError(400, 'INVALID_REQUEST', 'Invalid JSON-RPC request');
