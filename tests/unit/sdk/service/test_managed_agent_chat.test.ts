@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { APIException, RuntimeClient, SignMode } from '@huaweicloud/agentarts-sdk/sdk/service';
+import type { ManagedAgentPlaygroundRequest } from '@huaweicloud/agentarts-sdk/sdk/service';
 
 const endpoint = 'https://runtime.example.test';
 const runtime = 'managed-demo';
@@ -16,6 +17,19 @@ function serve(response: Response) {
 
 function sse(text: string): Response {
   return new Response(text, { headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } });
+}
+
+function signedClient(): RuntimeClient {
+  vi.stubEnv('HUAWEICLOUD_SDK_AK', 'example-ak');
+  vi.stubEnv('HUAWEICLOUD_SDK_SK', 'example-sk');
+  vi.stubEnv('HUAWEICLOUD_SDK_PROJECT_ID', 'example-project');
+  vi.stubEnv('HUAWEICLOUD_SDK_IDP_ID', undefined);
+  vi.stubEnv('HUAWEICLOUD_SDK_SECURITY_TOKEN', 'example-session-token');
+  return new RuntimeClient({
+    dataEndpoint: endpoint,
+    signMode: SignMode.V11_HMAC_SHA256,
+    regionId: 'cn-southwest-2',
+  });
 }
 
 async function collect<T>(events: AsyncIterable<T>): Promise<T[]> {
@@ -82,6 +96,35 @@ describe('Managed Agent dialogue', () => {
     ]);
   });
 
+  it('sends Playground configuration as supplied and streams chat events with the turn timeout', async () => {
+    const fetch = serve(sse('id: turn-1\nevent: chat.delta\ndata: {"content":"hello"}\n\n'));
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    const body: ManagedAgentPlaygroundRequest = {
+      query: 'review',
+      project_dir: '/workspace',
+      system_prompt: 'Review the files',
+      model: [{ provider_id: '129ece10-c671-40c1-96f3-460c993e38ea' }],
+      allowed_tools: ['read_file'],
+      skills: [{ skill_name: 'review', version: 2 }],
+      tools: { mcp: [{ id: '8a68d64e-676d-4771-989f-f9b7773b71f8' }] },
+      memory: { id: '076d61c4-a213-4f1f-9da0-e80ab1639a2d' },
+    };
+    const events = await client.invokeChatPlayground(runtime, session, body, { userId: 'tester' });
+    const [url, init] = fetch.mock.calls[0]!;
+    expect(String(url)).toBe(`${chatUrl}/playground`);
+    expect(init?.method).toBe('POST');
+    expect(JSON.parse(String(init?.body))).toEqual(body);
+    const headers = new Headers(init?.headers);
+    expect(headers.get('accept')).toBe('text/event-stream');
+    expect(headers.get('authorization')).toBe('Bearer client-token');
+    expect(headers.get('x-hw-agentarts-session-id')).toBe(session);
+    expect(headers.get('x-hw-agentgateway-user-id')).toBe('tester');
+    expect(timeout).toHaveBeenCalledWith(900_000);
+    expect(await collect(events)).toEqual([
+      { id: 'turn-1', event: 'chat.delta', data: { content: 'hello' } },
+    ]);
+  });
+
   it('resumes a question through completions and preserves an in-band chat error', async () => {
     const fetch = serve(sse('id: req-2\nevent: chat.error\ndata: {"error":"runtime error"}\n\n'));
     const body = {
@@ -100,24 +143,71 @@ describe('Managed Agent dialogue', () => {
     ]);
   });
 
-  it('delivers an event while the response is open and cancels the reader on early exit', async () => {
-    const cancel = vi.fn();
-    const wire = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(
-          new TextEncoder().encode('event: chat.delta\ndata: {"content":"first"}\n\n'),
-        );
-      },
-      cancel,
-    });
-    serve(new Response(wire, { headers: { 'Content-Type': 'text/event-stream' } }));
-    const events = await client.invokeChat(runtime, session, { query: 'test' });
-    for await (const event of events) {
-      expect(event.event).toBe('chat.delta');
-      break;
-    }
-    expect(cancel).toHaveBeenCalledTimes(1);
+  it('snapshots the Playground wire body before asynchronous V11 signing', async () => {
+    const signed = signedClient();
+    const fetch = serve(sse('event: chat.delta\ndata: {"content":"ready"}\n\n'));
+    const body = {
+      query: 'test',
+      model: [{ provider_id: 'original' }],
+      tools: { mcp: [{ name: 'original' }] },
+      skills: [{ skill_name: 'original' }],
+      allowed_tools: ['read_file'],
+      memory: { api_key: 'original-key' },
+    };
+    const expected = JSON.stringify(body);
+    const call = signed.invokeChatPlayground(runtime, session, body);
+    expect(fetch).not.toHaveBeenCalled();
+    body.query = 'later';
+    body.model[0]!.provider_id = 'later';
+    body.tools.mcp[0]!.name = 'later';
+    body.skills.length = 0;
+    body.allowed_tools.push('write_file');
+    body.memory.api_key = 'later-key';
+    expect(await collect(await call)).toEqual([
+      { event: 'chat.delta', data: { content: 'ready' } },
+    ]);
+    const [, init] = fetch.mock.calls[0]!;
+    expect(init?.body).toBe(expected);
+    const headers = new Headers(init?.headers);
+    expect(headers.get('content-type')).toBe('application/json');
+    expect(headers.get('authorization')).toMatch(/^V11-HMAC-SHA256 Credential=example-ak\//);
   });
+
+  it.each([{ memory: ['id'] }, { memory: 'str' }, { memory: 42 }])(
+    'preserves the JSON type of a JavaScript memory value $memory',
+    async (body) => {
+      const fetch = serve(sse(''));
+      // @ts-expect-error JavaScript callers can supply values outside the public schema.
+      const events = await client.invokeChatPlayground(runtime, session, {
+        query: 'test',
+        ...body,
+      });
+      expect(await collect(events)).toEqual([]);
+      expect(JSON.parse(String(fetch.mock.calls[0]![1]?.body)).memory).toEqual(body.memory);
+    },
+  );
+
+  it.each(['invokeChat', 'invokeChatPlayground'] as const)(
+    '%s cancels its SSE reader',
+    async (invoke) => {
+      const cancel = vi.fn();
+      const wire = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode('event: chat.delta\ndata: {"content":"first"}\n\n'),
+          );
+        },
+        cancel,
+      });
+      serve(new Response(wire, { headers: { 'Content-Type': 'text/event-stream' } }));
+      const events = await client[invoke](runtime, session, { query: 'test' });
+      for await (const event of events) {
+        expect(event.event).toBe('chat.delta');
+        break;
+      }
+      expect(cancel).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it.each(['cancel', 'supplement', 'pause', 'resume'] as const)(
     'sends interrupt intent %s and returns the result',
@@ -175,16 +265,7 @@ describe('Managed Agent dialogue', () => {
   });
 
   it('requests a history page with signed IAM headers and preserves the completion marker', async () => {
-    vi.stubEnv('HUAWEICLOUD_SDK_AK', 'example-ak');
-    vi.stubEnv('HUAWEICLOUD_SDK_SK', 'example-sk');
-    vi.stubEnv('HUAWEICLOUD_SDK_PROJECT_ID', 'example-project');
-    vi.stubEnv('HUAWEICLOUD_SDK_IDP_ID', undefined);
-    vi.stubEnv('HUAWEICLOUD_SDK_SECURITY_TOKEN', 'example-session-token');
-    const signed = new RuntimeClient({
-      dataEndpoint: endpoint,
-      signMode: SignMode.V11_HMAC_SHA256,
-      regionId: 'cn-southwest-2',
-    });
+    const signed = signedClient();
     const message = { message: { role: 'user', content: 'test' }, page_idx: 2, total_pages: 2 };
     const done = { status: 'done', page_idx: 2, total_pages: 2 };
     const fetch = serve(
@@ -251,4 +332,62 @@ describe('Managed Agent dialogue', () => {
     }
     expect(fetch).not.toHaveBeenCalled();
   });
+
+  it('requires a Playground query before sending the request', async () => {
+    const fetch = serve(sse(''));
+    // JavaScript callers can supply a body without the required query.
+    // @ts-expect-error The public wire type also requires query.
+    await expect(client.invokeChatPlayground(runtime, session, {})).rejects.toThrow(/query/);
+    for (const json of [undefined, null, { query: 42 }]) {
+      const body = { query: 'local', toJSON: () => json };
+      await expect(client.invokeChatPlayground(runtime, session, body)).rejects.toThrow(/query/);
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('redacts the serialized Playground key when a toJSON hook changes the wire value', async () => {
+    const signed = signedClient();
+    const key = 'sk-' + 'e'.repeat(32);
+    let currentKey = key;
+    const toJSON = vi.fn(() => ({ api_key: currentKey }));
+    const query = vi.fn(() => 'test');
+    const body = {
+      get query() {
+        return query();
+      },
+      memory: { api_key: 'local-placeholder', toJSON },
+    };
+    const fetch = serve(Response.json({ message: `Rejected ${key}.` }, { status: 400 }));
+    const call = signed.invokeChatPlayground(runtime, session, body);
+    currentKey = 'later-key';
+    await expect(call).rejects.toMatchObject({ statusCode: 400, errorMsg: 'Rejected [REDACTED].' });
+    expect(JSON.parse(String(fetch.mock.calls[0]![1]?.body))).toEqual({
+      query: 'test',
+      memory: { api_key: key },
+    });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(toJSON).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['json', 'text'] as const)(
+    'redacts the Playground memory key from upstream %s errors',
+    async (format) => {
+      const key = 'sk-' + 'c'.repeat(32);
+      const body = { query: 'test', memory: { api_key: key } };
+      const message = `Rejected ${key}. Retry without ${key}.`;
+      serve(
+        format === 'json'
+          ? Response.json({ code: `INVALID_${key}`, message }, { status: 400 })
+          : new Response(message, { status: 400 }),
+      );
+      const call = client.invokeChatPlayground(runtime, session, body);
+      body.memory.api_key = 'sk-' + 'd'.repeat(32);
+      await expect(call).rejects.toMatchObject({
+        statusCode: 400,
+        errorCode: format === 'json' ? 'INVALID_[REDACTED]' : '400',
+        errorMsg: 'Rejected [REDACTED]. Retry without [REDACTED].',
+      });
+      await expect(call).rejects.not.toThrow(key);
+    },
+  );
 });

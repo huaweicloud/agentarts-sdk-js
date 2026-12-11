@@ -4,6 +4,7 @@ import type {
   ManagedAgentHistoryMessage,
   ManagedAgentInterruptIntent,
   ManagedAgentInterruptResponse,
+  ManagedAgentPlaygroundRequest,
   ManagedAgentResumeChatRequest,
   ManagedAgentStartChatRequest,
 } from '@huaweicloud/agentarts-sdk/sdk/service';
@@ -57,6 +58,11 @@ export interface ManagedChatResumedStream {
 export interface ManagedChatCallbacks {
   startChat(
     body: ManagedAgentStartChatRequest,
+    ctx: ManagedChatContext,
+  ): Awaitable<ChatStream | ManagedChatExecution>;
+  /** Mounts POST /v1/chat/playground. Configuration applies only to this debug turn. */
+  startPlayground?(
+    body: ManagedAgentPlaygroundRequest,
     ctx: ManagedChatContext,
   ): Awaitable<ChatStream | ManagedChatExecution>;
   answerQuestion(

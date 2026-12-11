@@ -31,8 +31,27 @@ async function* sseLines(
   yield '';
 }
 
+// Gateways can include structured diagnostics alongside the chat.error message.
+function redactDiagnostic(value: unknown, key: string): unknown {
+  if (typeof value === 'string') return value.replaceAll(key, '[REDACTED]');
+  if (Array.isArray(value)) return value.map((item) => redactDiagnostic(item, key));
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([name, item]) => [
+        name.replaceAll(key, '[REDACTED]'),
+        redactDiagnostic(item, key),
+      ]),
+    );
+  }
+  return value;
+}
+
 /** Decode the named JSON events emitted by both chat and history endpoints. */
-async function* readFrames<T>(result: RequestResult, signal: AbortSignal): AsyncGenerator<T> {
+async function* readFrames<T>(
+  result: RequestResult,
+  signal: AbortSignal,
+  memoryKey?: string,
+): AsyncGenerator<T> {
   let event = '';
   let id: string | undefined;
   let data: string[] = [];
@@ -50,7 +69,8 @@ async function* readFrames<T>(result: RequestResult, signal: AbortSignal): Async
         yield {
           ...(id === undefined ? {} : { id }),
           event: event || 'message',
-          data: payload,
+          data:
+            event === 'chat.error' && memoryKey ? redactDiagnostic(payload, memoryKey) : payload,
         } as T;
       }
       event = '';
@@ -68,13 +88,16 @@ async function* readFrames<T>(result: RequestResult, signal: AbortSignal): Async
   }
 }
 
-export function parseManagedAgentStream<T>(result: RequestResult): AsyncGenerator<T> {
+export function parseManagedAgentStream<T>(
+  result: RequestResult,
+  memoryKey?: string,
+): AsyncGenerator<T> {
   const controller = new AbortController();
   let started = false;
   async function* read(): AsyncGenerator<T> {
     started = true;
     try {
-      yield* readFrames<T>(result, controller.signal);
+      yield* readFrames<T>(result, controller.signal, memoryKey);
     } finally {
       result.close();
     }

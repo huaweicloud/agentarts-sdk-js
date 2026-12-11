@@ -28,6 +28,33 @@ function streamResult(text: string, onCancel?: () => void): RequestResult {
 }
 
 describe('parseManagedAgentStream', () => {
+  it('redacts the request key in Playground error diagnostics and preserves frame metadata', async () => {
+    const key = 'sk-' + 'a'.repeat(32);
+    const data = {
+      session_id: 'session',
+      request_id: 'turn',
+      event_type: 'chat.error',
+      error: `memory rejected ${key} (${key})`,
+      details: [{ message: key }],
+    };
+    // The gateway can escape characters when serializing its error payload.
+    const json = JSON.stringify(data).replaceAll(key, '\\u0073' + key.slice(1));
+    const stream = parseManagedAgentStream(
+      streamResult(`id: turn\nevent: chat.error\ndata: ${json}\n\n`),
+      key,
+    );
+    expect((await stream.next()).value).toEqual({
+      id: 'turn',
+      event: 'chat.error',
+      data: {
+        ...data,
+        error: 'memory rejected [REDACTED] ([REDACTED])',
+        details: [{ message: '[REDACTED]' }],
+      },
+    });
+    await stream.return(undefined);
+  });
+
   it.each(['return', 'throw'] as const)(
     'cancels an unread response on iterator.%s()',
     async (action) => {

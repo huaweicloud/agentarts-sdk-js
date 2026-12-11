@@ -24,6 +24,7 @@ import {
   parseChatRequest,
   parseInterruptRequest,
   parsePageIndex,
+  parsePlaygroundRequest,
   validateChatEvent,
   validateHistoryPage,
   validateInterruptResponse,
@@ -38,7 +39,7 @@ export interface ManagedChatHttpOptions extends ManagedChatCallbacks {
   heartbeatMs?: number;
 }
 
-type Route = 'completions' | 'interrupt' | 'history';
+type Route = 'completions' | 'interrupt' | 'history' | 'playground';
 type Frame = { id?: string; event: string; data: unknown };
 
 function sendJson(res: ServerResponse, status: number, value: unknown): void {
@@ -47,10 +48,15 @@ function sendJson(res: ServerResponse, status: number, value: unknown): void {
   res.end(body);
 }
 
-function writeFrame(res: ServerResponse, frame: Frame): boolean {
+function writeFrame(res: ServerResponse, frame: Frame, memoryKey?: string): boolean {
+  let data = JSON.stringify(frame.data);
+  if (memoryKey && frame.event === 'chat.error') {
+    // Playground validation restricts keys to JSON-safe ASCII. Include adapter extension fields.
+    data = data.replaceAll(memoryKey, '[REDACTED]');
+  }
   const text =
     (frame.id === undefined ? '' : `id: ${frame.id}\n`) +
-    `event: ${frame.event}\ndata: ${JSON.stringify(frame.data)}\n\n`;
+    `event: ${frame.event}\ndata: ${data}\n\n`;
   if (!res.headersSent) {
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
@@ -60,9 +66,14 @@ function writeFrame(res: ServerResponse, frame: Frame): boolean {
   return res.write(text);
 }
 
-async function sendFrame(res: ServerResponse, frame: Frame, signal: AbortSignal): Promise<void> {
+async function sendFrame(
+  res: ServerResponse,
+  frame: Frame,
+  signal: AbortSignal,
+  memoryKey?: string,
+): Promise<void> {
   signal.throwIfAborted();
-  if (!writeFrame(res, frame)) await once(res, 'drain', { signal });
+  if (!writeFrame(res, frame, memoryKey)) await once(res, 'drain', { signal });
 }
 
 /** Stop waiting for a callback on disconnect even if its data source ignores cancellation. */
@@ -104,6 +115,7 @@ async function serveChat(
   lease: SlotLease | undefined,
   heartbeatMs: number,
   lifecycle: ChatLifecycle,
+  memoryKey?: string,
 ): Promise<void> {
   const { transportSignal } = lifecycle;
   let outputContext = ctx;
@@ -157,7 +169,7 @@ async function serveChat(
       const item = await whileConnected(pendingNext, transportSignal);
       if (item.done) throw new Error('Managed Chat stream ended before a terminal event');
       const frame = validateChatEvent(item.value, outputContext);
-      await sendFrame(res, frame, transportSignal);
+      await sendFrame(res, frame, transportSignal, memoryKey);
       if (endsChat(frame)) break;
       heartbeat.refresh();
     }
@@ -240,11 +252,17 @@ export function mountManagedChatHttp(
   for (const name of ['startChat', 'answerQuestion', 'interrupt', 'readHistory'] as const) {
     if (typeof options[name] !== 'function') throw new TypeError(`Managed Chat requires ${name}`);
   }
+  const routes: Route[] = ['completions', 'interrupt', 'history'];
+  if (options.startPlayground !== undefined) {
+    if (typeof options.startPlayground !== 'function')
+      throw new TypeError('Managed Chat startPlayground must be a function');
+    routes.push('playground');
+  }
   const maxRequests = boundedInteger(options.maxRequests ?? 64, 'maxRequests');
   const heartbeatMs = boundedInteger(options.heartbeatMs ?? 10000, 'heartbeatMs', 2147483647);
   const registrations: ProtocolRegistration[] = [];
   try {
-    for (const route of ['completions', 'interrupt', 'history'] as const) {
+    for (const route of routes) {
       const path = `/v1/chat/${route}`;
       const active = new Map<ServerResponse, () => void>();
       const work = new Map<Promise<void>, () => void>();
@@ -430,6 +448,21 @@ async function handle(
       ctx.signal,
     );
     sendJson(res, 200, validateInterruptResponse(result, intent));
+    return;
+  }
+  if (route === 'playground') {
+    const body = parsePlaygroundRequest(json);
+    const lease = app.acquireSlot();
+    // The route is registered only when the adapter supplies this callback.
+    await serveChat(
+      res,
+      ctx,
+      () => callbacks.startPlayground!(body, ctx),
+      lease,
+      heartbeatMs,
+      lifecycle,
+      body.memory?.api_key,
+    );
     return;
   }
   const body = parseChatRequest(json);

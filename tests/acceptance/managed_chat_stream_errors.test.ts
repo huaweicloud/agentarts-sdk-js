@@ -52,8 +52,8 @@ async function serve(callbacks: Partial<ManagedChatCallbacks>, heartbeat = 10_00
     await new Promise<void>((done) => server.close(() => done()));
   });
   return {
-    call: (body: object) =>
-      fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`, {
+    call: (body: object, route = 'completions') =>
+      fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/${route}`, {
         method: 'POST',
         headers: {
           authorization: 'Bearer local',
@@ -169,6 +169,40 @@ it.each(['before', 'after'] as const)(
     await vi.waitFor(() => expect(borrowSlot).not.toThrow());
   },
 );
+
+it('redacts Playground callback error diagnostics on the container wire', async () => {
+  const key = 'sk-' + 'a'.repeat(32);
+  let turnId!: string;
+  const { call } = await serve({
+    async *startPlayground(body, ctx) {
+      turnId = ctx.requestId;
+      // An adapter may discard the credential after creating its access identity.
+      delete body.memory!.api_key;
+      yield {
+        id: turnId,
+        event: 'chat.error',
+        data: {
+          session_id: ctx.sessionId,
+          request_id: turnId,
+          error: `memory rejected ${key} (${key})`,
+          details: [{ message: key }],
+        },
+      };
+    },
+  });
+  const response = await call({ query: 'hello', memory: { api_key: key } }, 'playground');
+  expect(response.status).toBe(200);
+  const wire = await response.text();
+  expect(wire).not.toContain(key);
+  expect(wire).toContain(`id: ${turnId}\nevent: chat.error\n`);
+  expect(JSON.parse(wire.match(/^data: (.+)$/m)![1]!)).toEqual({
+    session_id: 'session',
+    request_id: turnId,
+    event_type: 'chat.error',
+    error: 'memory rejected [REDACTED] ([REDACTED])',
+    details: [{ message: '[REDACTED]' }],
+  });
+});
 
 it('notifies the answer callback when its resumed event stream fails', async () => {
   const aborted = vi.fn();

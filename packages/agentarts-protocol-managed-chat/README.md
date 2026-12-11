@@ -1,10 +1,11 @@
 # Managed Chat 服务端
 
-Adapter 调用 `mountManagedChatHttp`，即可在 AgentArts 运行时容器中提供三个接口。客户端访问的公网地址多一段 `/runtimes/{runtime_name}/invocations`。部署使用 `PREFIX_MATCH`，由网关去掉这段前缀。
+Adapter 调用 `mountManagedChatHttp`，即可在 AgentArts 运行时容器中提供对话、中断和历史接口。提供 `startPlayground` 回调时还会挂载调试接口。客户端访问的公网地址多一段 `/runtimes/{runtime_name}/invocations`。部署使用 `PREFIX_MATCH`，由网关去掉这段前缀。
 
 | 容器内接口 | Adapter 接入点 | 响应 |
 | --- | --- | --- |
 | `POST /v1/chat/completions` | 新轮次调用 `startChat`，携带问题的 `request_id` 和答案时调用 `answerQuestion` | 命名 SSE 事件 |
+| `POST /v1/chat/playground` | `startPlayground` 接收本轮的请求配置和已鉴权的上下文 | 与普通对话相同的命名 SSE 事件 |
 | `POST /v1/chat/interrupt` | `interrupt` 接收 `cancel`、`supplement`、`pause` 或 `resume`，省略 body 默认 `cancel` | 含 `request_id` 和 `ok` 的 JSON |
 | `GET /v1/chat/history?page_idx=1` | `readHistory` 按当前会话读取指定页，每页 50 条、由新到旧 | `history.message`，末帧含 `status: "done"`，包括空页 |
 
@@ -25,6 +26,7 @@ export function createApp(callbacks: ManagedChatCallbacks, authenticate: Protoco
 实现参数和返回值见 `ManagedChatCallbacks` 及其引用的 TypeScript 类型。SDK 校验请求、编码 JSON 和 SSE。已配置技能、会话归属及待答选项由持有这些数据的 Adapter 核对。回调的 `ctx.principal` 来自你提供的鉴权函数，`ctx.sessionId` 来自必填的会话头。Adapter 按已验证的身份、会话和轮次查找执行或历史，客户端可设置的 `userId` 仅作附加信息。
 
 - `startChat` 使用 `ctx.requestId` 标识新轮次。普通流返回异步事件迭代器。执行会在反问期间继续占用资源时，返回 `{ events, executionDone }`，其中 `executionDone` 在 DSH 轮次结束且清理完成后结算。SDK 据此持有执行名额。
+- `startPlayground(body, ctx)` 与 `startChat` 共用执行名额和事件格式。SDK 校验并传递请求中的资源引用。Adapter 按已验证的身份取得可用配置，只在对应调试轮次中使用。调试中发出反问后，通过原有的 `answerQuestion` 恢复原轮次及其配置。`memory.api_key` 仅用于创建访问身份，避免在日志、事件和历史中包含该值。
 - 发出 `chat.ask_user_question` 后，SDK 结束当前 SSE，原轮次可以继续等待。同一轮可多次反问。Adapter 为每次反问分配独立的 `data.request_id`；同一事件里的一组问题共用这个 ID。SSE 外层 `id`（如提供）始终标识原轮次。
 - 客户端在 `answerQuestion` 的请求体中回传该问题的 `request_id` 和 `source`。回调进入时 `ctx.requestId` 等于传入的问题 ID。Adapter 按已验证身份、会话和问题查找待答记录，核对来源及选项，原子地消费有效答案，再返回 `{ turnId, events }`。其中 `turnId` 来自这条记录，供 SDK 关联新 SSE 的心跳、错误和最终事件。既有单次审批 Adapter 使用相同 ID 标识轮次和问题时，仍可直接返回事件迭代器。
 - Adapter 应监听本次启动或恢复回调的 `ctx.signal`。客户端断连、SDK 检测到已受理的事件流故障，或协议卸载时，该信号通知 Adapter 清理相应执行。正常发出反问时信号仍有效。卸载会等待迭代器清理和已登记的 `executionDone` 结算；Adapter 在收到取消后应确保这些清理能完成。

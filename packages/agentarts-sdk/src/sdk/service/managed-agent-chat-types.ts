@@ -26,6 +26,23 @@ export type ManagedAgentResumeChatRequest = {
 
 export type ManagedAgentChatRequest = ManagedAgentStartChatRequest | ManagedAgentResumeChatRequest;
 
+/** Configuration supplied for one Playground turn. Only the query is required. */
+export interface ManagedAgentPlaygroundRequest {
+  query: string;
+  project_dir?: string;
+  system_prompt?: string;
+  model?: { provider_id?: string; model_id?: string; gateway_id?: string }[];
+  allowed_tools?: string[];
+  skills?: { skill_id?: string; skill_name?: string; description?: string; version?: number }[];
+  tools?: { mcp?: { id?: string; name?: string }[] };
+  memory?: {
+    id?: string;
+    name?: string;
+    /** Write-only key used to create the access identity. */
+    api_key?: string;
+  };
+}
+
 export type ManagedAgentInterruptIntent = 'cancel' | 'supplement' | 'pause' | 'resume';
 
 export interface ManagedAgentInterruptRequest {

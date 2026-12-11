@@ -102,6 +102,39 @@ async function* one(event: ManagedChatCallbackEvent) {
   yield event;
 }
 
+it('forwards Playground configuration through the gateway for the requested turn only', async () => {
+  const startPlayground = vi.fn<NonNullable<ManagedChatCallbacks['startPlayground']>>((body, ctx) =>
+    one({
+      event: 'chat.final',
+      id: ctx.requestId,
+      data: { session_id: ctx.sessionId, request_id: ctx.requestId, content: body.query },
+    }),
+  );
+  const { client } = await serve({ startPlayground });
+  const id = '550e8400-e29b-41d4-a716-446655440000';
+  const config = {
+    query: 'configured',
+    project_dir: '/workspace',
+    system_prompt: 'Use the selected tools.',
+    model: [{ provider_id: id, model_id: id, gateway_id: id }],
+    skills: [{ skill_id: id, skill_name: 'review', version: 2 }],
+    allowed_tools: ['list_files'],
+    tools: { mcp: [{ id, name: 'review-tools' }] },
+    memory: { id, name: 'review-memory', api_key: 'sk-' + '1'.repeat(32) },
+  };
+  for (const body of [config, { query: 'next' }]) {
+    const frames = await collect(await client.invokeChatPlayground(runtime, session, body));
+    expect(frames).toContainEqual(
+      expect.objectContaining({
+        event: 'chat.final',
+        data: expect.objectContaining({ content: body.query, session_id: session }),
+      }),
+    );
+    expect(JSON.stringify(frames)).not.toContain(config.memory.api_key);
+  }
+  expect(startPlayground.mock.calls.map(([body]) => body)).toEqual([config, { query: 'next' }]);
+});
+
 it('ends the question SSE, keeps the original execution slot, and answers on a fresh SSE', async () => {
   const end = latch();
   let startContext!: ManagedChatContext;
@@ -280,65 +313,101 @@ it('preserves matching interrupt receipts including unsuccessful operations and 
   }
 });
 
-it('delivers pause and resume on a saturated runtime while the original SSE keeps sending heartbeats', async () => {
-  const paused = latch();
-  const resumed = latch();
-  let turnId = '';
-  const { client } = await serve(
-    {
-      async *startChat(_, ctx) {
-        const ids = { request_id: ctx.requestId, session_id: ctx.sessionId };
-        turnId = ctx.requestId;
-        yield { event: 'chat.delta', data: { ...ids, content: 'Starting' } };
-        await paused.promise;
-        yield {
-          event: 'chat.interrupt_result',
-          data: {
-            event_type: 'chat.interrupt_result',
-            intent: 'pause',
-            success: true,
-            message: 'Paused',
-          },
-        };
-        await resumed.promise;
-        yield { event: 'chat.final', data: { ...ids, content: 'Finished' } };
-      },
-      interrupt({ intent }) {
-        if (intent === 'pause') paused.resolve();
-        if (intent === 'resume') resumed.resolve();
-        return { request_id: turnId, ok: true };
-      },
-    },
-    25,
-  );
-  try {
-    const stream = await client.invokeChat(runtime, session, { query: 'Run' });
-    async function until(event: string) {
-      for (;;) {
-        const next = await stream.next();
-        if (next.done) throw Error('Unexpected end of SSE before ' + event);
-        if (next.value.event === event) return next.value;
-      }
+it.each(['invokeChat', 'invokeChatPlayground'] as const)(
+  '%s keeps the original SSE and turn ID through pause, resume and cancel at full capacity',
+  async (invoke) => {
+    const paused = latch();
+    const resumed = latch();
+    const cancelled = latch();
+    let turnId = '';
+    async function* run(ctx: ManagedChatContext): AsyncGenerator<ManagedChatCallbackEvent> {
+      const ids = { request_id: ctx.requestId, session_id: ctx.sessionId };
+      turnId = ctx.requestId;
+      yield { id: turnId, event: 'chat.delta', data: { ...ids, content: 'Starting' } };
+      await paused.promise;
+      yield {
+        id: turnId,
+        event: 'chat.interrupt_result',
+        data: {
+          event_type: 'chat.interrupt_result',
+          intent: 'pause',
+          success: true,
+          message: 'Paused',
+        },
+      };
+      await resumed.promise;
+      yield { id: turnId, event: 'chat.delta', data: { ...ids, content: 'Continuing' } };
+      await cancelled.promise;
+      yield {
+        id: turnId,
+        event: 'chat.interrupt_result',
+        data: { intent: 'cancel', success: true, message: 'Cancelled' },
+      };
     }
-    await until('chat.delta');
-    expect(await client.invokeChatInterrupt(runtime, session, { intent: 'pause' })).toMatchObject({
-      request_id: turnId,
-      ok: true,
-    });
-    await until('chat.interrupt_result');
-    expect(await until('keepalive')).toMatchObject({
-      data: { request_id: turnId, session_id: session },
-    });
-    expect(await client.invokeChatInterrupt(runtime, session, { intent: 'resume' })).toMatchObject({
-      ok: true,
-    });
-    expect(await until('chat.final')).toMatchObject({ data: { request_id: turnId } });
-    expect((await stream.next()).done).toBe(true);
-  } finally {
-    paused.resolve();
-    resumed.resolve();
-  }
-});
+    const { client } = await serve(
+      {
+        startChat: (_, ctx) => run(ctx),
+        startPlayground: (_, ctx) => run(ctx),
+        interrupt({ intent }, ctx) {
+          expect(ctx.sessionId).toBe(session);
+          if (intent === 'pause') paused.resolve();
+          if (intent === 'resume') resumed.resolve();
+          if (intent === 'cancel') cancelled.resolve();
+          return { request_id: turnId, ok: true };
+        },
+      },
+      25,
+    );
+    try {
+      const stream = await client[invoke](runtime, session, { query: 'Run' });
+      async function until(event: string) {
+        for (;;) {
+          const next = await stream.next();
+          if (next.done) throw Error('Unexpected end of SSE before ' + event);
+          if (next.value.event === event) return next.value;
+        }
+      }
+      const first = await until('chat.delta');
+      expect(first.id).toBe(turnId);
+      expect(await client.invokeChatInterrupt(runtime, session, { intent: 'pause' })).toMatchObject(
+        {
+          request_id: first.id,
+          ok: true,
+        },
+      );
+      expect(await until('chat.interrupt_result')).toMatchObject({
+        id: first.id,
+        data: { intent: 'pause', success: true },
+      });
+      expect(await until('keepalive')).toMatchObject({
+        data: { request_id: turnId, session_id: session },
+      });
+      expect(
+        await client.invokeChatInterrupt(runtime, session, { intent: 'resume' }),
+      ).toMatchObject({
+        request_id: first.id,
+        ok: true,
+      });
+      expect(await until('chat.delta')).toMatchObject({
+        id: first.id,
+        data: { request_id: first.id, content: 'Continuing' },
+      });
+      expect(await client.invokeChatInterrupt(runtime, session, { intent: 'cancel' })).toEqual({
+        request_id: first.id,
+        ok: true,
+      });
+      expect(await until('chat.interrupt_result')).toMatchObject({
+        id: first.id,
+        data: { intent: 'cancel', success: true },
+      });
+      expect((await stream.next()).done).toBe(true);
+    } finally {
+      paused.resolve();
+      resumed.resolve();
+      cancelled.resolve();
+    }
+  },
+);
 
 it('returns HTTP errors before SSE and an error event after the stream starts', async () => {
   const { client, endpoint } = await serve({

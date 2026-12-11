@@ -15,21 +15,47 @@ const chatOptions: OperationField = {
   kind: 'object',
   required: false,
 };
+const chatTurnFields: OperationField[] = [
+  ...chatContext,
+  { key: 'body', flag: 'body', kind: 'object', required: true },
+  chatOptions,
+];
 
 export const runtimeCommands: OperationCommand[] = [
   {
     name: 'invoke-chat',
     method: 'invokeChat',
-    fields: [
-      ...chatContext,
-      { key: 'body', flag: 'body', kind: 'object', required: true },
-      chatOptions,
-    ],
+    fields: chatTurnFields,
     destructive: false,
     session: false,
     dataEndpoint: true,
     run: (args, options) =>
       operations.invokeChat(args as Parameters<RuntimeClient['invokeChat']>, options),
+  },
+  {
+    name: 'invoke-chat-playground',
+    method: 'invokeChatPlayground',
+    fields: chatTurnFields,
+    destructive: false,
+    session: false,
+    dataEndpoint: true,
+    isErrorResult: (events) => {
+      if (!Array.isArray(events) || events.some((frame) => frame.event === 'chat.error'))
+        return true;
+      return !events.some(
+        ({ event, data }) =>
+          event === 'chat.final' ||
+          event === 'chat.ask_user_question' ||
+          (event === 'chat.interrupt_result' &&
+            data?.success === true &&
+            (data.intent === 'cancel' || data.intent === 'supplement')),
+      );
+    },
+    run: (args, options) =>
+      operations.invokeChatPlayground(
+        args as Parameters<RuntimeClient['invokeChatPlayground']>,
+        options,
+      ),
   },
   {
     name: 'invoke-chat-interrupt',

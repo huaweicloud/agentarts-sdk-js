@@ -3,6 +3,7 @@ import {
   parseChatRequest,
   parseInterruptRequest,
   parsePageIndex,
+  parsePlaygroundRequest,
   validateChatEvent,
   validateHistoryPage,
   validateInterruptResponse,
@@ -20,6 +21,107 @@ const ctx: ManagedChatContext = {
   principal: { tenantId: 'org', subject: 'user' },
   signal: new AbortController().signal,
 };
+
+describe('Playground request validation', () => {
+  const id = 'ABCDEF01-0123-FFFF-0123-123456789ABC';
+
+  it('preserves the full per-turn configuration for the handler', () => {
+    const body = {
+      query: 'hello',
+      project_dir: '/workspace/project',
+      system_prompt: 'Answer briefly',
+      model: [{ provider_id: id, model_id: id, gateway_id: id }],
+      allowed_tools: ['read_file', 'custom_tool'],
+      skills: [{ skill_id: id, skill_name: 'review', description: '', version: 10000 }],
+      tools: { mcp: [{ id, name: 'tools-1' }] },
+      memory: { id, name: 'Memory-1', api_key: 'sk-' + 'ab'.repeat(16) },
+    };
+    expect(parsePlaygroundRequest(body)).toEqual(body);
+  });
+
+  it('accepts an empty query, omitted overrides and partial configuration objects', () => {
+    for (const body of [
+      { query: '' },
+      {
+        query: '',
+        system_prompt: '',
+        model: [],
+        allowed_tools: [],
+        skills: [],
+        tools: { mcp: [] },
+      },
+      { query: '', model: [{}], skills: [{}], tools: { mcp: [{}] }, memory: {} },
+      { query: '', skills: [{ version: 1 }], tools: {} },
+    ]) {
+      expect(parsePlaygroundRequest(body)).toEqual(body);
+    }
+  });
+
+  it('accepts inclusive size limits, counts Unicode characters and permits repeated tools', () => {
+    const body = {
+      query: '🧪'.repeat(1048576),
+      project_dir: '/' + '🧪'.repeat(999),
+      system_prompt: '🧪'.repeat(32768),
+      allowed_tools: Array(100).fill('🧪'.repeat(128)),
+      skills: Array(50).fill({ skill_name: '🧪'.repeat(128), description: '🧪'.repeat(4096) }),
+      tools: { mcp: Array(50).fill({ name: 'a'.repeat(40) }) },
+      memory: { name: 'M'.repeat(48) },
+    };
+    expect(parsePlaygroundRequest(body)).toEqual(body);
+  });
+
+  it.each([
+    ['missing query', {}],
+    ['numeric query', { query: 1 }],
+    ['query length', { query: '🧪'.repeat(1048577) }],
+    ['pure answer', { request_id: 'r', source: 'ask_user_interrupt', status: 'skipped' }],
+    ['mixed answer', { query: 'test', answers: [] }],
+    ['relative directory', { query: '', project_dir: 'relative' }],
+    ['root directory', { query: '', project_dir: '/' }],
+    ['unsafe directory', { query: '', project_dir: '/x;y' }],
+    ['directory length', { query: '', project_dir: '/' + '🧪'.repeat(1000) }],
+    ['prompt length', { query: '', system_prompt: '🧪'.repeat(32769) }],
+    ['model cardinality', { query: '', model: [{}, {}] }],
+    ['provider ID', { query: '', model: [{ provider_id: 'provider' }] }],
+    ['model ID', { query: '', model: [{ model_id: 'model' }] }],
+    ['model gateway ID', { query: '', model: [{ gateway_id: 'gateway' }] }],
+    ['allowed tool cardinality', { query: '', allowed_tools: Array(101).fill('tool') }],
+    ['empty tool name', { query: '', allowed_tools: [''] }],
+    ['tool name length', { query: '', allowed_tools: ['🧪'.repeat(129)] }],
+    ['skill cardinality', { query: '', skills: Array(51).fill({}) }],
+    ['completion-style skill', { query: '', skills: ['review'] }],
+    ['skill ID', { query: '', skills: [{ skill_id: 'review' }] }],
+    ['empty skill name', { query: '', skills: [{ skill_name: '' }] }],
+    ['skill name length', { query: '', skills: [{ skill_name: '🧪'.repeat(129) }] }],
+    ['skill description length', { query: '', skills: [{ description: '🧪'.repeat(4097) }] }],
+    ['zero version', { query: '', skills: [{ version: 0 }] }],
+    ['fractional version', { query: '', skills: [{ version: 1.5 }] }],
+    ['large version', { query: '', skills: [{ version: 10001 }] }],
+    ['MCP cardinality', { query: '', tools: { mcp: Array(51).fill({}) } }],
+    ['MCP ID', { query: '', tools: { mcp: [{ id: 'gateway' }] } }],
+    ['MCP name case', { query: '', tools: { mcp: [{ name: 'Wrong' }] } }],
+    ['MCP name suffix', { query: '', tools: { mcp: [{ name: 'wrong-' }] } }],
+    ['MCP minimum name length', { query: '', tools: { mcp: [{ name: 'a' }] } }],
+    ['MCP maximum name length', { query: '', tools: { mcp: [{ name: 'a'.repeat(41) }] } }],
+    ['memory ID', { query: '', memory: { id: 'memory' } }],
+    ['memory name characters', { query: '', memory: { name: 'has space' } }],
+    ['memory name length', { query: '', memory: { name: 'x'.repeat(49) } }],
+  ])('rejects %s with HTTP 400', (_label, body) => {
+    expect(() => parsePlaygroundRequest(body)).toThrowError(
+      expect.objectContaining({ status: 400 }),
+    );
+  });
+
+  it('reports the invalid memory credential field without including its value', () => {
+    const body = { query: '', memory: { api_key: 'sk-' + 'AB'.repeat(16) } };
+    expect(() => parsePlaygroundRequest(body)).toThrowError(
+      expect.objectContaining({
+        status: 400,
+        message: 'Invalid playground request at memory.api_key',
+      }),
+    );
+  });
+});
 
 describe('Managed Chat wire validation', () => {
   const turn = { session_id: 's', request_id: 'r' };

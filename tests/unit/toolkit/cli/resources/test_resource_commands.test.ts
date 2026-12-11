@@ -139,10 +139,13 @@ describe('SDK -> Operations -> CLI coverage', () => {
         .mockResolvedValue(
           definition.method === 'createSwrSecret' ? ['registry', 'user', 'secret'] : { ok: true },
         );
-      if (['invokeChat', 'showChatHistory'].includes(definition.method)) {
+      if (['invokeChat', 'invokeChatPlayground', 'showChatHistory'].includes(definition.method)) {
         mocks.client[definition.method].mockResolvedValue(
           (async function* () {
             yield { event: 'web.response', data: { accepted: true } };
+            if (definition.method === 'invokeChatPlayground') {
+              yield { event: 'chat.final', data: { content: 'done' } };
+            }
           })(),
         );
       }

@@ -32,7 +32,18 @@ export interface OperationCommand {
   legacyResourceFirst?: boolean;
   /** File-content results bypass JSON encoding when written to disk. */
   outputFileKind?: 'content';
+  /** A completed response can carry an application error that still needs to be output. */
+  isErrorResult?: (data: unknown) => boolean;
   run: (args: any[], options: OperationOptions) => Promise<OperationResult>;
+}
+
+function parseInputJson(text: string, label: string): any {
+  try {
+    return JSON.parse(text);
+  } catch {
+    // SyntaxError messages can quote nearby input, including a token or memory API key.
+    throw new Error(`${label} must be valid JSON`);
+  }
 }
 
 function parseValue(value: unknown, field: OperationField): unknown {
@@ -68,7 +79,7 @@ function parseValue(value: unknown, field: OperationField): unknown {
     throw new Error(`${label} must be true or false`);
   }
   if (field.kind === 'object' || field.kind === 'array') {
-    const parsed = typeof value === 'string' ? JSON.parse(value) : value;
+    const parsed = typeof value === 'string' ? parseInputJson(value, label) : value;
     if (
       !parsed ||
       typeof parsed !== 'object' ||
@@ -218,7 +229,7 @@ export function registerOperationCommands(
         if (!['API_KEY', 'IAM'].includes(options.sessionAuthType ?? 'API_KEY'))
           throw new Error('Session auth type must be API_KEY or IAM');
         const input = options.requestFile
-          ? JSON.parse(await readFile(options.requestFile, 'utf8'))
+          ? parseInputJson(await readFile(options.requestFile, 'utf8'), '--request-file')
           : {};
         if (!input || typeof input !== 'object' || Array.isArray(input))
           throw new Error('Request file must contain a JSON object');
@@ -341,6 +352,7 @@ export function registerOperationCommands(
             await file.close();
           }
         } else console.printPlain(stringify(result.data));
+        if (definition.isErrorResult?.(result.data)) process.exitCode = 1;
       } catch (error) {
         process.exitCode = 1;
         echoError(error instanceof Error ? error.message : String(error));

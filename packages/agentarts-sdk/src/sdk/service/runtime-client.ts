@@ -59,6 +59,7 @@ import type {
   ManagedAgentHistoryEvent,
   ManagedAgentInterruptRequest,
   ManagedAgentInterruptResponse,
+  ManagedAgentPlaygroundRequest,
 } from './managed-agent-chat-types.js';
 import { parseManagedAgentStream } from './managed-agent-stream.js';
 
@@ -1251,6 +1252,33 @@ export class RuntimeClient {
     return parseManagedAgentStream<ManagedAgentChatEvent>(result);
   }
 
+  /** Start a Playground turn with request-scoped configuration and stream its chat events. */
+  async invokeChatPlayground(
+    runtimeName: string,
+    sessionId: string,
+    body: ManagedAgentPlaygroundRequest,
+    options: ManagedAgentChatOptions = {},
+  ): Promise<AsyncGenerator<ManagedAgentChatEvent>> {
+    // Serialize before signing can yield. Read the key from those same bytes so
+    // getters and toJSON hooks cannot make error redaction disagree with the wire.
+    const data = JSON.stringify(body);
+    const snapshot: ManagedAgentPlaygroundRequest | undefined = data ? JSON.parse(data) : undefined;
+    if (typeof snapshot?.query !== 'string') {
+      throw new TypeError('invokeChatPlayground requires a string query');
+    }
+    const key = snapshot.memory?.api_key;
+    const memoryKey = typeof key === 'string' ? key : undefined;
+    const result = await this._managedChatRequest(
+      runtimeName,
+      sessionId,
+      'playground',
+      options,
+      { data, headers: { 'Content-Type': 'application/json' } },
+      memoryKey,
+    );
+    return parseManagedAgentStream<ManagedAgentChatEvent>(result, memoryKey);
+  }
+
   /** Control the current turn. Omitting the body requests the default cancel operation. */
   async invokeChatInterrupt(
     runtimeName: string,
@@ -1286,9 +1314,10 @@ export class RuntimeClient {
   private async _managedChatRequest(
     runtimeName: string,
     sessionId: string,
-    action: 'completions' | 'interrupt' | 'history',
+    action: 'completions' | 'playground' | 'interrupt' | 'history',
     options: ManagedAgentChatOptions,
     request: RequestOptions,
+    memoryKey?: string,
   ): Promise<RequestResult> {
     if (typeof runtimeName !== 'string' || !/^[a-z][a-z0-9-]{0,46}[a-z0-9]$/.test(runtimeName)) {
       throw new TypeError('Invalid Managed Agent runtimeName (expected a 2–48 character runtime name)');
@@ -1298,6 +1327,7 @@ export class RuntimeClient {
     }
     const stream = action !== 'interrupt';
     const headers: Record<string, string> = {
+      ...request.headers,
       [SESSION_HEADER]: sessionId,
       Accept: stream ? 'text/event-stream' : 'application/json',
     };
@@ -1319,18 +1349,22 @@ export class RuntimeClient {
     }
 
     const path = `/runtimes/${runtimeName}/invocations/v1/chat/${action}`;
+    const defaultTimeout =
+      action === 'completions' || action === 'playground' ? 900 : this._timeout;
     const result = await this._data(action === 'history' ? 'GET' : 'POST', path, {
       ...request,
       headers,
-      timeout: options.timeout ?? (action === 'completions' ? 900 : this._timeout),
+      timeout: options.timeout ?? defaultTimeout,
     });
     if (!result.success) {
       result.close();
-      throw new APIException(
-        result.statusCode,
-        String(result.data?.code ?? result.statusCode),
-        result.error ?? `Managed Agent ${action} request failed`,
-      );
+      let code = String(result.data?.code ?? result.statusCode);
+      let message = result.error ?? `Managed Agent ${action} request failed`;
+      if (memoryKey) {
+        code = code.replaceAll(memoryKey, '[REDACTED]');
+        message = String(message).replaceAll(memoryKey, '[REDACTED]');
+      }
+      throw new APIException(result.statusCode, code, message);
     }
     if (stream ? !result.streaming || !RuntimeClient._isStreamResponse(result) : result.streaming) {
       result.close();

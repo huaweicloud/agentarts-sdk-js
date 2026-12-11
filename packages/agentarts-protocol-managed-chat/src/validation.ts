@@ -5,6 +5,7 @@ import type {
   ManagedAgentChatRequest,
   ManagedAgentInterruptIntent,
   ManagedAgentInterruptResponse,
+  ManagedAgentPlaygroundRequest,
 } from '@huaweicloud/agentarts-sdk/sdk/service';
 import type {
   ManagedChatContext,
@@ -56,6 +57,47 @@ const start = z.object({
   skills: z.array(z.string().min(1).max(64)).max(50).refine(unique).optional(),
   project_dir: projectDir.optional(),
 });
+// The contract accepts any 8-4-4-4-12 hex identifier, including non-RFC version/variant bits.
+const configId = z
+  .string()
+  .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu);
+const modelConfig = z.object({
+  provider_id: configId.optional(),
+  model_id: configId.optional(),
+  gateway_id: configId.optional(),
+});
+const skillConfig = z.object({
+  skill_id: configId.optional(),
+  skill_name: shortId.optional(),
+  description: z.string().max(4096).optional(),
+  version: z.int().min(1).max(10000).optional(),
+});
+const mcpConfig = z.object({
+  id: configId.optional(),
+  name: z
+    .string()
+    .regex(/^[a-z][a-z0-9-]{0,38}[a-z0-9]$/u)
+    .optional(),
+});
+const memoryConfig = z.object({
+  id: configId.optional(),
+  name: z
+    .string()
+    .regex(/^[a-zA-Z0-9-]{1,48}$/u)
+    .optional(),
+  api_key: z
+    .string()
+    .regex(/^sk-[0-9a-f]{32}$/u)
+    .optional(),
+});
+const playground = start.pick({ query: true, project_dir: true }).extend({
+  system_prompt: z.string().max(32768).optional(),
+  model: z.array(modelConfig).max(1).optional(),
+  allowed_tools: z.array(shortId).max(100).optional(),
+  skills: z.array(skillConfig).max(50).optional(),
+  tools: z.object({ mcp: z.array(mcpConfig).max(50).optional() }).optional(),
+  memory: memoryConfig.optional(),
+});
 const resume = z.discriminatedUnion('status', [
   z.object({
     request_id: nonemptyFrameId,
@@ -71,12 +113,25 @@ const resume = z.discriminatedUnion('status', [
   }),
 ]);
 
+function parseStartRequest<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    'query' in value &&
+    ('request_id' in value || 'source' in value || 'status' in value || 'answers' in value)
+  ) {
+    throw new ProtocolHttpError(400, 'invalid_request', 'Cannot mix start and answer fields');
+  }
+  return checked(schema, value, label, 400);
+}
+
+export function parsePlaygroundRequest(value: unknown): ManagedAgentPlaygroundRequest {
+  return parseStartRequest(playground, value, 'playground request');
+}
+
 export function parseChatRequest(value: unknown): ManagedAgentChatRequest {
   if (typeof value === 'object' && value !== null && 'query' in value) {
-    if ('request_id' in value || 'source' in value || 'status' in value || 'answers' in value) {
-      throw new ProtocolHttpError(400, 'invalid_request', 'Cannot mix start and answer fields');
-    }
-    return checked(start, value, 'chat request', 400);
+    return parseStartRequest(start, value, 'chat request');
   }
   return checked(resume, value, 'question answer', 400);
 }
