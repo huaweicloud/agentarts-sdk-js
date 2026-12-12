@@ -32,11 +32,20 @@ export interface ProtocolStorageScanPage<T = unknown> {
   /** Continue even when records is empty. Absent only when this pass is complete. */
   nextCursor?: string;
 }
+
+const maxValueNodes = 50_000;
+const maxValueDepth = 64;
+
 export function protocolSnapshot<T>(value: T, maximum = 2 * 1024 * 1024): T {
+  return snapshotWithinLimits(value, maximum, maxValueNodes, maxValueDepth);
+}
+
+function snapshotWithinLimits<T>(value: T, maximum: number, maxNodes: number, maxDepth: number): T {
   const seen = new Set<object>();
   let nodes = 0;
   const check = (item: unknown, depth: number): void => {
-    if (++nodes > 50000 || depth > 64) throw new ExecutionError('INPUT_LIMIT', 'Protocol record complexity limit');
+    if (++nodes > maxNodes || depth > maxDepth)
+      throw new ExecutionError('INPUT_LIMIT', 'Protocol record complexity limit');
     if (item === null || typeof item === 'string' || typeof item === 'boolean' || (typeof item === 'number' && Number.isFinite(item))) return;
     if (!item || typeof item !== 'object' || seen.has(item)) throw new ExecutionError('INVALID_INPUT', 'Protocol records must be JSON');
     if (!Array.isArray(item) && Object.getPrototypeOf(item) !== Object.prototype && Object.getPrototypeOf(item) !== null) throw new ExecutionError('INVALID_INPUT', 'Protocol records must be plain JSON');
@@ -165,7 +174,12 @@ export class FileProtocolStorage implements ProtocolStorage {
         decipher.setAuthTag(Buffer.from(envelope.tag, 'base64'));
         encoded = Buffer.concat([decipher.update(Buffer.from(envelope.data, 'base64')), decipher.final()]).toString('utf8');
       } else if (this.encryptionKey) throw new Error('Expected encrypted protocol storage');
-      const record = protocolSnapshot(JSON.parse(encoded), maximum + 4096);
+      const record = snapshotWithinLimits(
+        JSON.parse(encoded),
+        maximum + 4096,
+        maxValueNodes + 3,
+        maxValueDepth + 1,
+      );
       if (identity(record.scope, record.key) + '.json' !== file) throw new Error('Protocol record identity mismatch');
       // Envelope overhead must not enlarge the decoded value budget.
       protocolSnapshot(record.value, maximum);

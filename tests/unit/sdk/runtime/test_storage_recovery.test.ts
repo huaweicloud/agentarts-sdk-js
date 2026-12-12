@@ -12,6 +12,33 @@ async function fixture() {
 }
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 
+it('reopens and removes a session at the protocol node limit', async () => {
+  const root = await fixture();
+  const messages = Array.from({ length: 16666 }, () => ({ role: 'user', content: 'hello' }));
+  const original = new FileProtocolStorage(root);
+  await original.update('threads', 'session', () => ({ messages }));
+  await expect(
+    original.update('threads', 'larger', () => ({ messages, extra: true })),
+  ).rejects.toMatchObject({ code: 'INPUT_LIMIT' });
+
+  const reopened = new FileProtocolStorage(root);
+  const session = await reopened.get<{ messages: typeof messages }>('threads', 'session');
+  expect(session?.messages).toHaveLength(messages.length);
+  expect(await reopened.remove('threads', 'session')).toBe(true);
+});
+
+it('scans an encrypted checkpoint at the protocol depth limit', async () => {
+  const root = await fixture();
+  const store = new FileProtocolStorage(root, { encryptionKey: new Uint8Array(32).fill(7) });
+  let checkpoint: unknown = 'done';
+  for (let level = 0; level < 64; level++) checkpoint = { next: checkpoint };
+  await store.update('runs', 'checkpoint', () => checkpoint);
+  await expect(store.update('runs', 'deeper', () => ({ next: checkpoint }))).rejects.toMatchObject({
+    code: 'INPUT_LIMIT',
+  });
+  expect((await store.scan('runs')).records).toEqual([{ key: 'checkpoint', value: checkpoint }]);
+});
+
 it('allows repeated callback deletion above capacity and resumes writes only below the limit', async () => {
   const root = await fixture();
   const original = new FileProtocolStorage(root);
