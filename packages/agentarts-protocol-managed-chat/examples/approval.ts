@@ -20,6 +20,7 @@ async function* emit(event: ManagedChatCallbackEvent) {
 
 const app = new AgentArtsRuntimeApp({ maxConcurrency: 1 });
 mountManagedChatHttp(app, {
+  trustedGateway: false,
   authenticate: ({ headers }) =>
     headers.authorization === `Bearer ${token}` ? { tenantId: 'local', subject: 'demo' } : null,
 

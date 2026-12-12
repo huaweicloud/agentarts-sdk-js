@@ -36,6 +36,22 @@ export interface ManagedChatHttpOptions extends ManagedChatCallbacks {
   maxRequests?: number;
   /** Time between idle chat heartbeats in milliseconds. Defaults to 10 seconds. */
   heartbeatMs?: number;
+  /**
+   * Trust the upstream managed gateway to have already authenticated the caller.
+   *
+   * Default `false` (direct mode): the container requires and validates the
+   * client's original `Authorization` and IAM signature headers before invoking
+   * `authenticate`.
+   *
+   * When `true` (managed-gateway mode): inbound requests are assumed to arrive
+   * from a trusted managed gateway that already authenticated the client, so the
+   * original `Authorization` and IAM signature headers are neither required nor
+   * parsed. `authenticate` is still called and must return a valid
+   * `ExecutionPrincipal`; a rejection still yields `401`. The deployment owns
+   * this trust boundary — the option never produces or infers an identity from
+   * session or user headers.
+   */
+  trustedGateway?: boolean;
 }
 
 type Route = 'completions' | 'interrupt' | 'history';
@@ -240,6 +256,9 @@ export function mountManagedChatHttp(
   for (const name of ['startChat', 'answerQuestion', 'interrupt', 'readHistory'] as const) {
     if (typeof options[name] !== 'function') throw new TypeError(`Managed Chat requires ${name}`);
   }
+  if (options.trustedGateway !== undefined && typeof options.trustedGateway !== 'boolean')
+    throw new TypeError('Managed Chat trustedGateway must be a boolean');
+  const managedGateway = options.trustedGateway === true;
   const maxRequests = boundedInteger(options.maxRequests ?? 64, 'maxRequests');
   const heartbeatMs = boundedInteger(options.heartbeatMs ?? 10000, 'heartbeatMs', 2147483647);
   const registrations: ProtocolRegistration[] = [];
@@ -309,7 +328,9 @@ export function mountManagedChatHttp(
                 disconnect();
                 return;
               }
-              checkCredentials(req, route);
+              if (!managedGateway) {
+                checkCredentials(req, route);
+              }
               const request = makeProtocolRequest(req, path, transport.signal);
               const principal = await authenticateProtocol(request, options.authenticate);
               const sessionId = header(

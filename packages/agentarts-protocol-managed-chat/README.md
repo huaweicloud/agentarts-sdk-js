@@ -24,6 +24,19 @@ export function createApp(callbacks: ManagedChatCallbacks, authenticate: Protoco
 
 实现参数和返回值见 `ManagedChatCallbacks` 及其引用的 TypeScript 类型。SDK 校验请求、编码 JSON 和 SSE。已配置技能、会话归属及待答选项由持有这些数据的 Adapter 核对。回调的 `ctx.principal` 来自你提供的鉴权函数，`ctx.sessionId` 来自必填的会话头。Adapter 按已验证的身份、会话和轮次查找执行或历史，客户端可设置的 `userId` 仅作附加信息。
 
+### 直连与托管网关认证
+
+`mountManagedChatHttp` 默认使用**直连模式**：容器侧先校验客户端原始 `Authorization` 及 IAM 签名头（`x-sdk-content-sha256`、`x-sdk-date`），再调用你提供的 `authenticate`。
+
+当部署能保证 Managed Chat 容器路由只接收**已经过鉴权的可信网关**请求时，可显式开启**托管网关模式**：
+
+```ts
+mountManagedChatHttp(app, { ...callbacks, authenticate, trustedGateway: true });
+```
+
+托管模式下，客户端原始 `Authorization` 与 IAM 签名头由公网入口（网关）处理，容器侧既不要求也不按客户端凭据格式解析这些头（网关保留与否，处理结果一致）；`authenticate` 仍会被调用，且必须返回有效的 `ExecutionPrincipal`，拒绝时仍返回 401。该选项只决定是否强制校验原始认证头，本身不产生身份，也不会从会话头或用户标识头推断身份——信任边界由部署方负责。
+
+
 - `startChat` 使用 `ctx.requestId` 标识新轮次。普通流返回异步事件迭代器。执行会在反问期间继续占用资源时，返回 `{ events, executionDone }`，其中 `executionDone` 在 DSH 轮次结束且清理完成后结算。SDK 据此持有执行名额。
 - 发出 `chat.ask_user_question` 后，SDK 结束当前 SSE，原轮次可以继续等待。同一轮可多次反问。Adapter 为每次反问分配独立的 `data.request_id`；同一事件里的一组问题共用这个 ID。SSE 外层 `id`（如提供）始终标识原轮次。
 - 客户端在 `answerQuestion` 的请求体中回传该问题的 `request_id` 和 `source`。回调进入时 `ctx.requestId` 等于传入的问题 ID。Adapter 按已验证身份、会话和问题查找待答记录，核对来源及选项，原子地消费有效答案，再返回 `{ turnId, events }`。其中 `turnId` 来自这条记录，供 SDK 关联新 SSE 的心跳、错误和最终事件。既有单次审批 Adapter 使用相同 ID 标识轮次和问题时，仍可直接返回事件迭代器。
