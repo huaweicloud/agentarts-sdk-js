@@ -80,7 +80,7 @@ it('managed gateway mode dispatches every route with or without the original Aut
   try {
     // The original client Authorization may be preserved or dropped by the gateway.
     for (const authorization of [undefined, 'Bearer original-client-token'] as const) {
-      const extra = authorization ? { authorization } : {};
+      const extra: Record<string, string> = authorization ? { authorization } : {};
 
       const completion = await fetch(base + '/completions', {
         method: 'POST',
