@@ -14,9 +14,19 @@
 
 import { existsSync } from 'node:fs';
 
-import { RuntimeClient } from '../../../sdk/service/runtime-client.js';
+import {
+  CoreRunInvokeConfig,
+  CreateCoreRuntimeRequest,
+  CreateCoreRuntimeRequestBody,
+  ListCoreRuntimesRequest,
+  UpdateCoreRunInvokeConfig,
+  UpdateCoreRuntimeRequest,
+  UpdateCoreRuntimeRequestBody,
+} from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+import { ControlPlaneClient } from '../../../sdk/service/control-plane-client.js';
 import { SWRClient } from '../../../sdk/service/swr-client.js';
-import { getControlPlaneEndpoint, getRegion } from '../../../sdk/utils/constant.js';
+import { getRegion } from '../../../sdk/utils/constant.js';
 import { console, echoError, echoInfo, echoSuccess } from '../../utils/common.js';
 import {
   buildDockerImage,
@@ -40,6 +50,21 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * Response body without the transport status field added by the SDK client.
+ *
+ * The generated client returns the parsed JSON with `httpStatusCode` attached;
+ * the legacy client returned the bare body, which is what callers receive.
+ */
+function responseBody(response: any): Dict {
+  if (response === null || response === undefined) {
+    return {};
+  }
+  const body: Dict = { ...(response as Dict) };
+  delete body['httpStatusCode'];
+  return body;
+}
+
 /** Deploy mode. */
 export enum DeployMode {
   LOCAL = 'local',
@@ -57,7 +82,12 @@ export interface CreateAgentartsRuntimeOptions {
 }
 
 /**
- * Create or update an AgentArts runtime using {@link RuntimeClient}.
+ * Create or update an AgentArts runtime through {@link ControlPlaneClient}.
+ *
+ * Uses the generated `listCoreRuntimes` / `createCoreRuntime` /
+ * `updateCoreRuntime`; the request bodies carry the same fields the legacy
+ * client sent, except that the update body is aligned with the upstream
+ * definition (`network_config` / `agent_gateway_id` / `arch` are create-only).
  *
  * @param agentName Agent name.
  * @param swrImage SWR image URL.
@@ -104,9 +134,11 @@ export async function createAgentartsRuntime(
   console.print(`[bold cyan]Creating AgentArts runtime: [cyan]${agentName}[/cyan]...`);
 
   try {
-    const endpoint = getControlPlaneEndpoint(agentRegion);
-
-    const client = new RuntimeClient({ controlEndpoint: endpoint, verifySsl });
+    const control = new ControlPlaneClient({
+      ...(agentRegion ? { region: agentRegion } : {}),
+      ignoreSslVerification: verifySsl === false,
+    });
+    const client = control.getClient();
 
     let artifactSourceConfig: Dict | null = null;
     let invokeConfig: Dict = {};
@@ -215,22 +247,77 @@ export async function createAgentartsRuntime(
     const agentDescription =
       description || `Agent created by AgentArts SDK Toolkit, deployed from ${image}`;
 
-    const agent = await client.createOrUpdateAgent(agentName, {
-      description: agentDescription,
-      artifactSourceConfig,
-      invokeConfig,
-      networkConfig,
-      identityConfig,
-      observabilityConfig,
-      storageConfig,
-      lifecycleConfig,
-      envVars,
-      tagsConfig,
-      executionAgencyName,
-      agentGatewayId,
-      extra: arch ? { arch } : undefined,
-    });
+    // Same upsert decision as the previous implementation: exact-name lookup
+    // first, update when the runtime exists, create otherwise.
+    const listing = await control.invoke('ListCoreRuntimes', () =>
+      client.listCoreRuntimes(
+        new ListCoreRuntimesRequest().withName(agentName).withMatchType('EXACT'),
+      ),
+    );
+    const items: any[] = Array.isArray(listing?.items) ? (listing.items as any[]) : [];
+    const existing = items.find((item) => item['name'] === agentName) ?? null;
 
+    let response: any;
+    if (existing !== null) {
+      // Aligned with the upstream update definition: only port/protocol are
+      // sent on `invoke_config`, and network_config/agent_gateway_id/arch are
+      // create-only (not sent on update).
+      const invokeUpdate = new UpdateCoreRunInvokeConfig();
+      invokeUpdate.port = invokeConfig['port'];
+      invokeUpdate.protocol = invokeConfig['protocol'];
+
+      const body = new UpdateCoreRuntimeRequestBody();
+      body.description = agentDescription;
+      body.artifactSource = artifactSourceConfig as any;
+      body.environmentVariables = (envVars ?? undefined) as any;
+      body.invokeConfig = invokeUpdate;
+      body.observability = (observabilityConfig ?? undefined) as any;
+      body.storageConfig = (storageConfig ?? undefined) as any;
+      body.tags = (tagsConfig ?? undefined) as any;
+      body.executionAgencyName = executionAgencyName ?? undefined;
+      body.lifecycleConfig = (lifecycleConfig ?? undefined) as any;
+
+      const runtimeId = String(existing['id'] ?? '');
+      response = await control.invoke('UpdateCoreRuntime', () =>
+        client.updateCoreRuntime(
+          new UpdateCoreRuntimeRequest().withRuntimeId(runtimeId).withBody(body),
+        ),
+      );
+    } else {
+      // `CoreRunInvokeConfig` does not declare `url_match_type` yet; the extra
+      // property is serialized as-is by the generated JSON body.
+      const invokeCreate = new CoreRunInvokeConfig();
+      invokeCreate.port = invokeConfig['port'];
+      invokeCreate.protocol = invokeConfig['protocol'];
+      if (invokeConfig['file_transfer_config'] !== undefined) {
+        invokeCreate.fileTransferConfig = invokeConfig['file_transfer_config'];
+      }
+      if (invokeConfig['url_match_type'] !== undefined) {
+        (invokeCreate as any).url_match_type = invokeConfig['url_match_type'];
+      }
+
+      const body = new CreateCoreRuntimeRequestBody();
+      body.name = agentName;
+      body.description = agentDescription;
+      body.artifactSource = artifactSourceConfig as any;
+      body.environmentVariables = (envVars ?? undefined) as any;
+      body.identityConfiguration = (identityConfig ?? undefined) as any;
+      body.executionAgencyName = executionAgencyName ?? undefined;
+      body.networkConfig = (networkConfig ?? undefined) as any;
+      body.agentGatewayId = agentGatewayId ?? undefined;
+      body.invokeConfig = invokeCreate;
+      body.observability = (observabilityConfig ?? undefined) as any;
+      body.storageConfig = (storageConfig ?? undefined) as any;
+      body.tags = (tagsConfig ?? undefined) as any;
+      body.arch = arch ?? undefined;
+      body.lifecycleConfig = (lifecycleConfig ?? undefined) as any;
+
+      response = await control.invoke('CreateCoreRuntime', () =>
+        client.createCoreRuntime(new CreateCoreRuntimeRequest().withBody(body)),
+      );
+    }
+
+    const agent = responseBody(response);
     const agentId = agent['id'];
     const latestVersion = agent['latest_version'];
 

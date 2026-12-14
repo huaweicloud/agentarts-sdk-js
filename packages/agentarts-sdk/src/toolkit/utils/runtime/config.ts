@@ -606,9 +606,24 @@ export class NetworkConfig {
     applyExtras(this, data, NetworkConfig.fields);
   }
 
-  /** Convert configuration to dictionary. */
+  /**
+   * Convert configuration to dictionary.
+   *
+   * Mirrors Python's `_serialize_without_empty_vpc_config`: an unconfigured `vpc_config`
+   * (empty/blank vpc_id or subnet_id) is omitted, otherwise the service rejects the runtime
+   * with `子网ID不能为空`. `network_mode` is always kept.
+   */
   toDict(): ConfigDict {
-    return dropEmpty(excludeNone(dumpPlain(this)));
+    const dict = dropEmpty(excludeNone(dumpPlain(this)));
+    const vpc = dict['vpc_config'] as ConfigDict | undefined;
+    if (vpc) {
+      const vpcId = typeof vpc['vpc_id'] === 'string' ? vpc['vpc_id'].trim() : '';
+      const subnetId = typeof vpc['subnet_id'] === 'string' ? vpc['subnet_id'].trim() : '';
+      if (!vpcId || !subnetId) {
+        delete dict['vpc_config'];
+      }
+    }
+    return dict;
   }
 
   static fromDict(dict?: ConfigDict | null): NetworkConfig {

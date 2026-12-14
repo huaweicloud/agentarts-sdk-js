@@ -1,10 +1,14 @@
 ﻿/**
- * Unit tests for the runtime deploy operation.
+ * Unit tests for the runtime deploy operation after migrating
+ * `createAgentartsRuntime` to `ControlPlaneClient` (generated
+ * `listCoreRuntimes` / `createCoreRuntime` / `updateCoreRuntime`).
  *
- * Ported 1:1 from `tests/unit/toolkit/operations/runtime/test_deploy.py`.
+ * The generated client is faked through `ControlPlaneClient.getClient()`, so no
+ * network or credentials are used; `invoke` simply runs the call. Assertions
+ * cover the create/update decision, the request body the generated client
+ * serializes (snake_case, upstream field set) and the user-facing messages,
+ * which must stay unchanged.
  *
- * `patch("…deploy.RuntimeClient")` → `vi.mock` of the SDK runtime-client module
- * with the class replaced by a `vi.fn()` returning a mock client;
  * `patch("…deploy.check_docker_available")` & friends → `vi.mock` of the
  * container module with those helpers replaced; `monkeypatch.chdir(tmp_path)` →
  * `process.cwd()` stubbed to a `mkdtemp()` directory.
@@ -24,19 +28,26 @@ import {
   AgentArtsConfig,
   AgentArtsRuntimeConfig,
   LifecycleConfig,
+  NetworkConfig,
   SessionStorageConfig,
   SfsTurboConfig,
   StorageConfig,
 } from 'agentarts-sdk/toolkit/utils/runtime/config';
 
-const clientMocks = vi.hoisted(() => ({ RuntimeClient: vi.fn() }));
+/** Fake generated client handed out by `ControlPlaneClient.getClient()`. */
+const controlPlaneMocks = vi.hoisted(() => ({
+  client: {} as Record<string, any>,
+  ControlPlaneClient: null as any,
+}));
 
-vi.mock('agentarts-sdk/sdk/service/runtime-client', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('agentarts-sdk/sdk/service/runtime-client')>();
-  return {
-    ...actual,
-    RuntimeClient: clientMocks.RuntimeClient as unknown as typeof actual.RuntimeClient,
-  };
+vi.mock('agentarts-sdk/sdk/service/control-plane-client', () => {
+  controlPlaneMocks.ControlPlaneClient = vi.fn(function () {
+    return {
+      getClient: () => controlPlaneMocks.client,
+      invoke: (_operation: string, call: () => Promise<any>) => call(),
+    };
+  });
+  return { ControlPlaneClient: controlPlaneMocks.ControlPlaneClient };
 });
 
 const containerMocks = vi.hoisted(() => ({
@@ -58,16 +69,22 @@ vi.mock('agentarts-sdk/toolkit/utils/runtime/container', async (importOriginal) 
   };
 });
 
-/** Mock runtime client returned by the mocked `RuntimeClient` constructor. */
-interface MockRuntimeClient {
-  createOrUpdateAgent: ReturnType<typeof vi.fn>;
-}
-
 const SWR_IMAGE = 'swr.cn-north-4.myhuaweicloud.com/org/repo:latest';
 const SFS_ID = '12345678-1234-1234-1234-123456789012';
 
 let tmpDir: string;
-let client: MockRuntimeClient;
+
+/** Body the generated client would serialize for the last create call. */
+function sentCreateBody(): Record<string, any> {
+  const request = controlPlaneMocks.client.createCoreRuntime.mock.calls[0]![0];
+  return JSON.parse(JSON.stringify(request.body));
+}
+
+/** Body the generated client would serialize for the last update call. */
+function sentUpdateBody(): Record<string, any> {
+  const request = controlPlaneMocks.client.updateCoreRuntime.mock.calls[0]![0];
+  return JSON.parse(JSON.stringify(request.body));
+}
 
 /** Build an agent config carrying only a runtime section. */
 function runtimeConfig(init: ConstructorParameters<typeof AgentArtsRuntimeConfig>[0]) {
@@ -80,12 +97,29 @@ beforeEach(() => {
   // through `process.cwd()`, which is stubbed instead of changing the real
   // working directory (the vitest threads pool shares one process).
   vi.spyOn(process, 'cwd').mockReturnValue(tmpDir);
-  client = {
-    createOrUpdateAgent: vi.fn().mockResolvedValue({ id: 'agent-123', latest_version: 'v1' }),
+
+  const runtimeResponse = {
+    id: 'agent-123',
+    name: 'test-agent',
+    latest_version: 'v1',
+    status: 'READY',
+    version_detail: {
+      version: 'v1',
+      invoke_config: {
+        port: 8080,
+        protocol: 'HTTP',
+        file_transfer_config: { enabled: false },
+        url_match_type: 'ACCURATE_MATCH',
+      },
+    },
+    httpStatusCode: 200,
   };
-  clientMocks.RuntimeClient.mockImplementation(function () {
-    return client;
-  });
+  controlPlaneMocks.client = {
+    listCoreRuntimes: vi.fn().mockResolvedValue({ items: [], total: 0, httpStatusCode: 200 }),
+    createCoreRuntime: vi.fn().mockResolvedValue(runtimeResponse),
+    updateCoreRuntime: vi.fn().mockResolvedValue(runtimeResponse),
+  };
+
   containerMocks.checkDockerAvailable.mockResolvedValue(true);
   containerMocks.checkDockerfileExists.mockReturnValue(true);
   containerMocks.buildDockerImage.mockResolvedValue(true);
@@ -112,13 +146,22 @@ describe('createAgentartsRuntime', () => {
 
     expect(result).not.toBeNull();
     expect(result!['id']).toBe('agent-123');
+    expect(result).not.toHaveProperty('httpStatusCode');
+  });
+
+  it('looks the runtime up by exact name before creating', async () => {
+    await createAgentartsRuntime('test-agent', SWR_IMAGE, 'cn-north-4');
+
+    const request = controlPlaneMocks.client.listCoreRuntimes.mock.calls[0]![0];
+    expect(request.name).toBe('test-agent');
+    expect(request.matchType).toBe('EXACT');
+    expect(controlPlaneMocks.client.createCoreRuntime).toHaveBeenCalledTimes(1);
   });
 
   it('includes the toolkit name in the default description', async () => {
     await createAgentartsRuntime('test-agent', SWR_IMAGE, 'cn-north-4');
 
-    const options = client.createOrUpdateAgent.mock.calls[0]![1] as Record<string, any>;
-    expect(options['description']).toContain('AgentArts SDK Toolkit');
+    expect(sentCreateBody()['description']).toContain('AgentArts SDK Toolkit');
   });
 
   it('uses a custom description', async () => {
@@ -126,22 +169,28 @@ describe('createAgentartsRuntime', () => {
       description: 'My custom description',
     });
 
-    const options = client.createOrUpdateAgent.mock.calls[0]![1] as Record<string, any>;
-    expect(options['description']).toBe('My custom description');
+    expect(sentCreateBody()['description']).toBe('My custom description');
   });
 
-  it('passes null storage config when it is not configured', async () => {
+  it('sends the default invoke config including the create-only fields', async () => {
     await createAgentartsRuntime('test-agent', SWR_IMAGE, 'cn-north-4');
 
-    const options = client.createOrUpdateAgent.mock.calls[0]![1] as Record<string, any>;
-    expect(options['storageConfig']).toBeNull();
+    expect(sentCreateBody()['invoke_config']).toEqual({
+      port: 8080,
+      protocol: 'HTTP',
+      file_transfer_config: { enabled: false },
+      // Not declared on the generated CoreRunInvokeConfig yet; assigned as an
+      // extra property and serialized as-is.
+      url_match_type: 'ACCURATE_MATCH',
+    });
   });
 
-  it('passes null lifecycle config when it is not configured', async () => {
+  it('does not send a storage config when it is not configured', async () => {
     await createAgentartsRuntime('test-agent', SWR_IMAGE, 'cn-north-4');
 
-    const options = client.createOrUpdateAgent.mock.calls[0]![1] as Record<string, any>;
-    expect(options['lifecycleConfig']).toBeNull();
+    const body = sentCreateBody();
+    expect(body).not.toHaveProperty('storage_config');
+    expect(body).not.toHaveProperty('lifecycle_config');
   });
 
   it('forwards the configured lifecycle limits', async () => {
@@ -154,8 +203,7 @@ describe('createAgentartsRuntime', () => {
 
     await createAgentartsRuntime('test-agent', SWR_IMAGE, 'cn-north-4', { agentConfig });
 
-    const options = client.createOrUpdateAgent.mock.calls[0]![1] as Record<string, any>;
-    expect(options['lifecycleConfig']).toEqual({
+    expect(sentCreateBody()['lifecycle_config']).toEqual({
       idle_session_timeout_sec: 600,
       max_alive_time_sec: 86400,
     });
@@ -172,8 +220,7 @@ describe('createAgentartsRuntime', () => {
     });
 
     expect(result).not.toBeNull();
-    const options = client.createOrUpdateAgent.mock.calls[0]![1] as Record<string, any>;
-    expect(options['storageConfig']).toBeNull();
+    expect(sentCreateBody()).not.toHaveProperty('storage_config');
   });
 
   it('does not block a partial storage config without an id', async () => {
@@ -191,8 +238,7 @@ describe('createAgentartsRuntime', () => {
     });
 
     expect(result).not.toBeNull();
-    const options = client.createOrUpdateAgent.mock.calls[0]![1] as Record<string, any>;
-    expect(options['storageConfig']).toBeNull();
+    expect(sentCreateBody()).not.toHaveProperty('storage_config');
   });
 
   it('forwards a populated storage config', async () => {
@@ -209,8 +255,7 @@ describe('createAgentartsRuntime', () => {
 
     await createAgentartsRuntime('test-agent', SWR_IMAGE, 'cn-north-4', { agentConfig });
 
-    const options = client.createOrUpdateAgent.mock.calls[0]![1] as Record<string, any>;
-    expect(options['storageConfig']).toEqual({
+    expect(sentCreateBody()['storage_config']).toEqual({
       sfs_turbo: [
         {
           sfs_turbo_id: SFS_ID,
@@ -231,8 +276,7 @@ describe('createAgentartsRuntime', () => {
 
     await createAgentartsRuntime('test-agent', SWR_IMAGE, 'cn-north-4', { agentConfig });
 
-    const options = client.createOrUpdateAgent.mock.calls[0]![1] as Record<string, any>;
-    expect(options['storageConfig']).toEqual({
+    expect(sentCreateBody()['storage_config']).toEqual({
       session_storage: { mount_path: '/home/user/sessions' },
     });
   });
@@ -247,8 +291,7 @@ describe('createAgentartsRuntime', () => {
 
     await createAgentartsRuntime('test-agent', SWR_IMAGE, 'cn-north-4', { agentConfig });
 
-    const options = client.createOrUpdateAgent.mock.calls[0]![1] as Record<string, any>;
-    expect(options['storageConfig']).toEqual({
+    expect(sentCreateBody()['storage_config']).toEqual({
       sfs_turbo: [{ sfs_turbo_id: SFS_ID, mount_path: '/data' }],
       session_storage: { mount_path: '/home/user/sessions' },
     });
@@ -266,7 +309,96 @@ describe('createAgentartsRuntime', () => {
     });
 
     expect(result).toBeNull();
-    expect(client.createOrUpdateAgent).not.toHaveBeenCalled();
+    expect(controlPlaneMocks.client.createCoreRuntime).not.toHaveBeenCalled();
+  });
+
+  it('creates with every configured field on the create body', async () => {
+    const agentConfig = runtimeConfig({
+      artifactSource: undefined,
+      networkConfig: new NetworkConfig({ networkMode: 'PUBLIC' }),
+      agentGatewayId: 'gw-1',
+    });
+
+    await createAgentartsRuntime('test-agent', SWR_IMAGE, 'cn-north-4', { agentConfig });
+
+    const body = sentCreateBody();
+    expect(body['name']).toBe('test-agent');
+    expect(body['artifact_source']['url']).toBe(SWR_IMAGE);
+    expect(body['network_config']).toEqual({ network_mode: 'PUBLIC' });
+    expect(body['agent_gateway_id']).toBe('gw-1');
+  });
+});
+
+describe('createAgentartsRuntime update path', () => {
+  beforeEach(() => {
+    controlPlaneMocks.client.listCoreRuntimes.mockResolvedValue({
+      items: [{ id: 'rt-9', name: 'test-agent' }],
+      total: 1,
+      httpStatusCode: 200,
+    });
+  });
+
+  it('updates the existing runtime instead of creating one', async () => {
+    const result = await createAgentartsRuntime('test-agent', SWR_IMAGE, 'cn-north-4');
+
+    expect(result).not.toBeNull();
+    expect(controlPlaneMocks.client.createCoreRuntime).not.toHaveBeenCalled();
+    expect(controlPlaneMocks.client.updateCoreRuntime).toHaveBeenCalledTimes(1);
+    const request = controlPlaneMocks.client.updateCoreRuntime.mock.calls[0]![0];
+    expect(request.runtimeId).toBe('rt-9');
+  });
+
+  it('matches the exact name only', async () => {
+    controlPlaneMocks.client.listCoreRuntimes.mockResolvedValue({
+      items: [{ id: 'rt-other', name: 'test-agent-canary' }],
+      total: 1,
+      httpStatusCode: 200,
+    });
+
+    await createAgentartsRuntime('test-agent', SWR_IMAGE, 'cn-north-4');
+
+    expect(controlPlaneMocks.client.updateCoreRuntime).not.toHaveBeenCalled();
+    expect(controlPlaneMocks.client.createCoreRuntime).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends only the upstream invoke config fields on update', async () => {
+    // Aligned with the upstream update definition: port/protocol only.
+    await createAgentartsRuntime('test-agent', SWR_IMAGE, 'cn-north-4');
+
+    expect(sentUpdateBody()['invoke_config']).toEqual({ port: 8080, protocol: 'HTTP' });
+  });
+
+  it('omits the create-only fields on update', async () => {
+    // network_config/agent_gateway_id/arch exist on the create body only upstream.
+    const agentConfig = runtimeConfig({
+      networkConfig: new NetworkConfig({ networkMode: 'PUBLIC' }),
+      agentGatewayId: 'gw-1',
+    });
+
+    await createAgentartsRuntime('test-agent', SWR_IMAGE, 'cn-north-4', { agentConfig });
+
+    const body = sentUpdateBody();
+    expect(body).not.toHaveProperty('network_config');
+    expect(body).not.toHaveProperty('agent_gateway_id');
+    expect(body).not.toHaveProperty('arch');
+  });
+});
+
+describe('createAgentartsRuntime failures', () => {
+  it('returns null and reports the service error message', async () => {
+    controlPlaneMocks.client.listCoreRuntimes.mockRejectedValue(
+      Object.assign(new Error('Bad request'), {
+        name: 'ServiceResponseException',
+        httpStatusCode: 400,
+        errorCode: '400',
+        errorMsg: 'Bad request',
+      }),
+    );
+
+    const result = await createAgentartsRuntime('test-agent', SWR_IMAGE, 'cn-north-4');
+
+    expect(result).toBeNull();
+    expect(controlPlaneMocks.client.createCoreRuntime).not.toHaveBeenCalled();
   });
 });
 

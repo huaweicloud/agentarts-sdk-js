@@ -21,4 +21,19 @@ describe('renderDockerfile', () => {
     expect(dockerfile.indexOf('COPY . .')).toBeLessThan(dockerfile.indexOf('chmod -R a+rX /app'));
     expect(dockerfile.indexOf('chmod -R a+rX /app')).toBeLessThan(dockerfile.indexOf('USER appuser'));
   });
+
+  it('uses uid/gid 1001 for node base images (the image already owns 1000)', () => {
+    const dockerfile = renderDockerfile();
+
+    expect(dockerfile).toContain('groupadd -g 1001 appuser');
+    expect(dockerfile).toContain('useradd -u 1001 -g 1001');
+    expect(dockerfile).toContain('USER appuser');
+  });
+
+  it('keeps uid/gid 1000 for custom base images', () => {
+    const dockerfile = renderDockerfile('python:3.12-slim');
+
+    expect(dockerfile).toContain('groupadd -g 1000 appuser');
+    expect(dockerfile).toContain('useradd -u 1000 -g 1000');
+  });
 });

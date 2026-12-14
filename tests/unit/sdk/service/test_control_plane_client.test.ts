@@ -1,0 +1,109 @@
+/**
+ * Unit tests for the management-plane raw channel (`ControlPlaneClient`).
+ *
+ * The generated client is injected, so no network or credentials are used. Retry semantics mirror
+ * the Java/Python clients: connection/timeout failures are retried, service-side errors are final.
+ */
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { AgentArtsClient } from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+import { ControlPlaneClient } from 'agentarts-sdk/sdk/service/control-plane-client';
+
+const FAKE_CLIENT = {} as unknown as AgentArtsClient;
+
+const originalEnv = { ...process.env };
+
+beforeEach(() => {
+  process.env.AGENTARTS_LOG_LEVEL = 'CRITICAL';
+  delete process.env.HUAWEICLOUD_SDK_REGION;
+  delete process.env.HUAWEICLOUD_REGION;
+  delete process.env.OS_REGION_NAME;
+  delete process.env.AGENTARTS_CONTROL_ENDPOINT;
+});
+
+afterEach(() => {
+  process.env = { ...originalEnv };
+});
+
+describe('ControlPlaneClient construction', () => {
+  it('resolves region and endpoint from the environment', () => {
+    process.env.HUAWEICLOUD_SDK_REGION = 'cn-north-4';
+    process.env.AGENTARTS_CONTROL_ENDPOINT = 'agentarts.example.com';
+
+    const cp = new ControlPlaneClient({ client: FAKE_CLIENT });
+
+    expect(cp.region).toBe('cn-north-4');
+    expect(cp.endpoint).toBe('https://agentarts.example.com');
+    expect(cp.timeoutSeconds).toBe(30);
+    expect(cp.retryTimes).toBe(0);
+    expect(cp.getClient()).toBe(FAKE_CLIENT);
+  });
+
+  it('honours explicit region/endpoint/timeout/retry options', () => {
+    const cp = new ControlPlaneClient({
+      region: 'cn-southwest-2',
+      endpoint: 'https://custom.example.com',
+      timeoutSeconds: 5,
+      retryTimes: 2,
+      ignoreSslVerification: true,
+      client: FAKE_CLIENT,
+    });
+
+    expect(cp.region).toBe('cn-southwest-2');
+    expect(cp.endpoint).toBe('https://custom.example.com');
+    expect(cp.timeoutSeconds).toBe(5);
+    expect(cp.retryTimes).toBe(2);
+  });
+
+  it('rejects invalid timeout and retry values', () => {
+    expect(() => new ControlPlaneClient({ client: FAKE_CLIENT, timeoutSeconds: 0 })).toThrow(/timeoutSeconds/);
+    expect(() => new ControlPlaneClient({ client: FAKE_CLIENT, retryTimes: -1 })).toThrow(/retryTimes/);
+    expect(() => new ControlPlaneClient({ client: FAKE_CLIENT, retryTimes: 31 })).toThrow(/retryTimes/);
+  });
+});
+
+describe('ControlPlaneClient.invoke', () => {
+  it('retries connection failures until success', async () => {
+    const cp = new ControlPlaneClient({ client: FAKE_CLIENT, retryTimes: 2 });
+    let calls = 0;
+
+    const result = await cp.invoke('ListCoreRuntimes', async () => {
+      calls += 1;
+      if (calls < 3) {
+        throw new Error('socket hang up');
+      }
+      return 'ok';
+    });
+
+    expect(result).toBe('ok');
+    expect(calls).toBe(3);
+  });
+
+  it('does not retry service-side errors', async () => {
+    const cp = new ControlPlaneClient({ client: FAKE_CLIENT, retryTimes: 3 });
+    let calls = 0;
+    const serviceError = Object.assign(new Error('bad request'), {
+      httpStatusCode: 400,
+      requestId: 'req-1',
+    });
+
+    await expect(cp.invoke('ListCoreRuntimes', async () => {
+      calls += 1;
+      throw serviceError;
+    })).rejects.toBe(serviceError);
+    expect(calls).toBe(1);
+  });
+
+  it('throws after exhausting the retry budget', async () => {
+    const cp = new ControlPlaneClient({ client: FAKE_CLIENT, retryTimes: 1 });
+    let calls = 0;
+    const error = new Error('timeout of 30000ms exceeded');
+
+    await expect(cp.invoke('ShowCoreRuntime', async () => {
+      calls += 1;
+      throw error;
+    })).rejects.toBe(error);
+    expect(calls).toBe(2);
+  });
+});

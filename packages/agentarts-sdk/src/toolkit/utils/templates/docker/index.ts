@@ -52,9 +52,16 @@ export function renderDockerfile(
   }
   const envSection = envLines.join('\n');
 
+  // Official node:<version> images already ship uid/gid 1000; creating that uid again
+  // fails the build (`groupadd: GID '1000' already exists`). Use 1001 for node bases
+  // and keep the caller-provided ids for custom base images.
+  const usesNodeBaseImage = /^node:/.test(baseImage.trim());
+  const effectiveUserId = usesNodeBaseImage ? 1001 : userId;
+  const effectiveGroupId = usesNodeBaseImage ? 1001 : groupId;
+
   const userSection = `# Create non-root user for security
-RUN groupadd -g ${groupId} ${userName} && \\
-    useradd -u ${userId} -g ${groupId} -m -s /bin/bash ${userName}`;
+RUN groupadd -g ${effectiveGroupId} ${userName} && \\
+    useradd -u ${effectiveUserId} -g ${effectiveGroupId} -m -s /bin/bash ${userName}`;
 
   const chownSection = `RUN chown ${userName}:${userName} /app`;
 
