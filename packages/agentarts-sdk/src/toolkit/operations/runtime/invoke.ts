@@ -224,6 +224,7 @@ async function _controlPlaneClient(region: string, verifySsl: boolean | string):
   return ControlPlaneClient.create({
     ...(region ? { region } : {}),
     ignoreSslVerification: verifySsl === false,
+    ...(typeof verifySsl === 'string' ? { caPath: verifySsl } : {}),
   });
 }
 

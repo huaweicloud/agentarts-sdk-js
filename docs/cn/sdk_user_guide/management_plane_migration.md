@@ -27,10 +27,11 @@ console.log(resp.total);
 |---|---|---|
 | `region` | region id | `HUAWEICLOUD_SDK_REGION` / `HUAWEICLOUD_REGION` / `OS_REGION_NAME` 链，最后回退 `cn-southwest-2` |
 | `endpoint` | 控制面 endpoint | `AGENTARTS_CONTROL_ENDPOINT`，否则 `https://agentarts.{region}.myhuaweicloud.com` |
-| `credential` | 华为云凭据 | 未传时由上游 SDK 从环境变量 AK/SK 解析 |
+| `credential` | 显式凭据；未传时 `ControlPlaneClient.create()` 走环境 → profile → 元数据凭据链 | 由 `create()` 解析 |
 | `timeoutSeconds` | HTTP 超时（秒） | 30 |
-| `retryTimes` | 连接类失败重试次数（0-30） | 0 |
+| `retryTimes` | 连接/超时类失败重试次数（0-30） | 0 |
 | `ignoreSslVerification` | 跳过 TLS 证书校验 | false |
+| `caPath` | 启用校验时使用的私有 CA 证书文件路径 | — |
 
 ### 失败日志与重试
 

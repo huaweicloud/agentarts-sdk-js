@@ -5,7 +5,7 @@
  * the Java/Python clients: connection/timeout failures are retried, service-side errors are final.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
 import { ListCoreRuntimesRequest } from '@huaweicloud/huaweicloud-sdk-agentarts';
 import type { AgentArtsClient } from '@huaweicloud/huaweicloud-sdk-agentarts';
@@ -95,6 +95,42 @@ describe('ControlPlaneClient real builder', () => {
       await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     }
   });
+
+  it('does not log request headers or bodies on service errors', async () => {
+    const server = createServer((_req, res) => {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error_code: 'AgentArts.400', error_msg: 'bad request' }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    const port = typeof address === 'object' && address !== null ? address.port : 0;
+
+    const chunks: string[] = [];
+    const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: unknown) => {
+      chunks.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write);
+    try {
+      const cp = new ControlPlaneClient({
+        region: 'cn-north-4',
+        endpoint: `http://127.0.0.1:${port}`,
+        credential: new BasicCredentials()
+          .withAk('AK_PROBE').withSk('SK_PROBE').withSecurityToken('TOKEN_PROBE').withProjectId('PROJ'),
+      });
+      await expect(cp.getClient().listCoreRuntimes(new ListCoreRuntimesRequest()))
+        .rejects.toBeDefined();
+    } finally {
+      writeSpy.mockRestore();
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+
+    const output = chunks.join('');
+    expect(output).not.toContain('AK_PROBE');
+    expect(output).not.toContain('SK_PROBE');
+    expect(output).not.toContain('TOKEN_PROBE');
+    expect(output).not.toContain('Authorization');
+    expect(output).not.toContain('X-Security-Token');
+  });
 });
 
 describe('ControlPlaneClient.invoke', () => {
@@ -139,6 +175,22 @@ describe('ControlPlaneClient.invoke', () => {
       throw error;
     })).rejects.toBe(error);
     expect(calls).toBe(2);
+  });
+
+  it('retries wrapped connection errors identified by errno text', async () => {
+    const cp = new ControlPlaneClient({ client: FAKE_CLIENT, retryTimes: 2 });
+    let calls = 0;
+
+    const result = await cp.invoke('ShowCoreRuntime', async () => {
+      calls += 1;
+      if (calls < 3) {
+        throw new Error('connect ECONNREFUSED 127.0.0.1:1');
+      }
+      return 'ok';
+    });
+
+    expect(result).toBe('ok');
+    expect(calls).toBe(3);
   });
 
   it('does not retry non-network errors without an HTTP status', async () => {

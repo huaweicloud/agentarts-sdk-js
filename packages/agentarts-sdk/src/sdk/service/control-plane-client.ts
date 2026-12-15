@@ -8,10 +8,10 @@
 
 import { AgentArtsClient } from '@huaweicloud/huaweicloud-sdk-agentarts';
 import { BasicCredentials, GlobalCredentials, Region } from '@huaweicloud/huaweicloud-sdk-core';
-import { Agent as HttpsAgent } from 'node:https';
 import { getControlPlaneEndpoint, getRegion } from '../utils/constant.js';
 import { getLogger, type Logger } from '../utils/logging.js';
 import { createCredential } from '../utils/metadata.js';
+import { buildSslRequestOptions } from '../utils/http-options.js';
 
 export interface ControlPlaneClientOptions {
   /** Region id; defaults to `getRegion()` (HUAWEICLOUD_SDK_REGION / HUAWEICLOUD_REGION / OS_REGION_NAME). */
@@ -26,6 +26,8 @@ export interface ControlPlaneClientOptions {
   retryTimes?: number;
   /** Explicit credential; when omitted, prefer {@link ControlPlaneClient.create} for the provider chain. */
   credential?: BasicCredentials | GlobalCredentials;
+  /** CA bundle path used when verification is enabled with a private CA. */
+  caPath?: string;
   /** Pre-built generated client (tests / advanced wiring). */
   client?: AgentArtsClient;
 }
@@ -72,8 +74,10 @@ export class ControlPlaneClient {
           axiosRequestConfig: {
             timeout: Math.round(this.timeoutSeconds * 1000),
             ...(options.ignoreSslVerification
-              ? { httpsAgent: new HttpsAgent({ rejectUnauthorized: false }) }
-              : {}),
+              ? buildSslRequestOptions(false).axiosRequestConfig
+              : options.caPath
+                ? buildSslRequestOptions(options.caPath).axiosRequestConfig
+                : {}),
           },
         });
       const credential = options.credential;
@@ -81,6 +85,7 @@ export class ControlPlaneClient {
         builder.withCredential(credential);
       }
       this.client = builder.build();
+      ControlPlaneClient.sanitizeUpstreamHttpLogging(this.client);
     }
 
     this.logger.info(
@@ -101,6 +106,31 @@ export class ControlPlaneClient {
     }
     const credential = await createCredential();
     return new ControlPlaneClient({ ...options, credential });
+  }
+
+  /**
+   * The upstream core logger dumps the whole failing request (headers and body, including
+   * Authorization/X-Security-Token) at ERROR level. Replace it with a status-only logger so CLI
+   * pipeline logs never contain credentials.
+   */
+  private static sanitizeUpstreamHttpLogging(client: unknown): void {
+    const httpClient = (client as { hcClient?: { httpClient?: { _logger?: unknown } } })
+      ?.hcClient?.httpClient;
+    if (!httpClient) {
+      return;
+    }
+    const logger = getLogger('service.control-plane.upstream');
+    httpClient._logger = {
+      debug: () => undefined,
+      info: () => undefined,
+      warn: () => undefined,
+      error: (message: unknown, error?: { status?: unknown; requestId?: unknown }) => {
+        logger.error(`${String(message)} status=${error?.status} request_id=${error?.requestId}`);
+      },
+      setLevel: () => undefined,
+      getLevel: () => 'error',
+      setName: () => undefined,
+    };
   }
 
   /** The generated management-plane client (async; one client covers every generated method). */
@@ -155,7 +185,7 @@ export class ControlPlaneClient {
       'ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH',
     ]);
     if (typeof code === 'string' && connectionCodes.has(code)
-        || /socket hang up|network error|connection (?:error|refused|reset|closed)|fetch failed/i.test(message)) {
+        || /ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|socket hang up|network error|connect ECONN|connection (?:error|refused|reset|closed)|fetch failed/i.test(message)) {
       return 'connection';
     }
     return 'unknown';

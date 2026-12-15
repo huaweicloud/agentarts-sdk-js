@@ -222,6 +222,18 @@ describe('create', () => {
     );
   });
 
+  it('fails when the agency exists but its policy cannot be confirmed', async () => {
+    controlPlaneMocks.iam.createAgencyWithPolicy.mockRejectedValueOnce(
+      new Error("Agency 'AgentArtsCoreGateway' already exists but cannot be found in list"),
+    );
+
+    const result = await runGateway(['create', '--name', 'test-gateway']);
+
+    expect(process.exitCode).not.toBe(0);
+    expect(result).toContain('Failed to create agency with policy');
+    expect(controlPlaneMocks.client.createCoreGateway).not.toHaveBeenCalled();
+  });
+
   it('skips the agency bootstrap when --agency-name is given', async () => {
     await runGateway(['create', '--name', 'test-gateway', '--agency-name', 'my-agency']);
 

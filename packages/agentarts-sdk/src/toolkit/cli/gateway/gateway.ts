@@ -246,8 +246,7 @@ async function ensureAgencyName(verifySsl: boolean): Promise<string> {
     const status = (error as any)?.statusCode ?? (error as any)?.httpStatusCode;
     const message = String(error);
     const alreadyExists = status === 409
-      || /(?:^|\D)409(?:\D|$)/.test(message)
-      || /already exists/i.test(message);
+      || /(?:^|\D)409(?:\D|$)/.test(message);
     if (!alreadyExists) {
       throw new Error(
         `Failed to create agency with policy. Please provide a valid agency_name parameter. ` +

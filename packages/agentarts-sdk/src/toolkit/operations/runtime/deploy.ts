@@ -138,6 +138,7 @@ export async function createAgentartsRuntime(
     const control = await ControlPlaneClient.create({
       ...(agentRegion ? { region: agentRegion } : {}),
       ignoreSslVerification: verifySsl === false,
+    ...(typeof verifySsl === 'string' ? { caPath: verifySsl } : {}),
     });
     const client = control.getClient();
 
