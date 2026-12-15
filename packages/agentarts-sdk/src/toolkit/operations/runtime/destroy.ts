@@ -90,7 +90,7 @@ export async function destroyAgent(
     );
 
     const verifySsl = !(options.skipSslVerification ?? false);
-    const control = new ControlPlaneClient({
+    const control = await ControlPlaneClient.create({
       region: actualRegion,
       ignoreSslVerification: !verifySsl,
     });
@@ -99,7 +99,8 @@ export async function destroyAgent(
     const listing = await control.invoke('ListCoreRuntimes', () =>
       client.listCoreRuntimes(new ListCoreRuntimesRequest().withName(agentName!).withMatchType('EXACT')),
     );
-    const items: any[] = Array.isArray(listing?.items) ? (listing.items as any[]) : [];
+    const items: any[] = Array.isArray(listing) ? listing
+      : Array.isArray(listing?.items) ? (listing.items as any[]) : [];
     const target = items.find((item) => item['name'] === agentName) ?? null;
 
     if (target !== null) {

@@ -19,8 +19,11 @@
 ```ts
 import { ControlPlaneClient } from '@huaweicloud/agentarts-sdk';
 
-const cp = new ControlPlaneClient({ region: 'cn-southwest-2' });
+// 完整凭据链：环境变量 → profile 文件 → 实例元数据
+const cp = await ControlPlaneClient.create({ region: 'cn-southwest-2' });
 ```
+
+`new ControlPlaneClient(options)` 仍可用于显式传入凭据或仅使用 AK/SK 环境变量；需要临时凭证（security token）、IdP 或 profile/元数据凭据时，请使用 `ControlPlaneClient.create()`。
 
 区域与访问密钥的配置方式与原有方式一致，详见[环境变量配置](environment_variables.md)。`ignoreSslVerification`、`timeoutSeconds`、`retryTimes`等构造参数与异常说明请参见[管理面 API 调用方式说明](management_plane_migration.md)。
 

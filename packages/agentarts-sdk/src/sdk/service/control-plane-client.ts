@@ -11,6 +11,7 @@ import { BasicCredentials, GlobalCredentials, Region } from '@huaweicloud/huawei
 import { Agent as HttpsAgent } from 'node:https';
 import { getControlPlaneEndpoint, getRegion } from '../utils/constant.js';
 import { getLogger, type Logger } from '../utils/logging.js';
+import { createCredential } from '../utils/metadata.js';
 
 export interface ControlPlaneClientOptions {
   /** Region id; defaults to `getRegion()` (HUAWEICLOUD_SDK_REGION / HUAWEICLOUD_REGION / OS_REGION_NAME). */
@@ -23,7 +24,7 @@ export interface ControlPlaneClientOptions {
   timeoutSeconds?: number;
   /** Retry times for connection/timeout failures, 0-30 (default 0; service-side errors are not retried). */
   retryTimes?: number;
-  /** Explicit credential; when omitted the core SDK resolves AK/SK from the environment. */
+  /** Explicit credential; when omitted, prefer {@link ControlPlaneClient.create} for the provider chain. */
   credential?: BasicCredentials | GlobalCredentials;
   /** Pre-built generated client (tests / advanced wiring). */
   client?: AgentArtsClient;
@@ -75,12 +76,7 @@ export class ControlPlaneClient {
               : {}),
           },
         });
-      const credential = options.credential
-        ?? (process.env.HUAWEICLOUD_SDK_AK && process.env.HUAWEICLOUD_SDK_SK
-          ? new BasicCredentials()
-              .withAk(process.env.HUAWEICLOUD_SDK_AK)
-              .withSk(process.env.HUAWEICLOUD_SDK_SK)
-          : undefined);
+      const credential = options.credential;
       if (credential) {
         builder.withCredential(credential);
       }
@@ -92,6 +88,19 @@ export class ControlPlaneClient {
       + `timeoutSeconds=${this.timeoutSeconds} retryTimes=${this.retryTimes} `
       + `ssl=${options.ignoreSslVerification ? 'ignore' : 'verify'}`,
     );
+  }
+
+  /**
+   * Build a client that resolves credentials through the SDK provider chain
+   * (environment -> profile file -> instance metadata), matching the legacy
+   * high-level clients, including temporary-credential security tokens and IdP inputs.
+   */
+  static async create(options: ControlPlaneClientOptions = {}): Promise<ControlPlaneClient> {
+    if (options.client || options.credential) {
+      return new ControlPlaneClient(options);
+    }
+    const credential = await createCredential();
+    return new ControlPlaneClient({ ...options, credential });
   }
 
   /** The generated management-plane client (async; one client covers every generated method). */
@@ -128,16 +137,28 @@ export class ControlPlaneClient {
   }
 
   private isRetryable(error: unknown): boolean {
-    const status = httpStatus(error);
-    return status === undefined;
+    const classification = this.classify(error);
+    return classification === 'timeout' || classification === 'connection';
   }
 
   private classify(error: unknown): string {
     if (httpStatus(error) !== undefined) {
       return 'service';
     }
+    const code = (error as { code?: unknown } | null)?.code;
     const message = error instanceof Error ? error.message : String(error);
-    return /timeout|timed out/i.test(message) ? 'timeout' : 'connection';
+    const timeoutCodes = new Set(['ETIMEDOUT', 'ESOCKETTIMEDOUT', 'ECONNABORTED']);
+    if (typeof code === 'string' && timeoutCodes.has(code) || /timeout|timed out/i.test(message)) {
+      return 'timeout';
+    }
+    const connectionCodes = new Set([
+      'ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH',
+    ]);
+    if (typeof code === 'string' && connectionCodes.has(code)
+        || /socket hang up|network error|connection (?:error|refused|reset|closed)|fetch failed/i.test(message)) {
+      return 'connection';
+    }
+    return 'unknown';
   }
 
   private logFailure(operation: string, error: unknown): void {

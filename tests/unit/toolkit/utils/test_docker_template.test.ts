@@ -36,4 +36,18 @@ describe('renderDockerfile', () => {
     expect(dockerfile).toContain('groupadd -g 1000 appuser');
     expect(dockerfile).toContain('useradd -u 1000 -g 1000');
   });
+
+  it('detects node base images behind a registry prefix', () => {
+    const dockerfile = renderDockerfile('docker.io/library/node:22');
+
+    expect(dockerfile).toContain('groupadd -g 1001 appuser');
+    expect(dockerfile).toContain('useradd -u 1001 -g 1001');
+  });
+
+  it('keeps explicit uid/gid values for node base images', () => {
+    const dockerfile = renderDockerfile('node:22', null, null, 8080, 'appuser', 1200, 1201);
+
+    expect(dockerfile).toContain('groupadd -g 1201 appuser');
+    expect(dockerfile).toContain('useradd -u 1200 -g 1201');
+  });
 });

@@ -47,6 +47,8 @@ vi.mock('agentarts-sdk/sdk/service/control-plane-client', () => {
       invoke: (_operation: string, call: () => Promise<any>) => call(),
     };
   });
+  (controlPlaneMocks.ControlPlaneClient as any).create = vi.fn(async (options: any) =>
+    new controlPlaneMocks.ControlPlaneClient(options));
   return { ControlPlaneClient: controlPlaneMocks.ControlPlaneClient };
 });
 

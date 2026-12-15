@@ -65,8 +65,8 @@ function resourceId(value: string): string {
 }
 
 /** `ControlPlaneClient` used for gateway management calls. */
-function getGatewayControl(verifySsl = true): ControlPlaneClient {
-  return new ControlPlaneClient({ ignoreSslVerification: !verifySsl });
+async function getGatewayControl(verifySsl = true): Promise<ControlPlaneClient> {
+  return ControlPlaneClient.create({ ignoreSslVerification: !verifySsl });
 }
 
 /** Response body without the transport status field added by the SDK client. */
@@ -245,7 +245,9 @@ async function ensureAgencyName(verifySsl: boolean): Promise<string> {
     // so check both the status code and the message text.
     const status = (error as any)?.statusCode ?? (error as any)?.httpStatusCode;
     const message = String(error);
-    const alreadyExists = status === 409 || message.includes('409') || /already exists/i.test(message);
+    const alreadyExists = status === 409
+      || /(?:^|\D)409(?:\D|$)/.test(message)
+      || /already exists/i.test(message);
     if (!alreadyExists) {
       throw new Error(
         `Failed to create agency with policy. Please provide a valid agency_name parameter. ` +
@@ -302,13 +304,13 @@ export function createGatewayCommand(): Command {
         body.protocolType = options.protocolType ?? 'mcp';
         body.authorizerType = options.authorizerType ?? 'iam';
         body.agencyName = agencyName;
-        body.authorizerConfiguration = authorizerConfiguration;
-        body.protocolConfiguration = protocolConfiguration;
+        body.authorizerConfiguration = authorizerConfiguration ?? undefined;
+        body.protocolConfiguration = protocolConfiguration ?? undefined;
         body.logDeliveryConfiguration = logDeliveryConfiguration;
         body.outboundNetworkConfiguration = outboundNetworkConfiguration;
-        body.tags = tags;
+        body.tags = tags ?? undefined;
 
-        const control = getGatewayControl(verifySsl);
+        const control = await getGatewayControl(verifySsl);
         const result = await callGenerated('CreateCoreGateway', control, () =>
           control.getClient().createCoreGateway(new CreateCoreGatewayRequest().withBody(body)),
         );
@@ -363,11 +365,11 @@ export function createGatewayCommand(): Command {
 
         const body = new UpdateCoreGatewayRequestBody();
         body.description = options.description;
-        body.protocolConfiguration = protocolConfiguration;
-        body.logDeliveryConfiguration = logDeliveryConfiguration;
-        body.tags = tags;
+        body.protocolConfiguration = protocolConfiguration ?? undefined;
+        body.logDeliveryConfiguration = logDeliveryConfiguration ?? undefined;
+        body.tags = tags ?? undefined;
 
-        const control = getGatewayControl(!options.skipSslVerification);
+        const control = await getGatewayControl(!options.skipSslVerification);
         const result = await callGenerated('UpdateCoreGateway', control, () =>
           control
             .getClient()
@@ -407,7 +409,7 @@ export function createGatewayCommand(): Command {
           return;
         }
 
-        const control = getGatewayControl(!options.skipSslVerification);
+        const control = await getGatewayControl(!options.skipSslVerification);
         const result = await callGenerated('DeleteCoreGateway', control, () =>
           control
             .getClient()
@@ -431,7 +433,7 @@ export function createGatewayCommand(): Command {
     .option('-k, --skip-ssl-verification', 'Skip SSL certificate verification', false)
     .action(async (gatewayId: string, options: Record<string, any>) => {
       try {
-        const control = getGatewayControl(!options.skipSslVerification);
+        const control = await getGatewayControl(!options.skipSslVerification);
         const result = await callGenerated('ShowCoreGateway', control, () =>
           control
             .getClient()
@@ -497,7 +499,7 @@ export function createGatewayCommand(): Command {
         request.withLimit(limit);
         request.withOffset(offset);
 
-        const control = getGatewayControl(!options.skipSslVerification);
+        const control = await getGatewayControl(!options.skipSslVerification);
         const result = await callGenerated('ListCoreGateways', control, () =>
           control.getClient().listCoreGateways(request),
         );
@@ -543,7 +545,7 @@ export function createGatewayCommand(): Command {
         body.targetConfiguration = targetConfiguration;
         body.credentialProviderConfiguration = credentialProviderConfiguration;
 
-        const control = getGatewayControl(!options.skipSslVerification);
+        const control = await getGatewayControl(!options.skipSslVerification);
         const result = await callGenerated('CreateCoreGatewayTarget', control, () =>
           control
             .getClient()
@@ -606,10 +608,10 @@ export function createGatewayCommand(): Command {
         const body = new UpdateCoreGatewayTargetRequestBody();
         body.name = options.name;
         body.description = options.description;
-        body.targetConfiguration = targetConfiguration;
-        body.credentialProviderConfiguration = credentialProviderConfiguration;
+        body.targetConfiguration = targetConfiguration ?? undefined;
+        body.credentialProviderConfiguration = credentialProviderConfiguration ?? undefined;
 
-        const control = getGatewayControl(!options.skipSslVerification);
+        const control = await getGatewayControl(!options.skipSslVerification);
         const result = await callGenerated('UpdateCoreGatewayTarget', control, () =>
           control
             .getClient()
@@ -653,7 +655,7 @@ export function createGatewayCommand(): Command {
           return;
         }
 
-        const control = getGatewayControl(!options.skipSslVerification);
+        const control = await getGatewayControl(!options.skipSslVerification);
         const result = await callGenerated('DeleteCoreGatewayTarget', control, () =>
           control
             .getClient()
@@ -682,7 +684,7 @@ export function createGatewayCommand(): Command {
     .option('-k, --skip-ssl-verification', 'Skip SSL certificate verification', false)
     .action(async (gatewayId: string, targetId: string, options: Record<string, any>) => {
       try {
-        const control = getGatewayControl(!options.skipSslVerification);
+        const control = await getGatewayControl(!options.skipSslVerification);
         const result = await callGenerated('ShowCoreGatewayTarget', control, () =>
           control
             .getClient()
@@ -721,7 +723,7 @@ export function createGatewayCommand(): Command {
           .withLimit(limit)
           .withOffset(offset);
 
-        const control = getGatewayControl(!options.skipSslVerification);
+        const control = await getGatewayControl(!options.skipSslVerification);
         const result = await callGenerated('ListCoreGatewayTargets', control, () =>
           control.getClient().listCoreGatewayTargets(request),
         );

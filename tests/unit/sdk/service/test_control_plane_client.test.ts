@@ -106,4 +106,16 @@ describe('ControlPlaneClient.invoke', () => {
     })).rejects.toBe(error);
     expect(calls).toBe(2);
   });
+
+  it('does not retry non-network errors without an HTTP status', async () => {
+    const cp = new ControlPlaneClient({ client: FAKE_CLIENT, retryTimes: 3 });
+    let calls = 0;
+    const error = new TypeError('Cannot read properties of undefined');
+
+    await expect(cp.invoke('ShowCoreRuntime', async () => {
+      calls += 1;
+      throw error;
+    })).rejects.toBe(error);
+    expect(calls).toBe(1);
+  });
 });

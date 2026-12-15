@@ -28,7 +28,7 @@ describe('NetworkConfig.toDict', () => {
     expect(config.toDict()).toEqual({ network_mode: 'PUBLIC' });
   });
 
-  it('keeps a fully configured vpc_config', () => {
+  it('keeps a fully configured vpc_config and drops its empty values', () => {
     const config = new NetworkConfig({
       networkMode: 'VPC',
       vpcConfig: { vpcId: 'vpc-1', subnetId: 'subnet-1', securityGroupId: [] },
@@ -36,6 +36,19 @@ describe('NetworkConfig.toDict', () => {
 
     const dict = config.toDict();
     expect(dict['network_mode']).toBe('VPC');
-    expect(dict['vpc_config']).toEqual({ vpc_id: 'vpc-1', subnet_id: 'subnet-1', security_group_id: [] });
+    expect(dict['vpc_config']).toEqual({ vpc_id: 'vpc-1', subnet_id: 'subnet-1' });
+  });
+
+  it('keeps configured security groups while dropping other empty values', () => {
+    const config = new NetworkConfig({
+      networkMode: 'VPC',
+      vpcConfig: { vpcId: 'vpc-1', subnetId: 'subnet-1', securityGroupId: ['sg-1'] },
+    } as any);
+
+    expect(config.toDict()['vpc_config']).toEqual({
+      vpc_id: 'vpc-1',
+      subnet_id: 'subnet-1',
+      security_group_id: ['sg-1'],
+    });
   });
 });

@@ -178,7 +178,7 @@ export async function _checkFileTransferEnabled(
   agentId?: string | null,
   verifySsl: boolean | string = true,
 ): Promise<void> {
-  const control = _controlPlaneClient(region, verifySsl);
+  const control = await _controlPlaneClient(region, verifySsl);
   const client = control.getClient();
 
   let agentDetail: any = null;
@@ -220,8 +220,8 @@ export async function _checkFileTransferEnabled(
  * generated client only models "verify" and "skip", so a CA bundle path keeps
  * verification enabled.
  */
-function _controlPlaneClient(region: string, verifySsl: boolean | string): ControlPlaneClient {
-  return new ControlPlaneClient({
+async function _controlPlaneClient(region: string, verifySsl: boolean | string): Promise<ControlPlaneClient> {
+  return ControlPlaneClient.create({
     ...(region ? { region } : {}),
     ignoreSslVerification: verifySsl === false,
   });
@@ -238,7 +238,8 @@ async function _findRuntimeIdByName(
       new ListCoreRuntimesRequest().withName(agentName).withMatchType('EXACT'),
     ),
   );
-  const items: any[] = Array.isArray(listing?.items) ? (listing.items as any[]) : [];
+  const items: any[] = Array.isArray(listing) ? listing
+    : Array.isArray(listing?.items) ? (listing.items as any[]) : [];
   const match = items.find((item) => item['name'] === agentName) ?? null;
   return match === null ? null : String(match['id'] ?? '');
 }
@@ -288,7 +289,7 @@ export async function _getDataEndpoint(
   let dataEndpoint: string | null = getRuntimeDataPlaneEndpoint() || null;
 
   if (!dataEndpoint) {
-    const control = _controlPlaneClient(region, verifySsl);
+    const control = await _controlPlaneClient(region, verifySsl);
     const client = control.getClient();
 
     if (agentId) {

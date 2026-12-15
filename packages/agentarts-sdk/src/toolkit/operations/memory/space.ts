@@ -114,11 +114,11 @@ export interface ListSpacesOptions extends SpaceOperationOptions {
  * @param region Region name (optional, defaults to cn-north-4).
  * @param verifySsl SSL verification setting (default: true).
  */
-export function _getClient(
+export async function _getClient(
   region?: string | null,
   verifySsl: boolean | string = true,
-): ControlPlaneClient {
-  return new ControlPlaneClient({
+): Promise<ControlPlaneClient> {
+  return ControlPlaneClient.create({
     ...(region ? { region } : {}),
     ignoreSslVerification: verifySsl === false,
   });
@@ -204,7 +204,7 @@ export async function createSpace(
 ): Promise<SpaceResult> {
   try {
     const verifySsl = !options.skipSslVerification;
-    const control = _getClient(options.region, verifySsl);
+    const control = await _getClient(options.region, verifySsl);
     const client = control.getClient();
 
     // The control plane mints an API Key first, then binds it to the space via
@@ -270,7 +270,7 @@ export async function createSpace(
 export async function getSpace(spaceId: string, options: SpaceOperationOptions = {}): Promise<SpaceResult> {
   try {
     const verifySsl = !options.skipSslVerification;
-    const control = _getClient(options.region, verifySsl);
+    const control = await _getClient(options.region, verifySsl);
     const response = await _invoke(control, 'ShowCoreSpace', () =>
       control.getClient().showCoreSpace(new ShowCoreSpaceRequest().withSpaceId(spaceId)),
     );
@@ -295,7 +295,7 @@ export async function listSpaces(options: ListSpacesOptions = {}): Promise<Space
     const limit = options.limit ?? 20;
     const offset = options.offset ?? 0;
     const verifySsl = !options.skipSslVerification;
-    const control = _getClient(options.region, verifySsl);
+    const control = await _getClient(options.region, verifySsl);
     const response = await _invoke(control, 'ListCoreSpaces', () =>
       control.getClient().listCoreSpaces(new ListCoreSpacesRequest().withLimit(limit).withOffset(offset)),
     );
@@ -326,7 +326,7 @@ export async function updateSpace(
 ): Promise<SpaceResult> {
   try {
     const verifySsl = !options.skipSslVerification;
-    const control = _getClient(options.region, verifySsl);
+    const control = await _getClient(options.region, verifySsl);
 
     const body = new UpdateCoreSpaceRequestBody();
     body.name = options.name ?? undefined;
@@ -367,7 +367,7 @@ export async function deleteSpace(
 ): Promise<SpaceResult> {
   try {
     const verifySsl = !options.skipSslVerification;
-    const control = _getClient(options.region, verifySsl);
+    const control = await _getClient(options.region, verifySsl);
     await _invoke(control, 'DeleteCoreSpace', () =>
       control.getClient().deleteCoreSpace(new DeleteCoreSpaceRequest().withSpaceId(spaceId)),
     );

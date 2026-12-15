@@ -54,10 +54,11 @@ export function renderDockerfile(
 
   // Official node:<version> images already ship uid/gid 1000; creating that uid again
   // fails the build (`groupadd: GID '1000' already exists`). Use 1001 for node bases
-  // and keep the caller-provided ids for custom base images.
-  const usesNodeBaseImage = /^node:/.test(baseImage.trim());
-  const effectiveUserId = usesNodeBaseImage ? 1001 : userId;
-  const effectiveGroupId = usesNodeBaseImage ? 1001 : groupId;
+  // (also behind a registry/repository prefix) and keep explicit caller ids.
+  const imageName = baseImage.trim().split('/').pop() ?? '';
+  const usesNodeBaseImage = /^node:/.test(imageName);
+  const effectiveUserId = usesNodeBaseImage && userId === 1000 ? 1001 : userId;
+  const effectiveGroupId = usesNodeBaseImage && groupId === 1000 ? 1001 : groupId;
 
   const userSection = `# Create non-root user for security
 RUN groupadd -g ${effectiveGroupId} ${userName} && \\

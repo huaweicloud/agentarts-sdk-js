@@ -14,7 +14,7 @@
 import { ControlPlaneClient } from '@huaweicloud/agentarts-sdk';
 import { ListCoreRuntimesRequest } from '@huaweicloud/huaweicloud-sdk-agentarts';
 
-const cp = new ControlPlaneClient({ region: 'cn-southwest-2' });
+const cp = await ControlPlaneClient.create({ region: 'cn-southwest-2' });
 const resp = await cp.getClient().listCoreRuntimes(new ListCoreRuntimesRequest());
 console.log(resp.total);
 ```

@@ -134,7 +134,7 @@ export async function createAgentartsRuntime(
   console.print(`[bold cyan]Creating AgentArts runtime: [cyan]${agentName}[/cyan]...`);
 
   try {
-    const control = new ControlPlaneClient({
+    const control = await ControlPlaneClient.create({
       ...(agentRegion ? { region: agentRegion } : {}),
       ignoreSslVerification: verifySsl === false,
     });
@@ -254,7 +254,8 @@ export async function createAgentartsRuntime(
         new ListCoreRuntimesRequest().withName(agentName).withMatchType('EXACT'),
       ),
     );
-    const items: any[] = Array.isArray(listing?.items) ? (listing.items as any[]) : [];
+    const items: any[] = Array.isArray(listing) ? listing
+      : Array.isArray(listing?.items) ? (listing.items as any[]) : [];
     const existing = items.find((item) => item['name'] === agentName) ?? null;
 
     let response: any;
@@ -625,7 +626,7 @@ export async function deployProject(options: DeployProjectOptions = {}): Promise
 
   const versionDetail = agent['version_detail'] || {};
   const invokeConfigResponse = versionDetail['invoke_config'] || {};
-  const accessEndpoint = invokeConfigResponse['access_endpoint'];
+  const accessEndpoint = agent['access_endpoint'] ?? invokeConfigResponse['access_endpoint'];
   if (accessEndpoint) {
     summary += `[cyan]Access Endpoint:[/cyan] [white]${accessEndpoint}[/white]`;
   }

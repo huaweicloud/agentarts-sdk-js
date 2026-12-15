@@ -617,6 +617,15 @@ export class NetworkConfig {
     const dict = dropEmpty(excludeNone(dumpPlain(this)));
     const vpc = dict['vpc_config'] as ConfigDict | undefined;
     if (vpc) {
+      for (const key of Object.keys(vpc)) {
+        const value = vpc[key];
+        if (value === null || value === undefined
+            || (Array.isArray(value) && value.length === 0)
+            || (typeof value === 'object' && !Array.isArray(value)
+              && Object.keys(value as Record<string, unknown>).length === 0)) {
+          delete vpc[key];
+        }
+      }
       const vpcId = typeof vpc['vpc_id'] === 'string' ? vpc['vpc_id'].trim() : '';
       const subnetId = typeof vpc['subnet_id'] === 'string' ? vpc['subnet_id'].trim() : '';
       if (!vpcId || !subnetId) {

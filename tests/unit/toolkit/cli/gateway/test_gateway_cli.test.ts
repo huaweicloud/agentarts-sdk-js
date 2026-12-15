@@ -48,6 +48,8 @@ vi.mock('agentarts-sdk/sdk/service/control-plane-client', () => {
       invoke: (_operation: string, call: () => Promise<any>) => call(),
     };
   });
+  (controlPlaneMocks.ControlPlaneClient as any).create = vi.fn(async (options: any) =>
+    new controlPlaneMocks.ControlPlaneClient(options));
   return { ControlPlaneClient: controlPlaneMocks.ControlPlaneClient };
 });
 
@@ -191,6 +193,16 @@ describe('create', () => {
     // Generated extras stay unset and are therefore not serialized.
     expect(JSON.parse(JSON.stringify(body))).not.toHaveProperty('agent_gateway_id');
     expect(JSON.parse(JSON.stringify(body))).not.toHaveProperty('is_check_permission');
+  });
+
+  it('omits optional JSON fields instead of sending null', async () => {
+    await runGateway(['create', '--name', 'test-gateway']);
+
+    const request = controlPlaneMocks.client.createCoreGateway.mock.calls[0]![0];
+    const wire = JSON.parse(JSON.stringify(request.body));
+    expect(wire).not.toHaveProperty('authorizer_configuration');
+    expect(wire).not.toHaveProperty('protocol_configuration');
+    expect(wire).not.toHaveProperty('tags');
   });
 
   it('generates a gateway name when none is given', async () => {
