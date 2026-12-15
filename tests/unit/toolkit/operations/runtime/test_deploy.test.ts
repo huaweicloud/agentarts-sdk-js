@@ -350,6 +350,19 @@ describe('createAgentartsRuntime update path', () => {
     expect(request.runtimeId).toBe('rt-9');
   });
 
+  it('updates the existing runtime when list returns a bare array', async () => {
+    controlPlaneMocks.client.listCoreRuntimes.mockResolvedValue([
+      { id: 'rt-9', name: 'test-agent' },
+    ]);
+
+    const result = await createAgentartsRuntime('test-agent', SWR_IMAGE, 'cn-north-4');
+
+    expect(result).not.toBeNull();
+    expect(controlPlaneMocks.client.updateCoreRuntime).toHaveBeenCalledTimes(1);
+    const request = controlPlaneMocks.client.updateCoreRuntime.mock.calls[0]![0];
+    expect(request.runtimeId).toBe('rt-9');
+  });
+
   it('matches the exact name only', async () => {
     controlPlaneMocks.client.listCoreRuntimes.mockResolvedValue({
       items: [{ id: 'rt-other', name: 'test-agent-canary' }],

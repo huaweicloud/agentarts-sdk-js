@@ -28,6 +28,7 @@ import { ControlPlaneClient } from '../../../sdk/service/control-plane-client.js
 import { SWRClient } from '../../../sdk/service/swr-client.js';
 import { getRegion } from '../../../sdk/utils/constant.js';
 import { console, echoError, echoInfo, echoSuccess } from '../../utils/common.js';
+import { _accessEndpointOf } from './invoke.js';
 import {
   buildDockerImage,
   checkDockerAvailable,
@@ -624,9 +625,7 @@ export async function deployProject(options: DeployProjectOptions = {}): Promise
     `[cyan]Image:[/cyan] [white]${finalSwrImage}[/white]\n` +
     `[cyan]Region:[/cyan] [yellow]${region}[/yellow]\n`;
 
-  const versionDetail = agent['version_detail'] || {};
-  const invokeConfigResponse = versionDetail['invoke_config'] || {};
-  const accessEndpoint = agent['access_endpoint'] ?? invokeConfigResponse['access_endpoint'];
+  const accessEndpoint = _accessEndpointOf(agent);
   if (accessEndpoint) {
     summary += `[cyan]Access Endpoint:[/cyan] [white]${accessEndpoint}[/white]`;
   }

@@ -252,7 +252,7 @@ async function _findRuntimeIdByName(
  * returning the nested value, so prefer the documented top-level field and fall
  * back to the nested one.
  */
-function _accessEndpointOf(detail: any): string | null {
+export function _accessEndpointOf(detail: any): string | null {
   if (!detail) {
     return null;
   }

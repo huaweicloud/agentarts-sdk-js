@@ -6,7 +6,10 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createServer } from 'node:http';
+import { ListCoreRuntimesRequest } from '@huaweicloud/huaweicloud-sdk-agentarts';
 import type { AgentArtsClient } from '@huaweicloud/huaweicloud-sdk-agentarts';
+import { BasicCredentials } from '@huaweicloud/huaweicloud-sdk-core';
 
 import { ControlPlaneClient } from 'agentarts-sdk/sdk/service/control-plane-client';
 
@@ -60,6 +63,37 @@ describe('ControlPlaneClient construction', () => {
     expect(() => new ControlPlaneClient({ client: FAKE_CLIENT, timeoutSeconds: 0 })).toThrow(/timeoutSeconds/);
     expect(() => new ControlPlaneClient({ client: FAKE_CLIENT, retryTimes: -1 })).toThrow(/retryTimes/);
     expect(() => new ControlPlaneClient({ client: FAKE_CLIENT, retryTimes: 31 })).toThrow(/retryTimes/);
+  });
+});
+
+describe('ControlPlaneClient real builder', () => {
+  it('signs and sends through the generated client', async () => {
+    let requestedPath = '';
+    let authorization = '';
+    const server = createServer((req, res) => {
+      requestedPath = req.url ?? '';
+      authorization = String(req.headers.authorization ?? '');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ total: 0, items: [] }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    const port = typeof address === 'object' && address !== null ? address.port : 0;
+
+    try {
+      const cp = new ControlPlaneClient({
+        region: 'cn-north-4',
+        endpoint: `http://127.0.0.1:${port}`,
+        credential: new BasicCredentials()
+          .withAk('unit-test-ak').withSk('unit-test-sk').withProjectId('unit-test-project'),
+      });
+      const response = await cp.getClient().listCoreRuntimes(new ListCoreRuntimesRequest());
+      expect(response.total).toBe(0);
+      expect(requestedPath).toContain('/v1/core/runtimes');
+      expect(authorization).toContain('SDK-HMAC-SHA256');
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
   });
 });
 

@@ -25,6 +25,7 @@ import { join } from 'node:path';
 
 import {
   InvokeMode,
+  _accessEndpointOf,
   _ensureHttps,
   _resolveAgentInfo,
   _validateAndNormalizeCustomPath,
@@ -310,5 +311,20 @@ describe('invokeAgent with a custom path', () => {
 
     const options = mockInvoke.mock.calls[0]![3] as Record<string, any>;
     expect(options['customPath']).toBe('api/v2/stream');
+  });
+});
+
+describe('_accessEndpointOf', () => {
+  it('prefers the top-level access_endpoint and falls back to the nested field', () => {
+    expect(_accessEndpointOf({
+      access_endpoint: 'https://top.example.com',
+      version_detail: { invoke_config: { access_endpoint: 'https://nested.example.com' } },
+    })).toBe('https://top.example.com');
+
+    expect(_accessEndpointOf({
+      version_detail: { invoke_config: { access_endpoint: 'https://nested.example.com' } },
+    })).toBe('https://nested.example.com');
+
+    expect(_accessEndpointOf({})).toBeNull();
   });
 });
