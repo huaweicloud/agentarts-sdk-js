@@ -42,10 +42,13 @@ const resp = await cp.invoke('ListCoreRuntimes', () =>
 
 `invoke(operation, fn)` 对连接/超时类失败按 `retryTimes` 重试，并在最终失败时输出带 operation、endpoint、classification、status、request_id、exception 的诊断日志；服务端错误不重试。
 
-## 使用约定
+## 各服务管理面方法
 
-1. 生成的 Node client 返回服务端 JSON 的普通对象（字段为线上 snake_case 名称）；TypeScript 类型可能滞后于服务，读取时可按需类型断言。
-2. 上游请求类尚未声明的字段（例如 CreateCoreRuntime 的 `invoke_config.url_match_type`）由 SDK/CLI 在内部补充，不属于公开 API；直接调用生成类时按上游现状使用。
-3. UpdateCoreRuntime 对齐上游设计：更新只发送上游声明字段（`invoke_config` 仅 port/protocol），创建专属字段（network_config/agent_gateway_id/arch 等）不会在更新请求中发送。
-4. 知识库（Knowledge Base）管理面接口上游暂未发布，待发布后升级 `@huaweicloud/huaweicloud-sdk-agentarts` 版本即可通过 `getClient()` 直接使用。
-5. 已验证范围：单元测试 + 云端端到端（同 region ARM 构建机）：`init → build → push → deploy → invoke → destroy`，以及 memory、gateway CLI 管理命令。
+具体方法名、请求类/响应类与新的调用方式示例，请参见对应服务的使用指导：
+
+- [Runtime 使用指导](runtime_user_guide.md)（Agent 运行时、访问方式、版本/规格、标签）
+- [Memory 使用指导](memory_user_guide.md)（记忆空间、API Key）
+- [Gateway 使用指导](gateway_user_guide.md)（网关、网关目标）
+- [Tools 使用指导](tools_user_guide.md)（代码解释器）
+
+新增管理面 API 的调用方式与升级上游依赖的方法见[如何新增和调用管理面 API](management_plane_api_extension.md)。

@@ -20,7 +20,7 @@
 import { randomUUID } from 'node:crypto';
 import { RuntimeClient } from '@huaweicloud/agentarts-sdk/sdk/service';
 
-const client = new RuntimeClient({ accessToken: process.env.MANAGED_AGENT_TOKEN });
+const runtimeClient = new RuntimeClient({ accessToken: process.env.MANAGED_AGENT_TOKEN });
 const runtimeName = 'managed-report'; // 替换为调用信息中的完整运行时名称
 const sessionId = randomUUID();      // 同一会话的追问、中断和历史复用此值
 ```
@@ -32,7 +32,7 @@ const sessionId = randomUUID();      // 同一会话的追问、中断和历史�
 ```js
 async function runTurn(body) {
   let question;
-  const events = await client.invokeChat(runtimeName, sessionId, body);
+  const events = await runtimeClient.invokeChat(runtimeName, sessionId, body);
   for await (const { event, data } of events) {
     if (event === 'chat.delta') process.stdout.write(data.content);
     if (event === 'chat.ask_user_question') question = data;
@@ -62,7 +62,7 @@ async function submitAnswers(pending, answers) {
 在聊天流仍被读取时，从按钮回调或并行任务发出控制请求。省略请求体默认执行 `cancel`。`cancel` 和 `supplement` 都结束原流，前者清除待办，后者保留待办。`pause` 和 `resume` 暂停、继续同一次执行，原流保持打开。
 
 ```js
-const result = await client.invokeChatInterrupt(runtimeName, sessionId, { intent: 'pause' });
+const result = await runtimeClient.invokeChatInterrupt(runtimeName, sessionId, { intent: 'pause' });
 if (result.ok) console.log('已暂停', result.request_id);
 // 用户选择继续时，使用同一个 sessionId 发送 { intent: 'resume' }。
 ```
@@ -74,7 +74,7 @@ if (result.ok) console.log('已暂停', result.request_id);
 ```js
 let totalPages = 1;
 for (let pageIdx = 1; pageIdx <= totalPages; pageIdx++) {
-  const page = await client.showChatHistory(runtimeName, sessionId, { pageIdx });
+  const page = await runtimeClient.showChatHistory(runtimeName, sessionId, { pageIdx });
   for await (const { event, data } of page) {
     if (event !== 'history.message') continue;
     if (data.total_pages !== undefined) totalPages = data.total_pages;

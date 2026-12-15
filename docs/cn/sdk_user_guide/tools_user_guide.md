@@ -10,7 +10,7 @@
 ## 环境要求
 
 - Node.js 20 及以上
-- 已安装 AgentArts SDK：`pnpm add agentarts-sdk`（或 `npm install agentarts-sdk`）
+- 已安装 AgentArts SDK：`pnpm add @huaweicloud/agentarts-sdk`（或 `npm install @huaweicloud/agentarts-sdk`）
 
 ## 认证配置
 
@@ -49,8 +49,8 @@ export HUAWEICLOUD_SDK_CODE_INTERPRETER_API_KEY="your-api-key"
 await ci.startSession('my-code-interpreter', 'my-session', 'your-api-key');
 
 // 在 withCodeSession 中传递（第 4 个参数为 authType，第 5 个为 apiKey）
-await withCodeSession('cn-southwest-2', 'my-code-interpreter', async (client) => {
-  await client.executeCode("print('Hello')");
+await withCodeSession('cn-southwest-2', 'my-code-interpreter', async (codeInterpreterClient) => {
+  await codeInterpreterClient.executeCode("print('Hello')");
 }, 'API_KEY', 'your-api-key');
 ```
 
@@ -67,7 +67,7 @@ CodeInterpreter 数据面端点可以通过以下方式配置（按优先级排�
 
 2. **初始化参数**：
    ```ts
-   const client = new CodeInterpreter(
+   const codeInterpreterClient = new CodeInterpreter(
      'cn-southwest-2',
      'https://your-data-endpoint',
    );
@@ -79,36 +79,38 @@ CodeInterpreter 数据面端点可以通过以下方式配置（按优先级排�
 
 ## 快速开始
 
+> 管理面接口（代码解释器创建、查询、更新、删除）的新调用方式见[管理面方法调用](#管理面方法调用)；以下示例为数据面会话用法。
+
 ### 使用 withCodeSession 辅助函数（推荐）
 
 Python 的 `code_session` 是一个上下文管理器；Node.js 版没有 `with` 语法，对应提供
 `withCodeSession(...)` 回调式辅助函数，自动管理会话的启动和停止，推荐用于大多数场景：
 
 ```ts
-import { withCodeSession } from 'agentarts-sdk';
+import { withCodeSession } from '@huaweicloud/agentarts-sdk';
 
 // 使用环境变量中的 API Key
-await withCodeSession('cn-southwest-2', 'my-code-interpreter-name', async (client) => {
+await withCodeSession('cn-southwest-2', 'my-code-interpreter-name', async (codeInterpreterClient) => {
   // 执行代码
-  const result = await client.executeCode("print('Hello, World!')");
+  const result = await codeInterpreterClient.executeCode("print('Hello, World!')");
   console.log(result);
 
   // 执行命令
-  await client.executeCommand('ls -la');
+  await codeInterpreterClient.executeCommand('ls -la');
 
   // 上传文件
-  await client.uploadFile('/home/user/data.csv', 'col1,col2\n1,2\n3,4');
+  await codeInterpreterClient.uploadFile('/home/user/data.csv', 'col1,col2\n1,2\n3,4');
 
   // 下载文件
-  const content = await client.downloadFile('/home/user/output.txt');
+  const content = await codeInterpreterClient.downloadFile('/home/user/output.txt');
 });
 
 // 传入 API Key
 await withCodeSession(
   'cn-southwest-2',
   'my-code-interpreter-name',
-  async (client) => {
-    await client.executeCode('import pandas as pd; print(pd.__version__)');
+  async (codeInterpreterClient) => {
+    await codeInterpreterClient.executeCode('import pandas as pd; print(pd.__version__)');
   },
   'API_KEY',
   'your-api-key',
@@ -118,7 +120,7 @@ await withCodeSession(
 也可以使用 `codeSession(...)` 返回的 `CodeSession` 对象（实现 `AsyncIterable<CodeInterpreter>`）：
 
 ```ts
-import { codeSession } from 'agentarts-sdk';
+import { codeSession } from '@huaweicloud/agentarts-sdk';
 
 for await (const ci of codeSession('cn-southwest-2', 'my-code-interpreter-name')) {
   await ci.executeCode("print('Hello, World!')");
@@ -130,28 +132,138 @@ for await (const ci of codeSession('cn-southwest-2', 'my-code-interpreter-name')
 如果需要更细粒度的控制，可以手动管理会话：
 
 ```ts
-import { CodeInterpreter } from 'agentarts-sdk';
+import { CodeInterpreter } from '@huaweicloud/agentarts-sdk';
 
 // 创建客户端
-const client = new CodeInterpreter('cn-southwest-2');
+const codeInterpreterClient = new CodeInterpreter('cn-southwest-2');
 
 // 启动会话
-const sessionId = await client.startSession(
+const sessionId = await codeInterpreterClient.startSession(
   'my-code-interpreter-name',
   'my-session',
   'your-api-key', // 可选，不传则从环境变量读取
 );
 
 // 执行操作
-await client.executeCode("print('Hello')");
+await codeInterpreterClient.executeCode("print('Hello')");
 
 // 停止会话（可选）
-await client.stopSession();
+await codeInterpreterClient.stopSession();
 ```
 
 ---
 
+## 管理面方法调用
+
+> **须知**
+>
+> 为与华为云SDK保持同步更新，管理面方法的调用方式发生变更，需使用请求类构造参数，调用后返回响应数据。原有调用方式暂时保留，后续不再更新，计划下线，建议您尽快完成切换。
+
+代码解释器的管理面方法通过`ControlPlaneClient`调用。配置项与异常说明请参见[管理面 API 调用方式说明](management_plane_migration.md)。
+
+**表1** 存量管理面方法对照
+
+| 存量方法（暂时保留） | 新方法（`getClient()`） | 说明 |
+| --- | --- | --- |
+| `createCodeInterpreter` | **createCoreCodeInterpreter** | 创建代码解释器 |
+| `listCodeInterpreters` | **listCoreCodeInterpreters** | 查询代码解释器列表 |
+| `getCodeInterpreter` | **showCoreCodeInterpreter** | 获取代码解释器详情 |
+| `updateCodeInterpreter` | **updateCoreCodeInterpreter** | 更新代码解释器 |
+| `deleteCodeInterpreter` | **deleteCoreCodeInterpreter** | 删除代码解释器 |
+
+存量方法参数中的创建选项对象与新方法的请求类不是同一个类型。
+
+**表2** 管理面方法请求与响应类
+
+| 新方法 | 请求类 | 响应类 | 参数说明 |
+| --- | --- | --- | --- |
+| createCoreCodeInterpreter | CreateCoreCodeInterpreterRequest | CreateCoreCodeInterpreterResponse | [创建代码解释器](https://support.huaweicloud.com/api-agentarts/CreateCoreCodeInterpreter.html) |
+| listCoreCodeInterpreters | ListCoreCodeInterpretersRequest | ListCoreCodeInterpretersResponse | [查询代码解释器列表](https://support.huaweicloud.com/api-agentarts/ListCoreCodeInterpreters.html) |
+| showCoreCodeInterpreter | ShowCoreCodeInterpreterRequest | ShowCoreCodeInterpreterResponse | [查询代码解释器详情](https://support.huaweicloud.com/api-agentarts/ShowCoreCodeInterpreter.html) |
+| updateCoreCodeInterpreter | UpdateCoreCodeInterpreterRequest | UpdateCoreCodeInterpreterResponse | [更新代码解释器](https://support.huaweicloud.com/api-agentarts/UpdateCoreCodeInterpreter.html) |
+| deleteCoreCodeInterpreter | DeleteCoreCodeInterpreterRequest | DeleteCoreCodeInterpreterResponse | [删除代码解释器](https://support.huaweicloud.com/api-agentarts/DeleteCoreCodeInterpreter.html) |
+
+请求类与响应类的字段说明、是否必选、取值范围，请参见上表“参数说明”列的API参考链接。请求类通过`withXxx(...)`链式设置参数；返回对象为服务端 JSON 普通对象（snake_case），必要时按需类型断言。代码解释器 ID 为字符串。
+
+**创建代码解释器**
+
+```ts
+import { ControlPlaneClient } from '@huaweicloud/agentarts-sdk';
+import {
+  CreateCoreCodeInterpreterRequest,
+  CreateCoreCodeInterpreterRequestBody,
+} from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+const cp = new ControlPlaneClient({ region: 'cn-southwest-2' });
+const managementClient = cp.getClient();
+
+const resp = await managementClient.createCoreCodeInterpreter(
+  new CreateCoreCodeInterpreterRequest().withBody(
+    new CreateCoreCodeInterpreterRequestBody()
+      .withName('your_code_interpreter_name')
+      .withAuthType('API_KEY')
+      .withApiKeyName('your_api_key_name'),
+  ),
+);
+const codeInterpreterId = resp.id as string;
+console.log((resp as any).access_endpoint);
+```
+
+> **与存量创建行为的差异**：存量 `createCodeInterpreter` 默认 `authType='API_KEY'`，API_KEY 时必须提供 `apiKeyName`；生成接口没有隐式默认。上面的创建示例（显式 API_KEY + apiKeyName）即等价写法。存量还会做名称格式与 API_KEY/apiKeyName 的客户端校验，新接口不再校验，请按API参考填写。存量列表默认 `limit=10`、`offset=0`，上方列表示例与之一致。
+
+**查询代码解释器列表**
+
+```ts
+import { ListCoreCodeInterpretersRequest } from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+const resp = await managementClient.listCoreCodeInterpreters(
+  new ListCoreCodeInterpretersRequest().withLimit(10),
+);
+console.log((resp as any).total_count);
+for (const item of resp.items ?? []) {
+  console.log(item.id, item.name);
+}
+```
+
+**查询详情、更新与删除**
+
+```ts
+import {
+  CoreToolsTag,
+  DeleteCoreCodeInterpreterRequest,
+  ShowCoreCodeInterpreterRequest,
+  UpdateCoreCodeInterpreterRequest,
+  UpdateCoreCodeInterpreterRequestBody,
+} from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+const detail = await managementClient.showCoreCodeInterpreter(
+  new ShowCoreCodeInterpreterRequest().withCodeInterpreterId(codeInterpreterId),
+);
+console.log(detail.status, (detail as any).access_endpoint);
+
+await managementClient.updateCoreCodeInterpreter(
+  new UpdateCoreCodeInterpreterRequest()
+    .withCodeInterpreterId(codeInterpreterId)
+    .withBody(new UpdateCoreCodeInterpreterRequestBody().withTags([
+      new CoreToolsTag().withKey('env').withValue('test'),
+    ])),
+);
+
+await managementClient.deleteCoreCodeInterpreter(
+  new DeleteCoreCodeInterpreterRequest().withCodeInterpreterId(codeInterpreterId),
+);
+```
+
+更新请求体支持`observability`、`tags`、`rootCaCertificates`，其余配置在创建时确定。
+
+代码解释器会话的创建、调用、文件传输等数据面方法的调用方式不变，无需修改。
+
+---
+
 ## 类名
+
+> `CodeInterpreter` 的管理方法为存量管理面封装，后续不再更新，计划下线；新的调用方式见[管理面方法调用](#管理面方法调用)。会话、代码执行与文件传输等数据面方法保持不变。
+
 CodeInterpreter
 
 ### 初始化
@@ -178,19 +290,19 @@ new CodeInterpreter(
 
 ```ts
 // 使用环境变量配置（API Key 认证）
-const client = new CodeInterpreter('cn-southwest-2');
+const codeInterpreterClient = new CodeInterpreter('cn-southwest-2');
 
 // 通过参数指定数据面端点
-const client2 = new CodeInterpreter('cn-southwest-2', 'https://your-custom-endpoint.com');
+const codeInterpreterClient2 = new CodeInterpreter('cn-southwest-2', 'https://your-custom-endpoint.com');
 
 // 使用 IAM 认证
-const client3 = new CodeInterpreter('cn-southwest-2', null, 'IAM');
+const codeInterpreterClient3 = new CodeInterpreter('cn-southwest-2', null, 'IAM');
 
 // 禁用 SSL 证书验证（不推荐用于生产环境）
-const client4 = new CodeInterpreter('cn-southwest-2', null, 'API_KEY', false);
+const codeInterpreterClient4 = new CodeInterpreter('cn-southwest-2', null, 'API_KEY', false);
 
 // 使用自定义 CA 证书包
-const client5 = new CodeInterpreter('cn-southwest-2', null, 'API_KEY', '/path/to/ca-bundle.crt');
+const codeInterpreterClient5 = new CodeInterpreter('cn-southwest-2', null, 'API_KEY', '/path/to/ca-bundle.crt');
 ```
 
 ### 功能特性
@@ -241,7 +353,7 @@ const client5 = new CodeInterpreter('cn-southwest-2', null, 'API_KEY', '/path/to
 **样例**
 ```ts
 // 使用 API Key 认证创建代码解释器
-const codeInterpreter = await client.createCodeInterpreter(
+const codeInterpreter = await codeInterpreterClient.createCodeInterpreter(
   'my-code-interpreter',
   'API_KEY',
   'my-api-key-name',
@@ -249,7 +361,7 @@ const codeInterpreter = await client.createCodeInterpreter(
 const codeInterpreterId = codeInterpreter.id;
 
 // 使用 IAM 认证创建代码解释器
-const ci = await client.createCodeInterpreter('my-code-interpreter', 'IAM');
+const ci = await codeInterpreterClient.createCodeInterpreter('my-code-interpreter', 'IAM');
 ```
 
 #### 2. 查询代码解释器列表
@@ -271,7 +383,7 @@ const ci = await client.createCodeInterpreter('my-code-interpreter', 'IAM');
 
 **样例**
 ```ts
-const result = await client.listCodeInterpreters('my-code-interpreter', 10, 0, 'created_at', 'asc');
+const result = await codeInterpreterClient.listCodeInterpreters('my-code-interpreter', 10, 0, 'created_at', 'asc');
 ```
 
 #### 3. 更新代码解释器
@@ -300,7 +412,7 @@ const result = await client.listCodeInterpreters('my-code-interpreter', 10, 0, '
 
 **样例**
 ```ts
-const result = await client.updateCodeInterpreter(
+const result = await codeInterpreterClient.updateCodeInterpreter(
   'my-code-interpreter',
   undefined,
   [{ key: 'env', value: 'dev' }],
@@ -334,7 +446,7 @@ const result = await client.updateCodeInterpreter(
 
 **样例**
 ```ts
-const result = await client.getCodeInterpreter('my-code-interpreter-id');
+const result = await codeInterpreterClient.getCodeInterpreter('my-code-interpreter-id');
 ```
 
 #### 5. 删除代码解释器
@@ -347,7 +459,7 @@ const result = await client.getCodeInterpreter('my-code-interpreter-id');
 
 **样例**
 ```ts
-await client.deleteCodeInterpreter('my-code-interpreter-id');
+await codeInterpreterClient.deleteCodeInterpreter('my-code-interpreter-id');
 ```
 
 #### 6. 启动代码解释器会话
@@ -367,13 +479,13 @@ sessionId (string): 会话ID
 **样例**
 ```ts
 // 使用环境变量中的 API Key（代码解释器创建时使用 API_KEY 认证）
-const sessionId = await client.startSession('my-code-interpreter-name', 'my-session-name');
+const sessionId = await codeInterpreterClient.startSession('my-code-interpreter-name', 'my-session-name');
 
 // 传入 API Key（代码解释器创建时使用 API_KEY 认证）
-const sessionId2 = await client.startSession('my-code-interpreter-name', 'my-session-name', 'your-api-key');
+const sessionId2 = await codeInterpreterClient.startSession('my-code-interpreter-name', 'my-session-name', 'your-api-key');
 
 // 代码解释器创建时使用 IAM 认证，无需传入 apiKey
-const sessionId3 = await client.startSession('my-code-interpreter-name', 'my-session-name');
+const sessionId3 = await codeInterpreterClient.startSession('my-code-interpreter-name', 'my-session-name');
 ```
 
 #### 7. 获取代码解释器会话详情
@@ -397,10 +509,10 @@ const sessionId3 = await client.startSession('my-code-interpreter-name', 'my-ses
 **样例**
 ```ts
 // 使用环境变量中的 API Key（代码解释器创建时使用 API_KEY 认证）
-const sessionInfo = await client.getSession('my-code-interpreter-name');
+const sessionInfo = await codeInterpreterClient.getSession('my-code-interpreter-name');
 
 // 代码解释器创建时使用 IAM 认证，无需传入 apiKey
-const sessionInfo2 = await client.getSession('my-code-interpreter-name');
+const sessionInfo2 = await codeInterpreterClient.getSession('my-code-interpreter-name');
 ```
 
 #### 8. 停止当前代码解释器会话
@@ -417,13 +529,13 @@ boolean: 没有活跃会话时返回 true，否则返回 false
 **样例**
 ```ts
 // 使用环境变量中的 API Key（代码解释器创建时使用 API_KEY 认证）
-await client.stopSession();
+await codeInterpreterClient.stopSession();
 
 // 传入 API Key（代码解释器创建时使用 API_KEY 认证）
-await client.stopSession('your-api-key');
+await codeInterpreterClient.stopSession('your-api-key');
 
 // 代码解释器创建时使用 IAM 认证，无需传入 apiKey
-await client.stopSession();
+await codeInterpreterClient.stopSession();
 ```
 
 #### 9. 调用代码解释器会话
@@ -445,14 +557,14 @@ result(object): 包含调用结果的对象
 **样例**
 ```ts
 // 使用环境变量中的 API Key（代码解释器创建时使用 API_KEY 认证）
-const result = await client.invoke('execute_code', {
+const result = await codeInterpreterClient.invoke('execute_code', {
   clear_context: false,
   code: "print('Hello, World!')",
   language: 'python',
 });
 
 // 代码解释器创建时使用 IAM 认证，无需传入 apiKey
-const result2 = await client.invoke('execute_code', {
+const result2 = await codeInterpreterClient.invoke('execute_code', {
   clear_context: false,
   code: "print('Hello, World!')",
   language: 'python',
@@ -475,20 +587,20 @@ result(object): 包含 stdout、stderr、exitcode 信息的对象
 **样例**
 ```ts
 // 执行 Python 代码
-const result = await client.executeCode(`
+const result = await codeInterpreterClient.executeCode(`
     import pandas as pd
     df = pd.DataFrame({'A': [1, 2, 3], 'B': [4, 5, 6]})
     print(df.describe())
 `);
 
 // 执行 TypeScript 代码（沙箱原生支持，Node.js 20 也可通过 executeCommand 调用）
-const result2 = await client.executeCode(
+const result2 = await codeInterpreterClient.executeCode(
   'const nums: number[] = [1, 2, 3];\nconsole.log(nums.reduce((a, b) => a + b, 0));',
   'typescript',
 );
 
 // 清除上下文
-const result3 = await client.executeCode('x = 10', 'python', true);
+const result3 = await codeInterpreterClient.executeCode('x = 10', 'python', true);
 ```
 
 #### 11. 在代码解释器中执行命令
@@ -505,10 +617,10 @@ result(object): 包含命令执行结果的对象
 **样例**
 ```ts
 // 列出所有文件
-const result = await client.executeCommand('ls -la');
+const result = await codeInterpreterClient.executeCommand('ls -la');
 
 // 检查 python 版本
-const result2 = await client.executeCommand('python --version');
+const result2 = await codeInterpreterClient.executeCommand('python --version');
 ```
 
 #### 12. 上传文件到代码解释器
@@ -527,7 +639,7 @@ result(object): 包含文件上传结果的对象
 **样例**
 ```ts
 // 上传 CSV 文件
-const result = await client.uploadFile(
+const result = await codeInterpreterClient.uploadFile(
   '/home/user/my-file.csv',
   'date, revenue\n2026-01-01, 1000\n2026-01-02, 2000',
   'Daily sales data with columns: date, revenue',
@@ -551,7 +663,7 @@ result(object): 包含文件上传结果的对象
 **样例**
 ```ts
 // 上传多个文件
-const result = await client.uploadFiles([
+const result = await codeInterpreterClient.uploadFiles([
   { path: '/home/user/data.txt', content: 'Hello, World!' },
   { path: '/home/user/my-binary-file', content: Buffer.from('123456') },
 ]);
@@ -571,7 +683,7 @@ content(string | Buffer): 文件内容，文本文件返回 string 或字节文�
 **样例**
 ```ts
 // 下载文件
-const content = await client.downloadFile('/home/user/data.txt');
+const content = await codeInterpreterClient.downloadFile('/home/user/data.txt');
 ```
 
 #### 15. 从代码解释器下载多个文件
@@ -588,7 +700,7 @@ files(Record<string, string | Buffer>): 包含文件路径和内容的对象，�
 **样例**
 ```ts
 // 下载多个文件
-const files = await client.downloadFiles(['/home/user/data.txt', '/home/user/my-binary-file']);
+const files = await codeInterpreterClient.downloadFiles(['/home/user/data.txt', '/home/user/my-binary-file']);
 ```
 
 #### 16. 在代码解释器中安装 Python 包
@@ -606,13 +718,13 @@ result(object): 包含命令执行结果的对象
 **样例**
 ```ts
 // 安装多个 Python 包
-const result = await client.installPackages(['requests', 'numpy']);
+const result = await codeInterpreterClient.installPackages(['requests', 'numpy']);
 
 // 安装指定版本的包
-const result2 = await client.installPackages(['requests==2.26.0', 'numpy==1.24.3']);
+const result2 = await codeInterpreterClient.installPackages(['requests==2.26.0', 'numpy==1.24.3']);
 
 // 升级已安装的包
-const result3 = await client.installPackages(['requests', 'numpy'], true);
+const result3 = await codeInterpreterClient.installPackages(['requests', 'numpy'], true);
 ```
 
 #### 17. 清除代码解释器上下文
@@ -623,11 +735,11 @@ result(object): 包含命令执行结果的对象
 
 **样例**
 ```ts
-await client.executeCode('x = 10');
-await client.executeCode('print(x)');
+await codeInterpreterClient.executeCode('x = 10');
+await codeInterpreterClient.executeCode('print(x)');
 // 清除上下文
-const result = await client.clearContext();
-await client.executeCode('print(x)');
+const result = await codeInterpreterClient.clearContext();
+await codeInterpreterClient.executeCode('print(x)');
 ```
 
 ### 会话辅助函数
@@ -669,16 +781,16 @@ codeSession(
 **样例**
 ```ts
 // 使用环境变量中的 API Key（代码解释器创建时使用 API_KEY 认证）
-await withCodeSession('cn-southwest-2', 'my-code-interpreter-name', async (client) => {
-  await client.executeCode("print('Hello, World!')");
+await withCodeSession('cn-southwest-2', 'my-code-interpreter-name', async (codeInterpreterClient) => {
+  await codeInterpreterClient.executeCode("print('Hello, World!')");
 });
 
 // 传入 API Key（代码解释器创建时使用 API_KEY 认证）
 await withCodeSession(
   'cn-southwest-2',
   'my-code-interpreter-name',
-  async (client) => {
-    await client.executeCode("print('Hello, World!')");
+  async (codeInterpreterClient) => {
+    await codeInterpreterClient.executeCode("print('Hello, World!')");
   },
   'API_KEY',
   'your-api-key',
@@ -688,12 +800,12 @@ await withCodeSession(
 await withCodeSession(
   'cn-southwest-2',
   'my-code-interpreter-name',
-  async (client) => {
-    await client.executeCode("print('Hello, World!')");
+  async (codeInterpreterClient) => {
+    await codeInterpreterClient.executeCode("print('Hello, World!')");
   },
   'IAM',
 );
 ```
 
-> **导入路径**：上述类与函数可从包根导出导入（`import { CodeInterpreter, codeSession, withCodeSession } from 'agentarts-sdk'`），
-> 也可使用模块路径 `import { CodeInterpreter } from 'agentarts-sdk/sdk/tools/index'`（与 Python `agentarts.sdk.tools` 对应）。
+> **导入路径**：上述类与函数可从包根导出导入（`import { CodeInterpreter, codeSession, withCodeSession } from '@huaweicloud/agentarts-sdk'`），
+> 也可使用模块路径 `import { CodeInterpreter } from '@huaweicloud/agentarts-sdk/sdk/tools/index'`（与 Python `agentarts.sdk.tools` 对应）。
