@@ -18,6 +18,7 @@ import { getIamEndpoint, getRegion } from '../utils/constant.js';
 import { createCredential } from '../utils/metadata.js';
 import { buildUserAgent } from '../utils/user-agent.js';
 import { buildSslRequestOptions } from '../utils/http-options.js';
+import { sanitizeUpstreamHttpLogging } from '../utils/upstream-logging.js';
 
 export class IAMClient {
   private _verifySsl: boolean | string;
@@ -42,6 +43,7 @@ export class IAMClient {
         ...buildSslRequestOptions(this._verifySsl),
       })
       .build();
+    sanitizeUpstreamHttpLogging(this._iamClient, 'sdk.iam_client.upstream');
     return this._iamClient;
   }
 
@@ -158,7 +160,7 @@ export class IAMClient {
       );
       agencyId = (createResponse as any)?.agency?.agency_id;
     } catch (error) {
-      if (!String(error).includes('409')) {
+      if (!isConflict(error)) {
         throw error;
       }
       // Agency already exists, need to get its ID from listAgencies.
@@ -200,13 +202,25 @@ export class IAMClient {
       await this.attachAgencyPolicy(agencyId, (matchingPolicy as any).policy_id);
     } catch (error) {
       // If policy already attached (409), ignore the error.
-      if (!String(error).includes('409')) {
+      if (!isConflict(error)) {
         throw error;
       }
     }
 
     return createResponse ?? null;
   }
+}
+
+/**
+ * True for an IAM 409 Conflict (agency or policy attachment already exists).
+ *
+ * The generated SDK exposes the status on the exception and its message only carries the
+ * service `error_msg`, so the status is checked first; the text check only covers errors
+ * raised without a status.
+ */
+function isConflict(error: unknown): boolean {
+  const status = (error as { httpStatusCode?: unknown } | null)?.httpStatusCode;
+  return status === 409 || /\b409\s+Conflict\b/i.test(String(error));
 }
 
 

@@ -12,6 +12,7 @@ import { getControlPlaneEndpoint, getRegion } from '../utils/constant.js';
 import { getLogger, type Logger } from '../utils/logging.js';
 import { createCredential } from '../utils/metadata.js';
 import { buildSslRequestOptions } from '../utils/http-options.js';
+import { sanitizeUpstreamHttpLogging } from '../utils/upstream-logging.js';
 
 export interface ControlPlaneClientOptions {
   /** Region id; defaults to `getRegion()` (HUAWEICLOUD_SDK_REGION / HUAWEICLOUD_REGION / OS_REGION_NAME). */
@@ -28,7 +29,10 @@ export interface ControlPlaneClientOptions {
   credential?: BasicCredentials | GlobalCredentials;
   /** CA bundle path used when verification is enabled with a private CA. */
   caPath?: string;
-  /** Pre-built generated client (tests / advanced wiring). */
+  /**
+   * Pre-built generated client (tests / advanced wiring). Its upstream HTTP logger is replaced
+   * as well, so a failed request is not logged with its headers or body.
+   */
   client?: AgentArtsClient;
 }
 
@@ -85,8 +89,8 @@ export class ControlPlaneClient {
         builder.withCredential(credential);
       }
       this.client = builder.build();
-      ControlPlaneClient.sanitizeUpstreamHttpLogging(this.client);
     }
+    sanitizeUpstreamHttpLogging(this.client, 'service.control-plane.upstream');
 
     this.logger.info(
       `ControlPlane ready: region=${this.region} endpoint=${this.endpoint} `
@@ -106,31 +110,6 @@ export class ControlPlaneClient {
     }
     const credential = await createCredential();
     return new ControlPlaneClient({ ...options, credential });
-  }
-
-  /**
-   * The upstream core logger dumps the whole failing request (headers and body, including
-   * Authorization/X-Security-Token) at ERROR level. Replace it with a status-only logger so CLI
-   * pipeline logs never contain credentials.
-   */
-  private static sanitizeUpstreamHttpLogging(client: unknown): void {
-    const httpClient = (client as { hcClient?: { httpClient?: { _logger?: unknown } } })
-      ?.hcClient?.httpClient;
-    if (!httpClient) {
-      return;
-    }
-    const logger = getLogger('service.control-plane.upstream');
-    httpClient._logger = {
-      debug: () => undefined,
-      info: () => undefined,
-      warn: () => undefined,
-      error: (message: unknown, error?: { status?: unknown; requestId?: unknown }) => {
-        logger.error(`${String(message)} status=${error?.status} request_id=${error?.requestId}`);
-      },
-      setLevel: () => undefined,
-      getLevel: () => 'error',
-      setName: () => undefined,
-    };
   }
 
   /** The generated management-plane client (async; one client covers every generated method). */

@@ -211,7 +211,9 @@ function commaList(value?: string | null): string[] | null {
  * Return the gateway agency name, bootstrapping the agency when missing.
  *
  * Reproduces the agency bootstrap the legacy `GatewayClient.createGateway`
- * performed, including the error text on a non-409 failure. Creating the IAM
+ * performed. `IAMClient.createAgencyWithPolicy` treats a 409 Conflict as "already
+ * exists" and attaches the identity policy itself, so it only returns once the
+ * agency carries that policy; any error here fails the command. Creating the IAM
  * agency is an IAM v5 call, not an AgentArts management-plane call, so it keeps
  * the `IAMClient` flow.
  */
@@ -240,19 +242,14 @@ async function ensureAgencyName(verifySsl: boolean): Promise<string> {
       'AgentArtsCoreGatewayIdentityAgencyPolicy',
     );
   } catch (error) {
-    // A 409 Conflict means the agency already exists with the right policy. The generated
-    // IAM exception exposes the status as a property (its message may only say "already exists"),
-    // so check both the status code and the message text.
-    const status = (error as any)?.statusCode ?? (error as any)?.httpStatusCode;
-    const message = String(error);
-    const alreadyExists = status === 409
-      || /(?:^|\D)409(?:\D|$)/.test(message);
-    if (!alreadyExists) {
-      throw new Error(
-        `Failed to create agency with policy. Please provide a valid agency_name parameter. ` +
-          `Error: ${error}`,
-      );
-    }
+    // A 409 never reaches this point as a raw exception: `createAgencyWithPolicy` resolves an
+    // existing agency and attaches the policy itself. Any error therefore means the agency or
+    // its policy could not be confirmed, and the gateway must not be created.
+    throw new Error(
+      `Failed to create agency with policy. Please provide a valid agency_name parameter. ` +
+        `Error: ${error}`,
+      { cause: error },
+    );
   }
   return agencyName;
 }

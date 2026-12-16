@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ClientRequestException } from '@huaweicloud/huaweicloud-sdk-core/exception/ClientRequestException.js';
 import { IamClient } from '@huaweicloud/huaweicloud-sdk-iam/v5/IamClient.js';
 import type { CreateAgencyV5Request } from '@huaweicloud/huaweicloud-sdk-iam/v5/model/CreateAgencyV5Request.js';
 import type { ListAgenciesV5Request } from '@huaweicloud/huaweicloud-sdk-iam/v5/model/ListAgenciesV5Request.js';
@@ -208,6 +209,101 @@ describe('IAMClient', () => {
     expect(mockInstance.createAgencyV5).toHaveBeenCalledTimes(1);
     expect(mockInstance.listPoliciesV5).toHaveBeenCalledTimes(1);
     expect(mockInstance.attachAgencyPolicyV5).toHaveBeenCalledTimes(1);
+  });
+
+  it('createAgencyWithPolicy resolves an existing agency when the SDK reports the 409 by status only', async () => {
+    // The generated SDK puts the status on the exception; its message only carries error_msg.
+    const conflict = new ClientRequestException(409, 'The agency already exists.', 'IAM.1003', 'req-1', undefined);
+    expect(String(conflict)).not.toContain('409');
+    const mockInstance: any = {
+      createAgencyV5: vi.fn(async () => {
+        throw conflict;
+      }),
+      listAgenciesV5: vi.fn(async () => ({
+        agencies: [{ agency_name: 'TestAgency', agency_id: 'existing-agency-id' }],
+      })),
+      listPoliciesV5: vi.fn(async () => ({
+        policies: [{ policy_name: POLICY_NAME, policy_id: 'test-policy-id' }],
+        page_info: { next_marker: null },
+      })),
+      attachAgencyPolicyV5: vi.fn(async () => ({})),
+    };
+    stubIamSdkClient(mockInstance);
+
+    const client = new IAMClient();
+    const result = await client.createAgencyWithPolicy('TestAgency', TRUST_POLICY, POLICY_NAME);
+
+    expect(result).toBeNull();
+    expect(mockInstance.listAgenciesV5).toHaveBeenCalledTimes(1);
+    expect(mockInstance.listPoliciesV5).toHaveBeenCalledTimes(1);
+    expect(mockInstance.attachAgencyPolicyV5).toHaveBeenCalledTimes(1);
+  });
+
+  it('createAgencyWithPolicy keeps the create response when the SDK reports an attached policy by status only', async () => {
+    const mockInstance: any = {
+      createAgencyV5: vi.fn(async () => ({ agency: { agency_id: 'test-agency-id' } })),
+      listPoliciesV5: vi.fn(async () => ({
+        policies: [{ policy_name: POLICY_NAME, policy_id: 'test-policy-id' }],
+        page_info: { next_marker: null },
+      })),
+      attachAgencyPolicyV5: vi.fn(async () => {
+        throw new ClientRequestException(409, 'The policy has been attached.', 'IAM.1003', 'req-1', undefined);
+      }),
+    };
+    stubIamSdkClient(mockInstance);
+
+    const client = new IAMClient();
+    const result = await client.createAgencyWithPolicy('TestAgency', TRUST_POLICY, POLICY_NAME);
+
+    expect(result.agency.agency_id).toBe('test-agency-id');
+  });
+
+  it('createAgencyWithPolicy rethrows a non-409 SDK error whose request id contains 409', async () => {
+    const denied = new ClientRequestException(403, 'access denied', 'IAM.403', 'req-409abc', undefined);
+    const mockInstance: any = {
+      createAgencyV5: vi.fn(async () => {
+        throw denied;
+      }),
+      listAgenciesV5: vi.fn(async () => ({ agencies: [] })),
+    };
+    stubIamSdkClient(mockInstance);
+
+    const client = new IAMClient();
+
+    await expect(
+      client.createAgencyWithPolicy('TestAgency', TRUST_POLICY, POLICY_NAME),
+    ).rejects.toBe(denied);
+    expect(mockInstance.listAgenciesV5).not.toHaveBeenCalled();
+  });
+
+  it('_getIamClient replaces the upstream HTTP logger of the built client', async () => {
+    const instance: any = { hcClient: { httpClient: { _logger: 'upstream-logger' } } };
+    stubIamBuilder(instance);
+
+    const client = new IAMClient();
+    await (client as any)._getIamClient();
+
+    const logger = instance.hcClient.httpClient._logger;
+    expect(logger).not.toBe('upstream-logger');
+    const chunks: string[] = [];
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(((...args: unknown[]) => {
+      chunks.push(args.map(String).join(' '));
+    }) as typeof console.error);
+    try {
+      logger.error('Some error found:', {
+        status: 409,
+        requestId: 'req-1',
+        config: { headers: { Authorization: 'SDK-HMAC-SHA256 SECRET', 'X-Security-Token': 'TOKEN' } },
+      });
+    } finally {
+      errorSpy.mockRestore();
+    }
+
+    const output = chunks.join('');
+    expect(output).toContain('status=409');
+    expect(output).toContain('request_id=req-1');
+    expect(output).not.toContain('SECRET');
+    expect(output).not.toContain('TOKEN');
   });
 
   it('createAgencyWithPolicy fails when the policy is not found', async () => {

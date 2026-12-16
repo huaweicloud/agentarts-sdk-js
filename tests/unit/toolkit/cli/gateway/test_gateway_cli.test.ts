@@ -15,6 +15,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { ClientRequestException } from '@huaweicloud/huaweicloud-sdk-core/exception/ClientRequestException.js';
 
 import {
   createGatewayCommand,
@@ -225,6 +226,19 @@ describe('create', () => {
   it('fails when the agency exists but its policy cannot be confirmed', async () => {
     controlPlaneMocks.iam.createAgencyWithPolicy.mockRejectedValueOnce(
       new Error("Agency 'AgentArtsCoreGateway' already exists but cannot be found in list"),
+    );
+
+    const result = await runGateway(['create', '--name', 'test-gateway']);
+
+    expect(process.exitCode).not.toBe(0);
+    expect(result).toContain('Failed to create agency with policy');
+    expect(controlPlaneMocks.client.createCoreGateway).not.toHaveBeenCalled();
+  });
+
+  it('fails when IAM reports a bare 409 and the policy attachment is unconfirmed', async () => {
+    // Shape produced by the generated SDK: the status is a property and the message has no "409".
+    controlPlaneMocks.iam.createAgencyWithPolicy.mockRejectedValueOnce(
+      new ClientRequestException(409, 'The agency already exists.', 'IAM.1003', 'req-1', undefined),
     );
 
     const result = await runGateway(['create', '--name', 'test-gateway']);

@@ -7,13 +7,15 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
-import { ListCoreRuntimesRequest } from '@huaweicloud/huaweicloud-sdk-agentarts';
-import type { AgentArtsClient } from '@huaweicloud/huaweicloud-sdk-agentarts';
-import { BasicCredentials } from '@huaweicloud/huaweicloud-sdk-core';
+import { AgentArtsClient, ListCoreRuntimesRequest } from '@huaweicloud/huaweicloud-sdk-agentarts';
+import { BasicCredentials, Region } from '@huaweicloud/huaweicloud-sdk-core';
 
 import { ControlPlaneClient } from 'agentarts-sdk/sdk/service/control-plane-client';
 
 const FAKE_CLIENT = {} as unknown as AgentArtsClient;
+
+const probeCredential = () => new BasicCredentials()
+  .withAk('AK_PROBE').withSk('SK_PROBE').withSecurityToken('TOKEN_PROBE').withProjectId('PROJ');
 
 const originalEnv = { ...process.env };
 
@@ -96,7 +98,21 @@ describe('ControlPlaneClient real builder', () => {
     }
   });
 
-  it('does not log request headers or bodies on service errors', async () => {
+  it.each([
+    ['self-built', (endpoint: string) => new ControlPlaneClient({
+      region: 'cn-north-4',
+      endpoint,
+      credential: probeCredential(),
+    })],
+    ['pre-built', (endpoint: string) => new ControlPlaneClient({
+      region: 'cn-north-4',
+      endpoint,
+      client: AgentArtsClient.newBuilder()
+        .withRegion(new Region('cn-north-4', endpoint))
+        .withCredential(probeCredential())
+        .build(),
+    })],
+  ])('does not log request headers or bodies on service errors (%s client)', async (_label, build) => {
     const server = createServer((_req, res) => {
       res.writeHead(400, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error_code: 'AgentArts.400', error_msg: 'bad request' }));
@@ -111,12 +127,7 @@ describe('ControlPlaneClient real builder', () => {
       return true;
     }) as typeof process.stdout.write);
     try {
-      const cp = new ControlPlaneClient({
-        region: 'cn-north-4',
-        endpoint: `http://127.0.0.1:${port}`,
-        credential: new BasicCredentials()
-          .withAk('AK_PROBE').withSk('SK_PROBE').withSecurityToken('TOKEN_PROBE').withProjectId('PROJ'),
-      });
+      const cp = build(`http://127.0.0.1:${port}`);
       await expect(cp.getClient().listCoreRuntimes(new ListCoreRuntimesRequest()))
         .rejects.toBeDefined();
     } finally {

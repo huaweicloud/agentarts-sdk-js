@@ -21,6 +21,7 @@ import { createCredential } from '../utils/metadata.js';
 import { getLogger } from '../utils/logging.js';
 import { buildUserAgent } from '../utils/user-agent.js';
 import { buildSslRequestOptions } from '../utils/http-options.js';
+import { sanitizeUpstreamHttpLogging } from '../utils/upstream-logging.js';
 
 const logger = getLogger('sdk.swr_client');
 
@@ -55,6 +56,7 @@ export class SWRClient {
         ...buildSslRequestOptions(this._verifySsl),
       })
       .build();
+    sanitizeUpstreamHttpLogging(this._client, 'sdk.swr_client.upstream');
     return this._client;
   }
 
