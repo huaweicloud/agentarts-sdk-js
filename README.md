@@ -398,7 +398,7 @@ pnpm cli memory search-memories SPACE_ID --query '出行偏好' \
 
 ### 上游华为云 SDK 日志
 
-上游 `@huaweicloud/huaweicloud-sdk-core` 在请求失败时会把完整请求（含 `Authorization`、`X-Security-Token` 和请求体）写入日志。为避免凭据进入日志，构造 `ControlPlaneClient`、`IAMClient` 或 `SWRClient` 时会关闭**当前进程内所有华为云 SDK 客户端**的日志输出。如果您的应用在同一进程中直接使用其他华为云 SDK 客户端（如 OBS、ECS）并依赖其日志，这些日志将不再输出。
+上游 `@huaweicloud/huaweicloud-sdk-core` 在请求失败时会把完整请求（含 `Authorization`、`X-Security-Token` 和请求体）写入日志。为避免凭据进入日志，构造 `ControlPlaneClient`、`IAMClient`、`SWRClient` 或 `IdentityClient` 时会关闭**当前进程内所有华为云 SDK 客户端**的日志输出。如果您的应用在同一进程中直接使用其他华为云 SDK 客户端（如 OBS、ECS）并依赖其日志，这些日志将不再输出。
 
 ### 与 Python 版的差异
 
