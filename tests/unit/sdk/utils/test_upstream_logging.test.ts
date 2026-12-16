@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { ListCoreRuntimesRequest } from '@huaweicloud/huaweicloud-sdk-agentarts';
 import { BasicCredentials } from '@huaweicloud/huaweicloud-sdk-core';
+import { Logger4jInstance } from '@huaweicloud/huaweicloud-sdk-core/logger/log4jLogger.js';
 
 import { ControlPlaneClient } from 'agentarts-sdk/sdk/service/control-plane-client';
 
@@ -57,6 +58,10 @@ function respond(res: import('node:http').ServerResponse, status: number, body: 
   res.end(JSON.stringify(body));
 }
 
+function levelName(): string {
+  return String((Logger4jInstance.level as unknown as { levelStr: string }).levelStr);
+}
+
 beforeEach(() => {
   process.env.AGENTARTS_LOG_LEVEL = 'CRITICAL';
   delete process.env.HUAWEICLOUD_SDK_PROJECT_ID;
@@ -85,6 +90,36 @@ describe('upstream SDK logging', () => {
       await close(server);
     }
 
+    expect(capture.leaks()).toEqual([]);
+    expect(capture.output()).not.toContain('Some error found');
+  });
+
+  it('turns the upstream logging off again after its level was restored', async () => {
+    // A host application (or a second copy of core) may call log4js.configure(), which
+    // restores the default level; the next client must switch it off again.
+    const server = createServer((_req, res) => {
+      respond(res, 400, { error_code: 'AgentArts.400', error_msg: 'bad request' });
+    });
+    const port = await listen(server);
+    const options = {
+      region: 'cn-north-4',
+      endpoint: `http://127.0.0.1:${port}`,
+      credential: new BasicCredentials().withAk(AK).withSk(SK).withSecurityToken(TOKEN).withProjectId('PROJ_PROBE'),
+    };
+    new ControlPlaneClient(options);
+    expect(levelName()).toBe('OFF');
+    Logger4jInstance.level = 'debug';
+
+    const capture = captureOutput();
+    try {
+      const cp = new ControlPlaneClient(options);
+      await expect(cp.getClient().listCoreRuntimes(new ListCoreRuntimesRequest())).rejects.toBeDefined();
+    } finally {
+      capture.stop();
+      await close(server);
+    }
+
+    expect(levelName()).toBe('OFF');
     expect(capture.leaks()).toEqual([]);
     expect(capture.output()).not.toContain('Some error found');
   });

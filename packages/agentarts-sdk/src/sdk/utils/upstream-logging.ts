@@ -10,13 +10,12 @@
 
 import { Logger4jInstance } from '@huaweicloud/huaweicloud-sdk-core/logger/log4jLogger.js';
 
-let disabled = false;
-
-/** Turn off all upstream SDK log output; safe to call repeatedly. */
+/**
+ * Turn off all upstream SDK log output; safe to call repeatedly.
+ *
+ * Applied on every call: the host application (or a second copy of core) may run
+ * `log4js.configure()` again, which restores the default level.
+ */
 export function disableUpstreamLogging(): void {
-  if (disabled) {
-    return;
-  }
   Logger4jInstance.level = 'off';
-  disabled = true;
 }
