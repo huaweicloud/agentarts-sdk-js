@@ -22,6 +22,7 @@ import type { ListAgenciesV5Request } from '@huaweicloud/huaweicloud-sdk-iam/v5/
 import type { ListPoliciesV5Request } from '@huaweicloud/huaweicloud-sdk-iam/v5/model/ListPoliciesV5Request.js';
 
 import { IAMClient } from 'agentarts-sdk/sdk/service/iam-client';
+import * as upstreamLogging from 'agentarts-sdk/sdk/utils/upstream-logging';
 
 const TRUST_POLICY =
   '{"Version": "5.0", "Statement": [{"Action": ["sts:agencies:assume"], "Effect": "Allow", ' +
@@ -276,34 +277,62 @@ describe('IAMClient', () => {
     expect(mockInstance.listAgenciesV5).not.toHaveBeenCalled();
   });
 
-  it('_getIamClient replaces the upstream HTTP logger of the built client', async () => {
-    const instance: any = { hcClient: { httpClient: { _logger: 'upstream-logger' } } };
-    stubIamBuilder(instance);
+  it('_getIamClient switches off the upstream SDK logging', async () => {
+    stubIamBuilder({});
+    const disableSpy = vi.spyOn(upstreamLogging, 'disableUpstreamLogging');
 
     const client = new IAMClient();
     await (client as any)._getIamClient();
 
-    const logger = instance.hcClient.httpClient._logger;
-    expect(logger).not.toBe('upstream-logger');
-    const chunks: string[] = [];
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(((...args: unknown[]) => {
-      chunks.push(args.map(String).join(' '));
-    }) as typeof console.error);
-    try {
-      logger.error('Some error found:', {
-        status: 409,
-        requestId: 'req-1',
-        config: { headers: { Authorization: 'SDK-HMAC-SHA256 SECRET', 'X-Security-Token': 'TOKEN' } },
-      });
-    } finally {
-      errorSpy.mockRestore();
-    }
+    expect(disableSpy).toHaveBeenCalledTimes(1);
+  });
 
-    const output = chunks.join('');
-    expect(output).toContain('status=409');
-    expect(output).toContain('request_id=req-1');
-    expect(output).not.toContain('SECRET');
-    expect(output).not.toContain('TOKEN');
+  it('createAgencyWithPolicy finds an existing agency on a later page', async () => {
+    const listAgenciesV5 = vi.fn()
+      .mockResolvedValueOnce({ agencies: [], page_info: { next_marker: 'marker-1' } })
+      .mockResolvedValueOnce({
+        agencies: [{ agency_name: 'TestAgency', agency_id: 'existing-agency-id' }],
+        page_info: { next_marker: '' },
+      });
+    const mockInstance: any = {
+      createAgencyV5: vi.fn(async () => {
+        throw new ClientRequestException(409, 'The agency already exists.', 'IAM.1003', 'req-1', undefined);
+      }),
+      listAgenciesV5,
+      listPoliciesV5: vi.fn(async () => ({
+        policies: [{ policy_name: POLICY_NAME, policy_id: 'test-policy-id' }],
+        page_info: { next_marker: null },
+      })),
+      attachAgencyPolicyV5: vi.fn(async () => ({})),
+    };
+    stubIamSdkClient(mockInstance);
+
+    const client = new IAMClient();
+    const result = await client.createAgencyWithPolicy('TestAgency', TRUST_POLICY, POLICY_NAME);
+
+    expect(result).toBeNull();
+    expect(listAgenciesV5).toHaveBeenCalledTimes(2);
+    const secondRequest = listAgenciesV5.mock.calls[1]![0] as ListAgenciesV5Request;
+    expect(secondRequest.marker).toBe('marker-1');
+    expect(mockInstance.attachAgencyPolicyV5).toHaveBeenCalledTimes(1);
+  });
+
+  it('createAgencyWithPolicy stops on a repeated page marker', async () => {
+    const listAgenciesV5 = vi.fn(async () => ({ agencies: [], page_info: { next_marker: 'marker-1' } }));
+    const mockInstance: any = {
+      createAgencyV5: vi.fn(async () => {
+        throw new ClientRequestException(409, 'The agency already exists.', 'IAM.1003', 'req-1', undefined);
+      }),
+      listAgenciesV5,
+    };
+    stubIamSdkClient(mockInstance);
+
+    const client = new IAMClient();
+
+    await expect(
+      client.createAgencyWithPolicy('TestAgency', TRUST_POLICY, POLICY_NAME),
+    ).rejects.toThrow('already exists but cannot be found');
+    expect(listAgenciesV5).toHaveBeenCalledTimes(2);
   });
 
   it('createAgencyWithPolicy fails when the policy is not found', async () => {

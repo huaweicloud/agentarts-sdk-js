@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SwrClient } from '@huaweicloud/huaweicloud-sdk-swr/v2/SwrClient.js';
 
 import { SWRClient } from 'agentarts-sdk/sdk/service/swr-client';
+import * as upstreamLogging from 'agentarts-sdk/sdk/utils/upstream-logging';
 
 /** Stub `SwrClient.newBuilder()` with a chainable builder returning `mockInstance`. */
 function stubSwrBuilder(mockInstance: any): void {
@@ -29,33 +30,13 @@ afterEach(() => {
 });
 
 describe('SWRClient', () => {
-  it('_getClient replaces the upstream HTTP logger of the built client', async () => {
-    const instance: any = { hcClient: { httpClient: { _logger: 'upstream-logger' } } };
-    stubSwrBuilder(instance);
+  it('_getClient switches off the upstream SDK logging', async () => {
+    stubSwrBuilder({});
+    const disableSpy = vi.spyOn(upstreamLogging, 'disableUpstreamLogging');
 
     const client = new SWRClient('cn-north-4');
     await (client as any)._getClient();
 
-    const logger = instance.hcClient.httpClient._logger;
-    expect(logger).not.toBe('upstream-logger');
-    const chunks: string[] = [];
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(((...args: unknown[]) => {
-      chunks.push(args.map(String).join(' '));
-    }) as typeof console.error);
-    try {
-      logger.error('Some error found:', {
-        status: 400,
-        requestId: 'req-1',
-        config: { headers: { Authorization: 'SDK-HMAC-SHA256 SECRET', 'X-Security-Token': 'TOKEN' } },
-      });
-    } finally {
-      errorSpy.mockRestore();
-    }
-
-    const output = chunks.join('');
-    expect(output).toContain('status=400');
-    expect(output).toContain('request_id=req-1');
-    expect(output).not.toContain('SECRET');
-    expect(output).not.toContain('TOKEN');
+    expect(disableSpy).toHaveBeenCalledTimes(1);
   });
 });

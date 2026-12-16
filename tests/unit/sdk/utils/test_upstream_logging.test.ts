@@ -1,55 +1,117 @@
 /**
- * Unit tests for the upstream HTTP log sanitizer.
+ * Unit tests for switching off the upstream SDK logging.
+ *
+ * Real generated clients run against a local HTTP stub, so the upstream logging code itself
+ * is exercised; without the switch it prints the failing request with its headers.
  */
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createServer, type Server } from 'node:http';
+import { ListCoreRuntimesRequest } from '@huaweicloud/huaweicloud-sdk-agentarts';
+import { BasicCredentials } from '@huaweicloud/huaweicloud-sdk-core';
 
-import { sanitizeUpstreamHttpLogging } from 'agentarts-sdk/sdk/utils/upstream-logging';
+import { ControlPlaneClient } from 'agentarts-sdk/sdk/service/control-plane-client';
 
-afterEach(() => {
-  vi.unstubAllEnvs();
-  vi.restoreAllMocks();
+const AK = 'AK_PROBE';
+const SK = 'SK_PROBE';
+const TOKEN = 'TOKEN_PROBE';
+const SECRETS = [AK, SK, TOKEN, 'Authorization', 'X-Security-Token'];
+
+const originalEnv = { ...process.env };
+
+function captureOutput(): { output: () => string; leaks: () => string[]; stop: () => void } {
+  const chunks: string[] = [];
+  const spies = [
+    vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: unknown) => {
+      chunks.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write),
+    vi.spyOn(process.stderr, 'write').mockImplementation(((chunk: unknown) => {
+      chunks.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write),
+    ...(['log', 'error', 'warn', 'info', 'debug'] as const).map((method) =>
+      vi.spyOn(console, method).mockImplementation(((...args: unknown[]) => {
+        chunks.push(args.map(String).join(' '));
+      }) as () => void)),
+  ];
+  return {
+    output: () => chunks.join(''),
+    leaks: () => SECRETS.filter((secret) => chunks.join('').includes(secret)),
+    stop: () => spies.forEach((spy) => spy.mockRestore()),
+  };
+}
+
+async function listen(server: Server): Promise<number> {
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  return typeof address === 'object' && address !== null ? address.port : 0;
+}
+
+async function close(server: Server): Promise<void> {
+  await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+}
+
+function respond(res: import('node:http').ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { 'content-type': 'application/json' });
+  res.end(JSON.stringify(body));
+}
+
+beforeEach(() => {
+  process.env.AGENTARTS_LOG_LEVEL = 'CRITICAL';
+  delete process.env.HUAWEICLOUD_SDK_PROJECT_ID;
 });
 
-describe('sanitizeUpstreamHttpLogging', () => {
-  it('replaces the upstream logger with one that records the status and request id only', () => {
-    vi.stubEnv('AGENTARTS_LOG_LEVEL', 'ERROR');
-    const chunks: string[] = [];
-    vi.spyOn(console, 'error').mockImplementation(((...args: unknown[]) => {
-      chunks.push(args.map(String).join(' '));
-    }) as typeof console.error);
-    const httpClient = { _logger: 'upstream-logger' };
+afterEach(() => {
+  process.env = { ...originalEnv };
+});
 
-    expect(sanitizeUpstreamHttpLogging({ hcClient: { httpClient } }, 'test.upstream')).toBe(true);
-    const logger = httpClient._logger as any;
-    logger.debug('Request: GET https://example.com {"Authorization":"SECRET"}');
-    logger.error('Some error found:', {
-      status: 400,
-      requestId: 'req-1',
-      config: {
-        headers: { Authorization: 'SDK-HMAC-SHA256 SECRET', 'X-Security-Token': 'TOKEN' },
-        data: '{"env":"SECRET"}',
-      },
+describe('upstream SDK logging', () => {
+  it('does not log a failing request of the generated client', async () => {
+    const server = createServer((_req, res) => {
+      respond(res, 400, { error_code: 'AgentArts.400', error_msg: 'bad request' });
     });
+    const port = await listen(server);
+    const capture = captureOutput();
+    try {
+      const cp = new ControlPlaneClient({
+        region: 'cn-north-4',
+        endpoint: `http://127.0.0.1:${port}`,
+        credential: new BasicCredentials().withAk(AK).withSk(SK).withSecurityToken(TOKEN).withProjectId('PROJ_PROBE'),
+      });
+      await expect(cp.getClient().listCoreRuntimes(new ListCoreRuntimesRequest())).rejects.toBeDefined();
+    } finally {
+      capture.stop();
+      await close(server);
+    }
 
-    const output = chunks.join('');
-    expect(output).toContain('status=400');
-    expect(output).toContain('request_id=req-1');
-    expect(output).not.toContain('SECRET');
-    expect(output).not.toContain('TOKEN');
+    expect(capture.leaks()).toEqual([]);
+    expect(capture.output()).not.toContain('Some error found');
   });
 
-  it('warns and returns false when the upstream HTTP client is not exposed', () => {
-    vi.stubEnv('AGENTARTS_LOG_LEVEL', 'WARNING');
-    const warnings: string[] = [];
-    vi.spyOn(console, 'warn').mockImplementation(((...args: unknown[]) => {
-      warnings.push(args.map(String).join(' '));
-    }) as typeof console.warn);
+  it('does not log the project id lookup when no project id is configured', async () => {
+    // Without a project id, core creates its own HTTP client to query IAM; that client must
+    // not log the signed request either.
+    const calls: string[] = [];
+    const server = createServer((req, res) => {
+      calls.push(`${req.method} ${req.url}`);
+      respond(res, 403, { error_code: 'IAM.403', error_msg: 'forbidden' });
+    });
+    const port = await listen(server);
+    const capture = captureOutput();
+    try {
+      const credential = new BasicCredentials()
+        .withAk(AK).withSk(SK).withSecurityToken(TOKEN)
+        .withIamEndpoint(`http://127.0.0.1:${port}`);
+      const cp = new ControlPlaneClient({ region: 'cn-north-4', endpoint: 'http://127.0.0.1:1', credential });
+      await expect(cp.getClient().listCoreRuntimes(new ListCoreRuntimesRequest())).rejects.toBeDefined();
+    } finally {
+      capture.stop();
+      await close(server);
+    }
 
-    expect(sanitizeUpstreamHttpLogging({}, 'test.upstream')).toBe(false);
-    expect(sanitizeUpstreamHttpLogging(undefined, 'test.upstream')).toBe(false);
-
-    expect(warnings).toHaveLength(2);
-    expect(warnings[0]).toContain('Upstream HTTP logger was not found');
+    expect(calls).toEqual(['GET /v3/projects?name=cn-north-4']);
+    expect(capture.leaks()).toEqual([]);
+    expect(capture.output()).not.toContain('Some error found');
   });
 });

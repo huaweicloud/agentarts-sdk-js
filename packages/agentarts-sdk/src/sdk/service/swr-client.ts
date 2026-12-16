@@ -21,7 +21,7 @@ import { createCredential } from '../utils/metadata.js';
 import { getLogger } from '../utils/logging.js';
 import { buildUserAgent } from '../utils/user-agent.js';
 import { buildSslRequestOptions } from '../utils/http-options.js';
-import { sanitizeUpstreamHttpLogging } from '../utils/upstream-logging.js';
+import { disableUpstreamLogging } from '../utils/upstream-logging.js';
 
 const logger = getLogger('sdk.swr_client');
 
@@ -48,6 +48,7 @@ export class SWRClient {
     if (this._client) {
       return this._client;
     }
+    disableUpstreamLogging();
     this._client = SwrClient.newBuilder()
       .withCredential(await createCredential())
       .withRegion(new Region(this._region, this._endpoint))
@@ -56,7 +57,6 @@ export class SWRClient {
         ...buildSslRequestOptions(this._verifySsl),
       })
       .build();
-    sanitizeUpstreamHttpLogging(this._client, 'sdk.swr_client.upstream');
     return this._client;
   }
 

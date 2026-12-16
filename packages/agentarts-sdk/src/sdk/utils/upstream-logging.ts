@@ -1,49 +1,22 @@
 /**
- * Keep upstream HTTP failures from logging request secrets.
+ * Switch off the logging of the upstream Huawei Cloud SDK.
  *
  * `@huaweicloud/huaweicloud-sdk-core` 3.1.226 logs the whole failing axios request at ERROR
- * level, including the headers (Authorization, X-Security-Token) and the body. Its client
- * builder does not forward `UserOptions.logger`, so the only hook is the logger of the HTTP
- * client; it is replaced with one that records the status and request id only.
+ * level, including the headers (Authorization, X-Security-Token) and the body, and its client
+ * builder does not forward `UserOptions.logger`. Every upstream logger writes to one log4js
+ * logger, including the HTTP clients core creates on its own for the project/domain id lookup
+ * and the IdP token exchange, so that logger is switched off as a whole.
  */
 
-import { getLogger } from './logging.js';
+import { Logger4jInstance } from '@huaweicloud/huaweicloud-sdk-core/logger/log4jLogger.js';
 
-interface UpstreamHttpClient {
-  _logger?: unknown;
-}
+let disabled = false;
 
-function findUpstreamHttpClient(client: unknown): UpstreamHttpClient | undefined {
-  const httpClient = (client as { hcClient?: { httpClient?: unknown } } | null)?.hcClient?.httpClient;
-  return typeof httpClient === 'object' && httpClient !== null ? (httpClient as UpstreamHttpClient) : undefined;
-}
-
-/**
- * Replace the upstream HTTP logger of a generated client.
- *
- * Returns `false` (after a warning) when the client does not expose the upstream HTTP client,
- * so the caller can see that failed requests may still be logged with their headers.
- */
-export function sanitizeUpstreamHttpLogging(client: unknown, loggerName: string): boolean {
-  const logger = getLogger(loggerName);
-  const httpClient = findUpstreamHttpClient(client);
-  if (!httpClient) {
-    logger.warning(
-      `Upstream HTTP logger was not found on the generated client (${loggerName}); `
-      + 'failed requests may be logged by the upstream SDK with their headers',
-    );
-    return false;
+/** Turn off all upstream SDK log output; safe to call repeatedly. */
+export function disableUpstreamLogging(): void {
+  if (disabled) {
+    return;
   }
-  httpClient._logger = {
-    debug: () => undefined,
-    info: () => undefined,
-    warn: () => undefined,
-    error: (message: unknown, error?: { status?: unknown; requestId?: unknown }) => {
-      logger.error(`${String(message)} status=${error?.status} request_id=${error?.requestId}`);
-    },
-    setLevel: () => undefined,
-    getLevel: () => 'error',
-    setName: () => undefined,
-  };
-  return true;
+  Logger4jInstance.level = 'off';
+  disabled = true;
 }

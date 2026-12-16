@@ -12,7 +12,7 @@ import { getControlPlaneEndpoint, getRegion } from '../utils/constant.js';
 import { getLogger, type Logger } from '../utils/logging.js';
 import { createCredential } from '../utils/metadata.js';
 import { buildSslRequestOptions } from '../utils/http-options.js';
-import { sanitizeUpstreamHttpLogging } from '../utils/upstream-logging.js';
+import { disableUpstreamLogging } from '../utils/upstream-logging.js';
 
 export interface ControlPlaneClientOptions {
   /** Region id; defaults to `getRegion()` (HUAWEICLOUD_SDK_REGION / HUAWEICLOUD_REGION / OS_REGION_NAME). */
@@ -29,10 +29,7 @@ export interface ControlPlaneClientOptions {
   credential?: BasicCredentials | GlobalCredentials;
   /** CA bundle path used when verification is enabled with a private CA. */
   caPath?: string;
-  /**
-   * Pre-built generated client (tests / advanced wiring). Its upstream HTTP logger is replaced
-   * as well, so a failed request is not logged with its headers or body.
-   */
+  /** Pre-built generated client (tests / advanced wiring). */
   client?: AgentArtsClient;
 }
 
@@ -53,6 +50,7 @@ export class ControlPlaneClient {
   private readonly client: AgentArtsClient;
 
   constructor(options: ControlPlaneClientOptions = {}) {
+    disableUpstreamLogging();
     this.region = options.region?.trim() || getRegion();
     this.endpoint = options.endpoint?.trim() || getControlPlaneEndpoint(this.region);
 
@@ -90,7 +88,6 @@ export class ControlPlaneClient {
       }
       this.client = builder.build();
     }
-    sanitizeUpstreamHttpLogging(this.client, 'service.control-plane.upstream');
 
     this.logger.info(
       `ControlPlane ready: region=${this.region} endpoint=${this.endpoint} `

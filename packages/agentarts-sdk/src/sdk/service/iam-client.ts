@@ -18,7 +18,7 @@ import { getIamEndpoint, getRegion } from '../utils/constant.js';
 import { createCredential } from '../utils/metadata.js';
 import { buildUserAgent } from '../utils/user-agent.js';
 import { buildSslRequestOptions } from '../utils/http-options.js';
-import { sanitizeUpstreamHttpLogging } from '../utils/upstream-logging.js';
+import { disableUpstreamLogging } from '../utils/upstream-logging.js';
 
 export class IAMClient {
   private _verifySsl: boolean | string;
@@ -35,6 +35,7 @@ export class IAMClient {
   }
 
   private async _getIamClient(): Promise<IamClient> {
+    disableUpstreamLogging();
     this._iamClient = IamClient.newBuilder()
       .withCredential(await createCredential())
       .withRegion(new Region(getRegion(), getIamEndpoint()))
@@ -43,7 +44,6 @@ export class IAMClient {
         ...buildSslRequestOptions(this._verifySsl),
       })
       .build();
-    sanitizeUpstreamHttpLogging(this._iamClient, 'sdk.iam_client.upstream');
     return this._iamClient;
   }
 
@@ -164,13 +164,10 @@ export class IAMClient {
         throw error;
       }
       // Agency already exists, need to get its ID from listAgencies.
-      const listResponse = await this.listAgencies(agencyName);
-      const agencies: any[] = (listResponse as any)?.agencies ?? [];
-      const matchingAgency = agencies.find((agency) => agency.agency_name === agencyName);
-      if (!matchingAgency) {
+      agencyId = await this.findAgencyIdByName(agencyName);
+      if (!agencyId) {
         throw new Error(`Agency '${agencyName}' already exists but cannot be found in list`);
       }
-      agencyId = matchingAgency.agency_id;
     }
 
     if (!agencyId) {
@@ -208,6 +205,31 @@ export class IAMClient {
     }
 
     return createResponse ?? null;
+  }
+
+  /**
+   * Find an agency by its exact name, following `page_info.next_marker`.
+   *
+   * The generated `ListAgenciesV5Request` has no name filter, so an existing agency can be on
+   * any page; a marker that was already followed stops the loop.
+   */
+  private async findAgencyIdByName(agencyName: string): Promise<string | undefined> {
+    let marker: string | undefined;
+    const visitedMarkers = new Set<string>();
+    for (;;) {
+      const listResponse = await this.listAgencies(agencyName, undefined, marker);
+      const agencies: any[] = (listResponse as any)?.agencies ?? [];
+      const matchingAgency = agencies.find((agency) => agency.agency_name === agencyName);
+      if (matchingAgency) {
+        return matchingAgency.agency_id;
+      }
+      const nextMarker: unknown = (listResponse as any)?.page_info?.next_marker;
+      if (typeof nextMarker !== 'string' || nextMarker.length === 0 || visitedMarkers.has(nextMarker)) {
+        return undefined;
+      }
+      visitedMarkers.add(nextMarker);
+      marker = nextMarker;
+    }
   }
 }
 
