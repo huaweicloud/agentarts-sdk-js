@@ -142,6 +142,47 @@ it('event journal fanout is bounded and closing one subscription does not stop o
   expect((await pending).value).toEqual({ n: 4 }); journal.finish(); await fresh.return?.();
 });
 
+it.each(['sendMessageStream', 'resubscribe'] as const)(
+  'releases the A2A %s subscription when a reader closes after the snapshot',
+  async (method) => {
+    const { ServerCallContext } = await import(a2areq.resolve('@a2a-js/sdk/server'));
+    const context = new ServerCallContext({
+      user: { isAuthenticated: true, userName: JSON.stringify(['tenant', 'alice']) },
+    });
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const execute = vi.fn(async () => {
+      await barrier;
+      return 'done';
+    });
+    const { service } = await a2aServer(execute);
+    const request = sdk.SendMessageRequest.fromJSON({
+      message: message(),
+      configuration: { returnImmediately: true },
+    });
+    try {
+      const task = await service.handler.sendMessage(request, context);
+      if (!('id' in task)) throw new Error('Expected an A2A task');
+      const subscribe = sdk.SubscribeToTaskRequest.fromJSON({ id: task.id });
+      // Exceed the journal's 16 concurrent readers with just one reader at a time.
+      for (let i = 0; i < 17; i++) {
+        const stream =
+          method === 'sendMessageStream'
+            ? service.handler.sendMessageStream(request, context)
+            : service.handler.resubscribe(subscribe, context);
+        const first = await stream.next();
+        await stream.return();
+        expect(sdk.StreamResponse.toJSON(first.value)).toMatchObject({ task: { id: task.id } });
+      }
+      expect(execute).toHaveBeenCalledOnce();
+    } finally {
+      release();
+    }
+  },
+);
+
 it('full AGUI emits verified tools, state, reasoning, activity, subagents, custom and raw events', async () => {
   const { url } = await aguiServer(async (_input, context) => {
     context.emit({ type: E.STATE_SNAPSHOT, snapshot: { count: 1 } });

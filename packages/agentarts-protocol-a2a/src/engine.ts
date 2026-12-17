@@ -72,6 +72,19 @@ function upsertPushConfig(configs: readonly unknown[], config: TaskPushNotificat
   return [...remaining, TaskPushNotificationConfig.toJSON(config)];
 }
 
+async function* streamTask(task: Task, flow?: Flow): AsyncGenerator<StreamResponse> {
+  // Reserve updates before the snapshot, even if the reader closes at the first yield.
+  const events = flow?.journal.subscribe(flow.journal.sequence);
+  try {
+    yield streamFromJSON({ task: Task.toJSON(task) });
+    if (!events) return;
+    for await (const event of events) yield streamFromJSON(event);
+    if (flow?.failed) throw new A2AError('Task result unavailable');
+  } finally {
+    await events?.return?.();
+  }
+}
+
 export class A2aAgentEngine implements A2ARequestHandler {
   private readonly storage: ProtocolStorage;
   private readonly namespace: string;
@@ -332,11 +345,7 @@ export class A2aAgentEngine implements A2ARequestHandler {
   }
   async *sendMessageStream(params: SendMessageRequest, context: ServerCallContext): AsyncGenerator<StreamResponse> {
     const { task, flow } = await this.prepare(params, context);
-    const first = streamFromJSON({ task: Task.toJSON(task) });
-    const events = flow?.journal.subscribe(flow.journal.sequence);
-    yield first;
-    if (!events) return;
-    try { for await (const event of events) yield streamFromJSON(event); if (flow?.failed) throw new A2AError('Task result unavailable'); } finally { await events.return?.(); }
+    yield* streamTask(task, flow);
   }
   async getTask(params: GetTaskRequest, context: ServerCallContext): Promise<Task> {
     const { scope } = this.scope(context);
@@ -397,9 +406,7 @@ export class A2aAgentEngine implements A2ARequestHandler {
     const task = await this.getTask(params, context);
     if (terminal(task.status?.state)) throw new UnsupportedOperationError('Cannot subscribe to a terminal task');
     const flow = flows.get(this.key(scope, task.id));
-    const events = flow?.journal.subscribe(flow.journal.sequence);
-    yield streamFromJSON({ task: Task.toJSON(task) });
-    if (events) try { for await (const event of events) yield streamFromJSON(event); if (flow?.failed) throw new A2AError('Task result unavailable'); } finally { await events.return?.(); }
+    yield* streamTask(task, flow);
   }
   async createTaskPushNotificationConfig(config: TaskPushNotificationConfig, context: ServerCallContext): Promise<TaskPushNotificationConfig> {
     if (!this.options.push) throw new PushNotificationNotSupportedError('Push delivery is not configured');
