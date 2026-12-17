@@ -1,4 +1,4 @@
-import type { ExecutionPrincipal } from '@huaweicloud/agentarts-sdk/sdk/runtime';
+import type { ExecutionPrincipal, ProtocolRequest } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 import type {
   ManagedAgentChatEvent,
   ManagedAgentHistoryMessage,
@@ -64,6 +64,8 @@ export interface ManagedChatCallbacks {
   startPlayground?(
     body: ManagedAgentPlaygroundRequest,
     ctx: ManagedChatContext,
+    /** Container-side request headers, for verifying gateway authorization. */
+    headers?: ProtocolRequest['headers'],
   ): Awaitable<ChatStream | ManagedChatExecution>;
   answerQuestion(
     body: ManagedAgentResumeChatRequest,

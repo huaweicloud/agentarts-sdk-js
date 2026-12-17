@@ -37,6 +37,8 @@ import {
 
 export interface ManagedChatHttpOptions extends ManagedChatCallbacks {
   authenticate: ProtocolAuthenticator;
+  /** Public messages keyed by Adapter error code for Playground failures before SSE starts. */
+  playgroundErrorMessages?: Readonly<Record<string, string>>;
   /** Per-route HTTP capacity in addition to the runtime's execution slots. */
   maxRequests?: number;
   /** Time between idle chat heartbeats in milliseconds. Defaults to 10 seconds. */
@@ -434,6 +436,7 @@ export function mountManagedChatHttp(
   if (options.trustedGateway !== undefined && typeof options.trustedGateway !== 'boolean')
     throw new TypeError('Managed Chat trustedGateway must be a boolean');
   const managedGateway = options.trustedGateway === true;
+  const publicPlaygroundErrors = { ...options.playgroundErrorMessages };
   const routes: Route[] = ['completions', 'interrupt', 'history'];
   if (options.startPlayground !== undefined) {
     if (typeof options.startPlayground !== 'function')
@@ -572,7 +575,16 @@ export function mountManagedChatHttp(
               const code =
                 Number.isInteger(status) && status >= 400 && status <= 599 ? status : 500;
               if (!req.complete) res.setHeader('connection', 'close');
-              sendJson(res, code, errorBody(route, code));
+              const body = errorBody(route, code);
+              if (
+                route === 'playground' &&
+                error instanceof ProtocolHttpError &&
+                Object.hasOwn(publicPlaygroundErrors, error.code)
+              ) {
+                body.error_code = error.code;
+                body.error_msg = publicPlaygroundErrors[error.code];
+              }
+              sendJson(res, code, body);
             } finally {
               handled();
             }
@@ -681,7 +693,7 @@ async function handle(
     await serveChat(
       res,
       ctx,
-      () => callbacks.startPlayground!(body, ctx),
+      () => callbacks.startPlayground!(body, ctx, request.headers),
       lease,
       heartbeatMs,
       lifecycle,

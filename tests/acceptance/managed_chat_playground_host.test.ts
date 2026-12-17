@@ -97,6 +97,34 @@ it('leaves the Playground route unregistered when the adapter omits startPlaygro
   }
 });
 
+it('passes request headers to Playground and publishes only configured public error details', async () => {
+  const host = await serve({
+    playgroundErrorMessages: { playground_skill_not_found: 'Skill object was not found' },
+    startPlayground(_body, _ctx, headers) {
+      const code = headers?.['x-test-gateway-authorization'] === 'approved'
+        ? 'playground_skill_not_found' : 'internal_error';
+      throw new ProtocolHttpError(502, code, 'private upstream details');
+    },
+    startChat() {
+      throw new ProtocolHttpError(502, 'playground_skill_not_found', 'private upstream details');
+    },
+  });
+  try {
+    const exposed = await host.post('playground', { query: 'test' }, { 'x-test-gateway-authorization': 'approved' });
+    expect(exposed.status).toBe(502);
+    expect(await exposed.json()).toEqual({
+      code: 502, message: 'Bad Gateway', error_code: 'playground_skill_not_found', error_msg: 'Skill object was not found',
+    });
+    for (const route of ['playground', 'completions']) {
+      const hidden = await host.post(route, { query: 'test' });
+      expect(hidden.status).toBe(502);
+      expect(await hidden.json()).toEqual({ code: 502, message: 'Bad Gateway' });
+    }
+  } finally {
+    await host.close();
+  }
+});
+
 it.each([false, true])(
   'resumes an ordinary question ID with Playground enabled=%s',
   async (enabled) => {
