@@ -7,6 +7,8 @@ minimumReleaseAgeExclude:
   - '@langchain/langgraph-checkpoint@1.2.3'
   - '@langchain/langgraph-sdk@1.17.0'
   - '@langchain/langgraph@1.7.5'
+  - '@huaweicloud/huaweicloud-sdk-agentarts@3.1.227'
+  - '@huaweicloud/huaweicloud-sdk-core@3.1.227'
 
 # `@huaweicloud/huaweicloud-sdk-core@3.1.222` imports `uuid` from
 # `http/DefaultUserAgent.js` but does not declare it (the upstream repo has it at
