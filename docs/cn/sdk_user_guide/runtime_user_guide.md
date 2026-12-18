@@ -47,7 +47,7 @@ Runtime SDK 依赖以下环境变量：
 | @langchain/langgraph | 1.0.0 | `pnpm add @langchain/langgraph` |
 | @langchain/core | 1.0.0 | `pnpm add @langchain/core` |
 
-> **注意：** 上述框架包是 `agentarts-sdk` 的可选 peer 依赖（`peerDependenciesMeta.optional = true`），
+> **注意：** 上述框架包是 `@huaweicloud/agentarts-sdk` 的可选 peer 依赖（`peerDependenciesMeta.optional = true`），
 > 仅在需要 LangGraph/LangChain 集成时安装。LangGraph 1.0+ 引入了新的 Checkpoint 格式，
 > 包含必需字段（`step`、`pending_sends`、`parents`）。SDK 的集成模块兼容 LangGraph 1.0 及以上版本。
 
@@ -58,7 +58,7 @@ Runtime SDK 依赖以下环境变量：
 ### 基本示例
 
 ```ts
-import { AgentArtsRuntimeApp, type RequestContext } from 'agentarts-sdk';
+import { AgentArtsRuntimeApp, type RequestContext } from '@huaweicloud/agentarts-sdk';
 
 const app = new AgentArtsRuntimeApp();
 
@@ -83,6 +83,252 @@ npx tsx agent.ts
 # 或先编译再运行
 pnpm build && node dist/agent.js
 ```
+
+## 管理面方法调用
+
+> **须知**
+>
+> 为与华为云SDK保持同步更新，管理面方法的调用方式发生变更，需使用请求类构造参数，调用后返回响应数据。原有调用方式暂时保留，后续不再更新，计划下线，建议您尽快完成切换。
+
+Agent 运行时（Runtime）、访问方式（Endpoint）、版本、规格与标签等管理面方法通过`ControlPlaneClient`调用。配置项与异常说明请参见[管理面 API 调用方式说明](management_plane_migration.md)。
+
+```ts
+import { ControlPlaneClient } from '@huaweicloud/agentarts-sdk';
+
+const cp = new ControlPlaneClient({ region: 'cn-southwest-2' });
+const managementClient = cp.getClient();
+```
+
+生成方法均为异步（Promise），请求类从`@huaweicloud/huaweicloud-sdk-agentarts`导入；返回对象为服务端 JSON 普通对象（snake_case），必要时按需类型断言。运行时与访问方式的 ID 均为字符串。
+
+**表1** 管理面方法请求与响应类
+
+| 分类 | 新方法（`getClient()`） | 请求类 | 响应类 |
+| --- | --- | --- | --- |
+| Agent 运行时管理 | createCoreRuntime | CreateCoreRuntimeRequest | CreateCoreRuntimeResponse |
+| Agent 运行时管理 | showCoreRuntime | ShowCoreRuntimeRequest | ShowCoreRuntimeResponse |
+| Agent 运行时管理 | listCoreRuntimes | ListCoreRuntimesRequest | ListCoreRuntimesResponse |
+| Agent 运行时管理 | updateCoreRuntime | UpdateCoreRuntimeRequest | UpdateCoreRuntimeResponse |
+| Agent 运行时管理 | deleteCoreRuntime | DeleteCoreRuntimeRequest | DeleteCoreRuntimeResponse |
+| 访问方式管理 | createCoreRuntimeEndpoint | CreateCoreRuntimeEndpointRequest | CreateCoreRuntimeEndpointResponse |
+| 访问方式管理 | showCoreRuntimeEndpoint | ShowCoreRuntimeEndpointRequest | ShowCoreRuntimeEndpointResponse |
+| 访问方式管理 | listCoreRuntimeEndpoints | ListCoreRuntimeEndpointsRequest | ListCoreRuntimeEndpointsResponse |
+| 访问方式管理 | updateCoreRuntimeEndpoint | UpdateCoreRuntimeEndpointRequest | UpdateCoreRuntimeEndpointResponse |
+| 访问方式管理 | deleteCoreRuntimeEndpoint | DeleteCoreRuntimeEndpointRequest | DeleteCoreRuntimeEndpointResponse |
+| 版本与规格 | listCoreRuntimeVersions | ListCoreRuntimeVersionsRequest | ListCoreRuntimeVersionsResponse |
+| 版本与规格 | listCoreRuntimeSpecs | ListCoreRuntimeSpecsRequest | ListCoreRuntimeSpecsResponse |
+| 运行时标签 | batchCreateCoreRuntimeTags | BatchCreateCoreRuntimeTagsRequest | BatchCreateCoreRuntimeTagsResponse |
+| 运行时标签 | batchDeleteCoreRuntimeTags | BatchDeleteCoreRuntimeTagsRequest | BatchDeleteCoreRuntimeTagsResponse |
+| 运行时标签 | listCoreRuntimeTags | ListCoreRuntimeTagsRequest | ListCoreRuntimeTagsResponse |
+| 运行时标签 | listAllCoreRuntimeTags | ListAllCoreRuntimeTagsRequest | ListAllCoreRuntimeTagsResponse |
+| 运行时标签 | listCoreRuntimeByTags | ListCoreRuntimeByTagsRequest | ListCoreRuntimeByTagsResponse |
+| 运行时标签 | showCoreRuntimeNumsByTags | ShowCoreRuntimeNumsByTagsRequest | ShowCoreRuntimeNumsByTagsResponse |
+| 访问方式标签 | batchCreateCoreRuntimeEndpointTags | BatchCreateCoreRuntimeEndpointTagsRequest | BatchCreateCoreRuntimeEndpointTagsResponse |
+| 访问方式标签 | batchDeleteCoreRuntimeEndpointTags | BatchDeleteCoreRuntimeEndpointTagsRequest | BatchDeleteCoreRuntimeEndpointTagsResponse |
+| 访问方式标签 | listCoreRuntimeEndpointTags | ListCoreRuntimeEndpointTagsRequest | ListCoreRuntimeEndpointTagsResponse |
+| 访问方式标签 | listAllCoreRuntimeEndpointTags | ListAllCoreRuntimeEndpointTagsRequest | ListAllCoreRuntimeEndpointTagsResponse |
+| 访问方式标签 | listCoreRuntimeEndpointByTags | ListCoreRuntimeEndpointByTagsRequest | ListCoreRuntimeEndpointByTagsResponse |
+| 访问方式标签 | showCoreRuntimeEndpointNumsByTags | ShowCoreRuntimeEndpointNumsByTagsRequest | ShowCoreRuntimeEndpointNumsByTagsResponse |
+
+字段说明、是否必选、取值范围请参见[API参考](https://support.huaweicloud.com/api-agentarts/agentarts_07_0001.html)中对应接口页。
+
+**创建 Agent 运行时**
+
+```ts
+import {
+  CreateCoreRuntimeRequest,
+  CreateCoreRuntimeRequestBody,
+} from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+const resp = await managementClient.createCoreRuntime(
+  new CreateCoreRuntimeRequest().withBody(
+    new CreateCoreRuntimeRequestBody()
+      .withName('my-agent')
+      .withDescription('my agent description'),
+  ),
+);
+const runtimeId = (resp as any).id as string;
+```
+
+**查询 Agent 运行时列表**
+
+```ts
+import { ListCoreRuntimesRequest } from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+const resp = await managementClient.listCoreRuntimes(
+  new ListCoreRuntimesRequest().withOffset(1).withLimit(10), // 存量 getAgents 默认 offset=1、limit=10
+);
+console.log(resp.total);
+for (const item of resp.items ?? []) {
+  console.log(item.id, item.name, item.status);
+}
+```
+
+按名称精确查询时组合`withName(...)`与`withMatchType('EXACT')`（`match_type`取值为`EXACT`或`FUZZY`，默认`FUZZY`）。
+
+**获取详情、更新与删除**
+
+```ts
+import {
+  DeleteCoreRuntimeRequest,
+  ShowCoreRuntimeRequest,
+  UpdateCoreRuntimeRequest,
+  UpdateCoreRuntimeRequestBody,
+} from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+const detail = await managementClient.showCoreRuntime(
+  new ShowCoreRuntimeRequest().withRuntimeId(runtimeId),
+);
+console.log((detail as any).latest_version);
+
+await managementClient.updateCoreRuntime(
+  new UpdateCoreRuntimeRequest()
+    .withRuntimeId(runtimeId)
+    .withBody(new UpdateCoreRuntimeRequestBody().withDescription('updated description')),
+);
+
+await managementClient.deleteCoreRuntime(
+  new DeleteCoreRuntimeRequest().withRuntimeId(runtimeId),
+);
+```
+
+> **与存量 `RuntimeClient.updateAgent` 的差异**：存量 `updateAgent` 总是发送 `description`（未传时为空串，即清空描述），并支持 `networkConfig`/`agentGatewayId`；新接口只发送显式字段，且 `networkConfig`/`agentGatewayId`/`arch` 为创建时字段，`updateCoreRuntime` 不接受。若要复刻存量“未传描述即清空”的效果，显式传 `withDescription('')`；这两个创建时字段无法通过新 update 修改。
+
+**管理访问方式**
+
+```ts
+import {
+  CreateCoreRuntimeEndpointRequest,
+  CreateCoreRuntimeEndpointRequestBody,
+  DeleteCoreRuntimeEndpointRequest,
+  ListCoreRuntimeEndpointsRequest,
+  ShowCoreRuntimeEndpointRequest,
+  UpdateCoreRuntimeEndpointRequest,
+  UpdateCoreRuntimeEndpointRequestBody,
+} from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+const ep = await managementClient.createCoreRuntimeEndpoint(
+  new CreateCoreRuntimeEndpointRequest()
+    .withRuntimeId(runtimeId)
+    .withBody(new CreateCoreRuntimeEndpointRequestBody()
+      .withName('default')
+      .withTargetVersionName('v1')),
+);
+const endpointId = (ep as any).id as string;
+
+const eps = await managementClient.listCoreRuntimeEndpoints(
+  new ListCoreRuntimeEndpointsRequest().withRuntimeId(runtimeId).withLimit(10),
+);
+console.log(eps.total);
+for (const item of eps.items ?? []) {
+  console.log(item.id, item.name);
+}
+
+await managementClient.showCoreRuntimeEndpoint(
+  new ShowCoreRuntimeEndpointRequest()
+    .withRuntimeId(runtimeId)
+    .withEndpointId(endpointId),
+);
+
+await managementClient.updateCoreRuntimeEndpoint(
+  new UpdateCoreRuntimeEndpointRequest()
+    .withRuntimeId(runtimeId)
+    .withEndpointId(endpointId)
+    .withBody(new UpdateCoreRuntimeEndpointRequestBody().withTargetVersionName('v2')),
+);
+
+await managementClient.deleteCoreRuntimeEndpoint(
+  new DeleteCoreRuntimeEndpointRequest()
+    .withRuntimeId(runtimeId)
+    .withEndpointId(endpointId),
+);
+```
+
+更新访问方式时可通过`withRoutingConfig(...)`配置版本流量权重，通过`withDescription(...)`修改描述。
+
+**按名称定位访问方式（等价存量按 endpoint 名称操作）**
+
+存量 `RuntimeClient` 的 `updateAgentEndpoint`/`deleteAgentEndpoint`/`findAgentEndpoint` 按名称定位，新接口使用 `endpointId`。等价写法为先查列表取 ID：
+
+```ts
+import {
+  DeleteCoreRuntimeEndpointRequest,
+  ListCoreRuntimeEndpointsRequest,
+} from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+const eps = await managementClient.listCoreRuntimeEndpoints(
+  new ListCoreRuntimeEndpointsRequest().withRuntimeId(runtimeId).withLimit(100),
+);
+const matched = eps.items?.find((item) => item.name === 'your_endpoint_name');
+if (matched?.id) {
+  await managementClient.deleteCoreRuntimeEndpoint(
+    new DeleteCoreRuntimeEndpointRequest()
+      .withRuntimeId(runtimeId)
+      .withEndpointId(matched.id),
+  );
+}
+```
+
+**查询版本与规格**
+
+```ts
+import {
+  ListCoreRuntimeSpecsRequest,
+  ListCoreRuntimeVersionsRequest,
+} from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+const versions = await managementClient.listCoreRuntimeVersions(
+  new ListCoreRuntimeVersionsRequest().withRuntimeId(runtimeId).withLimit(10),
+);
+for (const version of versions.items ?? []) {
+  console.log(version.version);
+}
+
+const specs = await managementClient.listCoreRuntimeSpecs(new ListCoreRuntimeSpecsRequest());
+for (const spec of specs.specs ?? []) {
+  console.log((spec as any).cpu_milli_cores, (spec as any).memory_size);
+}
+```
+
+**管理运行时标签**
+
+```ts
+import {
+  BatchCreateCoreRuntimeTagsRequest,
+  BatchCreateCoreRuntimeTagsRequestBody,
+  BatchDeleteCoreRuntimeTagsRequest,
+  BatchDeleteRuntimeTagsRequestBody,
+  CoreRunTagForPostTMS,
+  ListCoreRuntimeTagsRequest,
+} from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+await managementClient.batchCreateCoreRuntimeTags(
+  new BatchCreateCoreRuntimeTagsRequest()
+    .withRuntimeId(runtimeId)
+    .withBody(new BatchCreateCoreRuntimeTagsRequestBody().withTags([
+      new CoreRunTagForPostTMS().withKey('env').withValue('prod'),
+    ])),
+);
+
+const tags = await managementClient.listCoreRuntimeTags(
+  new ListCoreRuntimeTagsRequest().withRuntimeId(runtimeId),
+);
+for (const tag of tags.tags ?? []) {
+  console.log(tag.key, tag.value);
+}
+
+await managementClient.batchDeleteCoreRuntimeTags(
+  new BatchDeleteCoreRuntimeTagsRequest()
+    .withRuntimeId(runtimeId)
+    .withBody(new BatchDeleteRuntimeTagsRequestBody().withTags([
+      new CoreRunTagForPostTMS().withKey('env').withValue('prod'),
+    ])),
+);
+```
+
+查询账号下全部运行时标签使用`listAllCoreRuntimeTags`；按标签过滤运行时使用`listCoreRuntimeByTags`；按标签统计运行时数量使用`showCoreRuntimeNumsByTags`。访问方式标签方法与运行时标签方法一一对应，资源 ID 参数为`endpointId`。
+
+Agent 调用、流式输出、WebSocket 会话等数据面能力由`AgentArtsRuntimeApp`提供，调用方式不变。
 
 ## AgentArtsRuntimeApp 类
 
@@ -193,7 +439,7 @@ app.entrypoint(function* () {
 注册健康检查处理函数，处理 `/ping` 端点的请求。
 
 ```ts
-import { PingStatus } from 'agentarts-sdk';
+import { PingStatus } from '@huaweicloud/agentarts-sdk';
 
 app.ping(() => {
   return isHealthy() ? PingStatus.HEALTHY : PingStatus.UNHEALTHY;
@@ -241,7 +487,7 @@ app.forcePingStatus(null);
 注册 WebSocket 处理函数，处理 `/ws` 端点的连接。
 
 ```ts
-import type { WebSocketConnection } from 'agentarts-sdk/sdk/runtime';
+import type { WebSocketConnection } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 
 app.websocket(async (ws: WebSocketConnection, context?: RequestContext) => {
   await ws.accept();
@@ -271,7 +517,7 @@ WebSocket handler 必须按业务轮次主动获取，空闲连接和心跳不�
 现有未接入此 API 的 WebSocket handler 不会自动受到执行并发限制。
 
 ```ts
-import { AgentArtsRuntimeApp, ConcurrencyLimitError } from 'agentarts-sdk';
+import { AgentArtsRuntimeApp, ConcurrencyLimitError } from '@huaweicloud/agentarts-sdk';
 
 const app = new AgentArtsRuntimeApp({ maxConcurrency: 15 });
 app.websocket(async (ws, context) => {
@@ -425,7 +671,7 @@ app.entrypoint(async (payload: Record<string, any>, context?: RequestContext) =>
 ### 使用示例
 
 ```ts
-import { AgentArtsRuntimeContext } from 'agentarts-sdk';
+import { AgentArtsRuntimeContext } from '@huaweicloud/agentarts-sdk';
 
 app.entrypoint(async (payload: Record<string, any>, context?: RequestContext) => {
   // 方式一：通过 context 参数获取
@@ -474,8 +720,8 @@ app.entrypoint(async (payload: Record<string, any>, context?: RequestContext) =>
 ### LangGraph Agent
 
 ```ts
-import { AgentArtsRuntimeApp, type RequestContext } from 'agentarts-sdk';
-import { AgentArtsRuntimeContext } from 'agentarts-sdk';
+import { AgentArtsRuntimeApp, type RequestContext } from '@huaweicloud/agentarts-sdk';
+import { AgentArtsRuntimeContext } from '@huaweicloud/agentarts-sdk';
 import { Annotation, END, StateGraph } from '@langchain/langgraph';
 import { ChatOpenAI } from '@langchain/openai';
 import { AIMessage, HumanMessage } from '@langchain/core/messages';
@@ -541,7 +787,7 @@ app.run();
 ### 流式输出 Agent
 
 ```ts
-import { AgentArtsRuntimeApp, type RequestContext } from 'agentarts-sdk';
+import { AgentArtsRuntimeApp, type RequestContext } from '@huaweicloud/agentarts-sdk';
 
 const app = new AgentArtsRuntimeApp();
 
@@ -564,8 +810,8 @@ app.entrypoint(async function* (payload: Record<string, any>, context?: RequestC
 ### WebSocket Agent
 
 ```ts
-import { AgentArtsRuntimeApp, type RequestContext } from 'agentarts-sdk';
-import type { WebSocketConnection } from 'agentarts-sdk/sdk/runtime';
+import { AgentArtsRuntimeApp, type RequestContext } from '@huaweicloud/agentarts-sdk';
+import type { WebSocketConnection } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 
 const app = new AgentArtsRuntimeApp();
 const sessions = new Map<string, any>();

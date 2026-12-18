@@ -27,6 +27,7 @@ import {
 } from 'huaweicloud-sdk-agentidentity';
 
 import { IdentityClient } from 'agentarts-sdk/sdk/service/identity/identity-client';
+import * as upstreamLogging from 'agentarts-sdk/sdk/utils/upstream-logging';
 
 const REGION = 'ap-southeast-4';
 
@@ -175,6 +176,24 @@ describe('IdentityClient', () => {
     // WHEN - passing false (verify -> default agent, no httpsAgent override).
     await new IdentityClient(REGION, false).listWorkloadIdentities();
     expect(builder.withOptions.mock.calls[1]![0].axiosRequestConfig).toBeUndefined();
+  });
+
+  it('switches off the upstream SDK logging when the client is created', async () => {
+    const builtClient: any = {
+      listWorkloadIdentities: vi.fn(async () => ({ workloadIdentities: [] })),
+    };
+    const builder: any = {
+      withRegion: vi.fn(() => builder),
+      withOptions: vi.fn(() => builder),
+      withCredential: vi.fn(() => builder),
+      build: vi.fn(() => builtClient),
+    };
+    vi.spyOn(AgentIdentityClient, 'newBuilder').mockReturnValue(builder);
+    const disableSpy = vi.spyOn(upstreamLogging, 'disableUpstreamLogging');
+
+    await new IdentityClient(REGION).listWorkloadIdentities();
+
+    expect(disableSpy).toHaveBeenCalledTimes(1);
   });
 
   it('createStsCredentialProvider returns the credential provider and forwards the tags', async () => {

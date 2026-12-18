@@ -11,15 +11,14 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 
+import { ListCoreRuntimesRequest, ShowCoreRuntimeRequest } from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+import { ControlPlaneClient } from '../../../sdk/service/control-plane-client.js';
 import { SignMode } from '../../../sdk/service/http-client.js';
 import { LocalRuntimeClient, RuntimeClient } from '../../../sdk/service/runtime-client.js';
 import type { RuntimeResponse } from '../../../sdk/service/runtime-client.js';
 import { isStreamingResponse } from '../../../sdk/service/runtime-client.js';
-import {
-  getControlPlaneEndpoint,
-  getRegion,
-  getRuntimeDataPlaneEndpoint,
-} from '../../../sdk/utils/constant.js';
+import { getRegion, getRuntimeDataPlaneEndpoint } from '../../../sdk/utils/constant.js';
 import { getLogger } from '../../../sdk/utils/logging.js';
 import { console, echoError, echoInfo } from '../../utils/common.js';
 import { getConfigFilePath, loadConfig } from './config.js';
@@ -166,6 +165,10 @@ export function _resolveAgentInfo(
 /**
  * Check whether file transfer is enabled for the agent.
  *
+ * Uses `ControlPlaneClient` with the generated `listCoreRuntimes` /
+ * `showCoreRuntime` and reads `version_detail.invoke_config.file_transfer_config`
+ * from the plain JSON response.
+ *
  * @throws {ValidationError} When the agent is missing or file transfer is
  *   disabled.
  */
@@ -175,20 +178,20 @@ export async function _checkFileTransferEnabled(
   agentId?: string | null,
   verifySsl: boolean | string = true,
 ): Promise<void> {
-  const controlEndpoint = getControlPlaneEndpoint(region);
-  const controlClient = new RuntimeClient({ controlEndpoint, verifySsl });
+  const control = await _controlPlaneClient(region, verifySsl);
+  const client = control.getClient();
 
-  let agentDetail: Record<string, any> | null = null;
-  let agentIdResolved = agentId ?? null;
-  if (agentIdResolved) {
-    agentDetail = await controlClient.findAgentById(agentIdResolved);
+  let agentDetail: any = null;
+  if (agentId) {
+    agentDetail = await control.invoke('ShowCoreRuntime', () =>
+      client.showCoreRuntime(new ShowCoreRuntimeRequest().withRuntimeId(agentId)),
+    );
   } else {
-    const agentInfo = await controlClient.findAgentByName(agentName);
-    if (agentInfo) {
-      agentIdResolved = agentInfo['id'] ?? null;
-      if (agentIdResolved) {
-        agentDetail = await controlClient.findAgentById(agentIdResolved);
-      }
+    const foundId = await _findRuntimeIdByName(control, agentName);
+    if (foundId) {
+      agentDetail = await control.invoke('ShowCoreRuntime', () =>
+        client.showCoreRuntime(new ShowCoreRuntimeRequest().withRuntimeId(foundId)),
+      );
     }
   }
 
@@ -211,10 +214,70 @@ export async function _checkFileTransferEnabled(
 }
 
 /**
+ * Build the management-plane channel for runtime lookups.
+ *
+ * `verifySsl` is accepted as `boolean | string` for API compatibility; the
+ * generated client only models "verify" and "skip", so a CA bundle path keeps
+ * verification enabled.
+ */
+async function _controlPlaneClient(region: string, verifySsl: boolean | string): Promise<ControlPlaneClient> {
+  return ControlPlaneClient.create({
+    ...(region ? { region } : {}),
+    ignoreSslVerification: verifySsl === false,
+    ...(typeof verifySsl === 'string' ? { caPath: verifySsl } : {}),
+  });
+}
+
+/** Resolve the runtime id by exact name through the generated `listCoreRuntimes`. */
+async function _findRuntimeIdByName(
+  control: ControlPlaneClient,
+  agentName: string,
+): Promise<string | null> {
+  const client = control.getClient();
+  const listing = await control.invoke('ListCoreRuntimes', () =>
+    client.listCoreRuntimes(
+      new ListCoreRuntimesRequest().withName(agentName).withMatchType('EXACT'),
+    ),
+  );
+  const items: any[] = Array.isArray(listing) ? listing
+    : Array.isArray(listing?.items) ? (listing.items as any[]) : [];
+  const match = items.find((item) => item['name'] === agentName) ?? null;
+  return match === null ? null : String(match['id'] ?? '');
+}
+
+/**
+ * Read the data-plane access endpoint from a `showCoreRuntime` response.
+ *
+ * Upstream 3.1.226 declares `access_endpoint` on the show response itself but
+ * still not on `version_detail.invoke_config`; the service has been observed
+ * returning the nested value, so prefer the documented top-level field and fall
+ * back to the nested one.
+ */
+export function _accessEndpointOf(detail: any): string | null {
+  if (!detail) {
+    return null;
+  }
+  const topLevel = detail['access_endpoint'];
+  if (topLevel) {
+    return String(topLevel);
+  }
+  const versionDetail = detail['version_detail'];
+  if (!versionDetail) {
+    return null;
+  }
+  const invokeConfig = versionDetail['invoke_config'];
+  if (!invokeConfig) {
+    return null;
+  }
+  const nested = invokeConfig['access_endpoint'];
+  return nested ? String(nested) : null;
+}
+
+/**
  * Get the data-plane endpoint for the agent.
  *
  * First checks `AGENTARTS_RUNTIME_DATA_ENDPOINT`; when unset, reads the
- * `access_endpoint` from the agent's `invoke_config` on the control plane.
+ * `access_endpoint` from the agent's runtime detail on the control plane.
  *
  * @returns The data-plane endpoint URL, or `null` when unavailable.
  */
@@ -227,34 +290,21 @@ export async function _getDataEndpoint(
   let dataEndpoint: string | null = getRuntimeDataPlaneEndpoint() || null;
 
   if (!dataEndpoint) {
-    const controlEndpoint = getControlPlaneEndpoint(region);
-    const controlClient = new RuntimeClient({ controlEndpoint, verifySsl });
+    const control = await _controlPlaneClient(region, verifySsl);
+    const client = control.getClient();
 
     if (agentId) {
-      const agentDetail = await controlClient.findAgentById(agentId);
-      if (agentDetail) {
-        const versionDetail = agentDetail['version_detail'] || {};
-        const invokeConfigResponse = versionDetail['invoke_config'] || {};
-        const accessEndpoint = invokeConfigResponse['access_endpoint'];
-        if (accessEndpoint) {
-          dataEndpoint = accessEndpoint;
-        }
-      }
+      const agentDetail = await control.invoke('ShowCoreRuntime', () =>
+        client.showCoreRuntime(new ShowCoreRuntimeRequest().withRuntimeId(agentId)),
+      );
+      dataEndpoint = _accessEndpointOf(agentDetail);
     } else {
-      const agentInfo = await controlClient.findAgentByName(agentName);
-      if (agentInfo) {
-        const resolvedId = agentInfo['id'];
-        if (resolvedId) {
-          const agentDetail = await controlClient.findAgentById(resolvedId);
-          if (agentDetail) {
-            const versionDetail = agentDetail['version_detail'] || {};
-            const invokeConfigResponse = versionDetail['invoke_config'] || {};
-            const accessEndpoint = invokeConfigResponse['access_endpoint'];
-            if (accessEndpoint) {
-              dataEndpoint = accessEndpoint;
-            }
-          }
-        }
+      const resolvedId = await _findRuntimeIdByName(control, agentName);
+      if (resolvedId) {
+        const agentDetail = await control.invoke('ShowCoreRuntime', () =>
+          client.showCoreRuntime(new ShowCoreRuntimeRequest().withRuntimeId(resolvedId)),
+        );
+        dataEndpoint = _accessEndpointOf(agentDetail);
       }
     }
   }

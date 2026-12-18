@@ -396,6 +396,10 @@ pnpm cli memory search-memories SPACE_ID --query '出行偏好' \
 - [Docker Desktop for Windows](https://www.docker.com/products/docker-desktop)
 - [Docker Engine for Linux](https://docs.docker.com/engine/install/)
 
+### 上游华为云 SDK 日志
+
+上游 `@huaweicloud/huaweicloud-sdk-core` 在请求失败时会把完整请求（含 `Authorization`、`X-Security-Token` 和请求体）写入日志。为避免凭据进入日志，构造 `ControlPlaneClient`、`IAMClient`、`SWRClient` 或 `IdentityClient` 时会关闭**当前进程内所有华为云 SDK 客户端**的日志输出。如果您的应用在同一进程中直接使用其他华为云 SDK 客户端（如 OBS、ECS）并依赖其日志，这些日志将不再输出。
+
 ### 与 Python 版的差异
 
 以下 Python 版能力**不在 Node.js 版中移植**：
@@ -415,6 +419,8 @@ pnpm cli memory search-memories SPACE_ID --query '出行偏好' \
 
 - [SDK 使用指南](docs/cn/sdk_user_guide/) - Runtime、Memory、Code Interpreter、Gateway、Agent Identity
 - [Managed Agent 对话接口](docs/cn/sdk_user_guide/managed_agent_chat.md) - 发起对话、控制当前执行和读取历史
+- [管理面 API 调用方式](docs/cn/sdk_user_guide/management_plane_migration.md) - 通过 ControlPlaneClient 复用上游生成 SDK；存量高层客户端保留为兼容层
+- [管理面 API 扩展指南](docs/cn/sdk_user_guide/management_plane_api_extension.md) - 如何调用管理面 API、升级上游依赖使用新发布接口
 - [CLI 使用指南](docs/cn/toolkit_user_guide/) - init、config、deploy、invoke、destroy、dev、runtime、gateway
 - [移植约定](PORTING.md) - Python → TypeScript 的命名/目录/行为约定
 

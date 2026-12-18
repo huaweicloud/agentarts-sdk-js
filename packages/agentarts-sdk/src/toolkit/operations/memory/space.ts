@@ -1,12 +1,37 @@
 /**
- * Space operations - CRUD for Memory Space.
+ * Space operations - CRUD for Memory Space (management plane).
  *
  * Ported from `agentarts/toolkit/operations/memory/space.py`. Every function is
  * asynchronous (PORTING.md §4) and returns a result object instead of raising,
  * exactly like the Python implementation.
+ *
+ * All control-plane (AK/SK) space calls route through `ControlPlaneClient` (the
+ * generated `AgentArtsClient`): `createCoreSpaceApiKey` + `createCoreSpace`,
+ * `showCoreSpace`, `listCoreSpaces`, `updateCoreSpace`, `deleteCoreSpace`.
+ * Data-plane memory operations (API-Key auth) are NOT handled here and are left
+ * on the existing `MemoryHttpService` data plane.
+ *
+ * The generated client returns the parsed JSON body, which is the flat space
+ * payload the legacy `MemoryHttpService` parsed into `SpaceInfo`. Request bodies
+ * declare every field the legacy client sent; nested user JSON (network_access,
+ * customized strategies, tags) is assigned as-is and `JSON.stringify` passes it
+ * through unchanged. No supplement classes are required.
  */
 
-import { MemoryClient, SpaceInfo } from '../../../sdk/memory/index.js';
+import {
+  CreateCoreSpaceApiKeyRequest,
+  CreateCoreSpaceRequest,
+  CreateCoreSpaceRequestBody,
+  DeleteCoreSpaceRequest,
+  ListCoreSpacesRequest,
+  ShowCoreSpaceRequest,
+  UpdateCoreSpaceRequest,
+  UpdateCoreSpaceRequestBody,
+} from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+import { SpaceInfo } from '../../../sdk/memory/index.js';
+import { ControlPlaneClient } from '../../../sdk/service/control-plane-client.js';
+import { MemoryAPIException } from '../../../sdk/service/http-client.js';
 import { getLogger } from '../../../sdk/utils/logging.js';
 
 import { SpaceListResult, SpaceResult } from './models.js';
@@ -80,23 +105,60 @@ export interface ListSpacesOptions extends SpaceOperationOptions {
 }
 
 /**
- * Get a `MemoryClient` instance.
+ * Build the management-plane channel for space calls.
  *
- * Uses the Huawei Cloud SDK Core credential provider chain (AK/SK).
- * Credentials can be provided via:
- * - Environment variables: `HUAWEICLOUD_SDK_AK`, `HUAWEICLOUD_SDK_SK`
- * - Configuration file
- * - Metadata service
+ * Uses the Huawei Cloud SDK Core credential provider chain (AK/SK). Credentials
+ * can be provided via environment variables (`HUAWEICLOUD_SDK_AK` /
+ * `HUAWEICLOUD_SDK_SK`), a configuration file or the metadata service.
  *
  * @param region Region name (optional, defaults to cn-north-4).
  * @param verifySsl SSL verification setting (default: true).
  */
-export function _getClient(region?: string | null, verifySsl: boolean | string = true): MemoryClient {
-  const options: { verifySsl: boolean | string; regionName?: string } = { verifySsl };
-  if (region) {
-    options.regionName = region;
+export async function _getClient(
+  region?: string | null,
+  verifySsl: boolean | string = true,
+): Promise<ControlPlaneClient> {
+  return ControlPlaneClient.create({
+    ...(region ? { region } : {}),
+    ignoreSslVerification: verifySsl === false,
+    ...(typeof verifySsl === 'string' ? { caPath: verifySsl } : {}),
+  });
+}
+
+/** HTTP status of a generated-client service error, `undefined` for transport errors. */
+function _serviceStatus(error: unknown): number | undefined {
+  const status = (error as { httpStatusCode?: unknown } | null)?.httpStatusCode;
+  return typeof status === 'number' ? status : undefined;
+}
+
+/**
+ * Run one generated-client call, adapting errors to the legacy `MemoryAPIException`.
+ *
+ * The legacy `MemoryHttpService` raised `MemoryAPIException` whose message is
+ * `[error_code] HTTP status: error_msg`; the operations surface that string as
+ * `SpaceResult.error`, so the generated SDK exceptions are translated the same
+ * way. Retry policy and failure logging are applied by
+ * `ControlPlaneClient.invoke`.
+ */
+async function _invoke<T>(
+  control: ControlPlaneClient,
+  operation: string,
+  call: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await control.invoke(operation, call);
+  } catch (error) {
+    const status = _serviceStatus(error);
+    if (status === undefined) {
+      throw new MemoryAPIException(0, 'NETWORK_ERROR', String(error));
+    }
+    const details = error as { errorCode?: string; errorMsg?: string };
+    throw new MemoryAPIException(
+      status,
+      details.errorCode ?? 'UNKNOWN_ERROR',
+      details.errorMsg ?? (error instanceof Error ? error.message : String(error)),
+    );
   }
-  return new MemoryClient(options);
 }
 
 /** Convert a `SpaceInfo` object to a dictionary for backward compatibility. */
@@ -122,6 +184,11 @@ export function _spaceInfoToDict(space: SpaceInfo): Record<string, any> {
   };
 }
 
+/** Map a generated space response body to the legacy `SpaceInfo`. */
+function _bodyToSpaceInfo(body: any): SpaceInfo {
+  return SpaceInfo.fromDict(body ?? {});
+}
+
 /**
  * Create a Memory Space.
  *
@@ -138,21 +205,50 @@ export async function createSpace(
 ): Promise<SpaceResult> {
   try {
     const verifySsl = !options.skipSslVerification;
-    const client = _getClient(options.region, verifySsl);
+    const control = await _getClient(options.region, verifySsl);
+    const client = control.getClient();
 
-    const space = await client.createSpace(name, {
-      messageTtlHours: options.messageTtlHours ?? 168,
-      description: options.description,
-      memoryExtractIdleSeconds: options.memoryExtractIdleSeconds,
-      memoryExtractMaxTokens: options.memoryExtractMaxTokens,
-      memoryExtractMaxMessages: options.memoryExtractMaxMessages,
-      memoryStrategiesBuiltin: options.memoryStrategiesBuiltin,
-      memoryStrategiesCustomized: options.memoryStrategiesCustomized,
-      tags: options.tags,
-      publicAccessEnable: options.publicAccessEnable,
-      privateVpcId: options.privateVpcId,
-      privateSubnetId: options.privateSubnetId,
-    });
+    // The control plane mints an API Key first, then binds it to the space via
+    // api_key_id; the plaintext key is returned only once.
+    const keyResponse = await _invoke(control, 'CreateCoreSpaceApiKey', () =>
+      client.createCoreSpaceApiKey(new CreateCoreSpaceApiKeyRequest()),
+    );
+    const apiKeyId = keyResponse.id;
+    // The generated client resolves to the plain service JSON (snake_case).
+    const apiKey = (keyResponse as any).api_key ?? (keyResponse as any).apiKey;
+
+    const networkAccess: Record<string, any> = {
+      public_access_enable: options.publicAccessEnable ?? true,
+    };
+    if (options.privateVpcId != null && options.privateSubnetId != null) {
+      networkAccess['private_access_config'] = {
+        enable: true,
+        vpc_id: options.privateVpcId,
+        subnet_id: options.privateSubnetId,
+      };
+    }
+
+    const body = new CreateCoreSpaceRequestBody();
+    body.name = name;
+    body.messageTtlHours = options.messageTtlHours ?? 168;
+    body.description = options.description ?? undefined;
+    body.memoryExtractIdleSeconds = options.memoryExtractIdleSeconds ?? undefined;
+    body.memoryExtractMaxTokens = options.memoryExtractMaxTokens ?? undefined;
+    body.memoryExtractMaxMessages = options.memoryExtractMaxMessages ?? undefined;
+    body.memoryStrategiesBuiltin = options.memoryStrategiesBuiltin ?? undefined;
+    body.memoryStrategiesCustomized = (options.memoryStrategiesCustomized ?? undefined) as any;
+    body.tags = (options.tags ?? undefined) as any;
+    body.networkAccess = networkAccess as any;
+    body.apiKeyId = apiKeyId;
+
+    const response = await _invoke(control, 'CreateCoreSpace', () =>
+      client.createCoreSpace(new CreateCoreSpaceRequest().withBody(body)),
+    );
+
+    const space = _bodyToSpaceInfo(response);
+    // Preserve the legacy injection of the plaintext key and its id.
+    space.apiKey = apiKey;
+    space.apiKeyId = apiKeyId;
 
     const spaceId = space.id;
     const spaceDict = _spaceInfoToDict(space);
@@ -175,9 +271,11 @@ export async function createSpace(
 export async function getSpace(spaceId: string, options: SpaceOperationOptions = {}): Promise<SpaceResult> {
   try {
     const verifySsl = !options.skipSslVerification;
-    const client = _getClient(options.region, verifySsl);
-    const space = await client.getSpace(spaceId);
-    const spaceDict = _spaceInfoToDict(space);
+    const control = await _getClient(options.region, verifySsl);
+    const response = await _invoke(control, 'ShowCoreSpace', () =>
+      control.getClient().showCoreSpace(new ShowCoreSpaceRequest().withSpaceId(spaceId)),
+    );
+    const spaceDict = _spaceInfoToDict(_bodyToSpaceInfo(response));
 
     logger.info(`Retrieved space: ${spaceId}`);
     return new SpaceResult({ success: true, spaceId, space: spaceDict });
@@ -198,12 +296,15 @@ export async function listSpaces(options: ListSpacesOptions = {}): Promise<Space
     const limit = options.limit ?? 20;
     const offset = options.offset ?? 0;
     const verifySsl = !options.skipSslVerification;
-    const client = _getClient(options.region, verifySsl);
-    const result = await client.listSpaces(limit, offset);
+    const control = await _getClient(options.region, verifySsl);
+    const response = await _invoke(control, 'ListCoreSpaces', () =>
+      control.getClient().listCoreSpaces(new ListCoreSpacesRequest().withLimit(limit).withOffset(offset)),
+    );
 
     // Convert to a list of dicts to stay backwards compatible.
-    const spaces = (result.items ?? []).map((space: SpaceInfo) => _spaceInfoToDict(space));
-    const total = result.total;
+    const items: any[] = Array.isArray(response?.spaces) ? (response.spaces as any[]) : [];
+    const spaces = items.map((space) => _spaceInfoToDict(_bodyToSpaceInfo(space)));
+    const total = response?.total ?? 0;
 
     logger.info(`Listed ${spaces.length} spaces`);
     return new SpaceListResult({ success: true, spaces, total });
@@ -226,21 +327,25 @@ export async function updateSpace(
 ): Promise<SpaceResult> {
   try {
     const verifySsl = !options.skipSslVerification;
-    const client = _getClient(options.region, verifySsl);
+    const control = await _getClient(options.region, verifySsl);
 
-    const space = await client.updateSpace(spaceId, {
-      name: options.name,
-      description: options.description,
-      messageTtlHours: options.messageTtlHours,
-      memoryExtractEnabled: options.enableMemoryExtract,
-      memoryExtractIdleSeconds: options.memoryExtractIdleSeconds,
-      memoryExtractMaxTokens: options.memoryExtractMaxTokens,
-      memoryExtractMaxMessages: options.memoryExtractMaxMessages,
-      memoryStrategiesBuiltin: options.memoryStrategiesBuiltin,
-      tags: options.tags,
-    });
+    const body = new UpdateCoreSpaceRequestBody();
+    body.name = options.name ?? undefined;
+    body.description = options.description ?? undefined;
+    body.messageTtlHours = options.messageTtlHours ?? undefined;
+    body.memoryExtractEnabled = options.enableMemoryExtract ?? undefined;
+    body.memoryExtractIdleSeconds = options.memoryExtractIdleSeconds ?? undefined;
+    body.memoryExtractMaxTokens = options.memoryExtractMaxTokens ?? undefined;
+    body.memoryExtractMaxMessages = options.memoryExtractMaxMessages ?? undefined;
+    body.memoryStrategiesBuiltin = options.memoryStrategiesBuiltin ?? undefined;
+    body.tags = (options.tags ?? undefined) as any;
 
-    const spaceDict = _spaceInfoToDict(space);
+    const response = await _invoke(control, 'UpdateCoreSpace', () =>
+      control
+        .getClient()
+        .updateCoreSpace(new UpdateCoreSpaceRequest().withSpaceId(spaceId).withBody(body)),
+    );
+    const spaceDict = _spaceInfoToDict(_bodyToSpaceInfo(response));
 
     logger.info(`Space updated successfully: ${spaceId}`);
     return new SpaceResult({ success: true, spaceId, space: spaceDict });
@@ -263,8 +368,10 @@ export async function deleteSpace(
 ): Promise<SpaceResult> {
   try {
     const verifySsl = !options.skipSslVerification;
-    const client = _getClient(options.region, verifySsl);
-    await client.deleteSpace(spaceId);
+    const control = await _getClient(options.region, verifySsl);
+    await _invoke(control, 'DeleteCoreSpace', () =>
+      control.getClient().deleteCoreSpace(new DeleteCoreSpaceRequest().withSpaceId(spaceId)),
+    );
 
     logger.info(`Space deleted successfully: ${spaceId}`);
     return new SpaceResult({ success: true, spaceId });
