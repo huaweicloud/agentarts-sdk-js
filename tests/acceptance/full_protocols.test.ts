@@ -928,6 +928,32 @@ it('isolates A2A replay, controls and listing while sharing the principal task q
   expect(execute).toHaveBeenCalledTimes(3);
 });
 
+it('preserves AG-UI parentRunId when replaying a completed run after restart', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agui-parent-'));
+  cleanup.push(() => rm(dir, { recursive: true, force: true }));
+  const execute = vi.fn<AguiAgentOptions['execute']>(async () => ({ result: 'done' }));
+  const first = await aguiServer(execute, new FileProtocolStorage(dir));
+  const parent = await frames(await post(first.url, input('parent')));
+  expect(parent.at(-1).type).toBe('RUN_FINISHED');
+  const child = input('child', { parentRunId: 'parent' });
+  const started = {
+    type: 'RUN_STARTED',
+    threadId: 'thread',
+    runId: 'child',
+    parentRunId: 'parent',
+  };
+  const live = await frames(await post(first.url, child));
+  expect(live[0]).toMatchObject(started);
+  expect(live.at(-1).type).toBe('RUN_FINISHED');
+  await first.close();
+
+  const reopened = await aguiServer(execute, new FileProtocolStorage(dir));
+  const replay = await frames(await post(reopened.url, child));
+  expect(replay[0]).toMatchObject(started);
+  expect(replay.at(-1).result).toBe('done');
+  expect(execute).toHaveBeenCalledTimes(2);
+});
+
 it('isolates AG-UI replay and checkpoints across sessions, missing headers and restart', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'agui-scope-'));
   cleanup.push(() => rm(dir, { recursive: true, force: true }));
