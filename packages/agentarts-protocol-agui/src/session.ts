@@ -3,9 +3,19 @@ import { AbstractAgent, defaultApplyEvents, transformChunks, verifyEvents } from
 import { EMPTY, Subject } from 'rxjs';
 import { EventSchema } from '@ag-ui/core/schemas';
 import { EventType } from '@ag-ui/core';
-import type { Event, RunAgentInput, Message, State, RunFinishedOutcome } from '@ag-ui/core';
+import type { Event, RunAgentInput, Message, State, RunFinishedOutcome, RunStartedEvent } from '@ag-ui/core';
 import { protocolSnapshot } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 import jsonPatch from 'fast-json-patch';
+
+export function runStartedEvent(input: RunAgentInput): RunStartedEvent {
+  return {
+    type: EventType.RUN_STARTED,
+    threadId: input.threadId,
+    runId: input.runId,
+    protocolVersion: '1.0',
+    ...(input.parentRunId ? { parentRunId: input.parentRunId } : {}),
+  };
+}
 
 class SnapshotAgent extends AbstractAgent {
   override run() { return EMPTY; }
@@ -51,7 +61,7 @@ export class AguiSession {
       complete: () => this.checkedEvents.complete(),
     });
     this.subscriptions = [reduce, verify];
-    this.send({ type: EventType.RUN_STARTED, threadId: input.threadId, runId: input.runId, protocolVersion: '1.0', ...(input.parentRunId ? { parentRunId: input.parentRunId } : {}) });
+    this.send(runStartedEvent(input));
   }
   get messages(): Message[] { return protocolSnapshot(this.agent.messages); }
   get state(): State { return protocolSnapshot(this.currentState); }

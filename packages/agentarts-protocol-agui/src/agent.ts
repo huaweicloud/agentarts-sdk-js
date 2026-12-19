@@ -10,7 +10,7 @@ import {
   type ProtocolAuthenticator, type ProtocolStorage, type RuntimeProtocol, type ExecutionPrincipal,
 } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 import { textInput } from './input.js';
-import { AguiSession } from './session.js';
+import { AguiSession, runStartedEvent } from './session.js';
 
 export interface AguiAgentContext {
   readonly principal: ExecutionPrincipal;
@@ -96,7 +96,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
           if (old.fingerprint !== fingerprint) throw new ProtocolHttpError(409, 'RUN_CONFLICT', 'Run id already used with different input');
           if (old.status === 'running') throw new ProtocolHttpError(409, 'RUN_INTERRUPTED', 'Interrupted execution requires a new run id');
           const replay: Event[] = [
-            { type: EventType.RUN_STARTED, threadId: input.threadId, runId: input.runId, protocolVersion: '1.0' },
+            runStartedEvent(input),
             { type: EventType.MESSAGES_SNAPSHOT, messages: old.messages },
             { type: EventType.STATE_SNAPSHOT, snapshot: old.state },
             old.status === 'failed' ? { type: EventType.RUN_ERROR, message: 'Agent execution failed', code: 'EXECUTION_FAILED' }
