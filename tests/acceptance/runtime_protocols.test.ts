@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
-import { AgentArtsRuntimeApp, type TextExecutor } from 'agentarts-sdk/sdk/runtime';
+import { AgentArtsRuntimeApp, type TextExecutor, type ProtocolSessionOptions } from 'agentarts-sdk/sdk/runtime';
 import { createA2aAdapter } from '../../packages/agentarts-protocol-a2a/src/index.js';
 import { createAguiAdapter } from '../../packages/agentarts-protocol-agui/src/index.js';
 
@@ -34,6 +34,7 @@ async function setup(
   routingTenant?: string,
   options: ConstructorParameters<typeof AgentArtsRuntimeApp>[0] = {},
   routing = { path: '/a2a', publicPathPrefix: '' },
+  sessions: ProtocolSessionOptions = {},
 ) {
   const app = new AgentArtsRuntimeApp(options);
   const server = app.run('127.0.0.1', 0);
@@ -51,6 +52,7 @@ async function setup(
   app.use(
     createA2aAdapter({
       ...routing,
+      ...sessions,
       authenticate,
       execute,
       agentCard: AgentCard.fromJSON({
@@ -70,7 +72,7 @@ async function setup(
       }),
     }),
   );
-  app.use(createAguiAdapter({ authenticate, execute }));
+  app.use(createAguiAdapter({ authenticate, execute, ...sessions }));
   const post = (path: string, body: unknown, token = 'local-test') =>
     fetch(url + path, {
       method: 'POST',
@@ -773,4 +775,31 @@ it('A2A statusTimestampAfter is inclusive and preserves a finer-than-millisecond
     await post('/a2a', rpc('ListTasks', { statusTimestampAfter: after })),
   );
   expect(exclusive.result.tasks).toHaveLength(0);
+});
+
+it('isolates text profile replay without changing the execution principal', async () => {
+  const execute = vi.fn(() => 'done');
+  const { url } = await setup(execute, undefined, {}, undefined, {
+    resolveSessionScope: ({ headers }) => headers['x-session'] as string,
+  });
+  for (const session of ['one', 'one', 'two']) {
+    const send = (path: string, body: unknown) => fetch(url + path, {
+      method: 'POST',
+      headers: { authorization: 'Bearer local-test', 'x-session': session, 'content-type': 'application/json', 'a2a-version': '1.0' },
+      body: JSON.stringify(body),
+    });
+    await events(await send('/ag-ui', input()));
+    expect((await json(await send('/a2a', rpc('SendMessage', { message: message() })))).result.task.id).toBeTruthy();
+  }
+  expect(execute).toHaveBeenCalledTimes(4);
+});
+
+it('applies the session policy to authenticated text adapter discovery', async () => {
+  const { url } = await setup(undefined, undefined, {}, undefined, {
+    resolveSessionScope: () => { throw new Error('denied'); },
+  });
+  const card = await fetch(url + '/.well-known/agent-card.json', {
+    headers: { authorization: 'Bearer local-test' },
+  });
+  expect(card.status).toBe(401);
 });

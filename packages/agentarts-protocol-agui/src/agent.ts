@@ -5,7 +5,7 @@ import type { Event, RunAgentInput, RunFinishedOutcome, Interrupt, ToolMessage }
 import { InterruptSchema } from '@ag-ui/core/schemas';
 import {
   MemoryProtocolStorage, ProtocolEventJournal, ProtocolHttpError, Response, StreamingResponse,
-  authenticateProtocol, protocolCors, protocolFailure, protocolOrigins, protocolSnapshot, requireIdentifier,
+  authenticateProtocolSession, protocolAllowedHeaders, type ProtocolSessionOptions, protocolCors, protocolFailure, protocolOrigins, protocolSnapshot, requireIdentifier,
   protocolFingerprint, boundedInteger,
   type ProtocolAuthenticator, type ProtocolStorage, type RuntimeProtocol, type ExecutionPrincipal,
 } from '@huaweicloud/agentarts-sdk/sdk/runtime';
@@ -26,15 +26,15 @@ export interface AguiAgentContext {
   interrupt(interrupts: Interrupt[], checkpoint?: unknown): AguiAgentResult;
 }
 export interface AguiAgentResult { result?: unknown; outcome?: RunFinishedOutcome }
-export interface AguiAgentOptions {
+export interface AguiAgentOptions extends ProtocolSessionOptions {
   /** Independent HTTP request limit, including open event streams. */
   maxRequests?: number;
   authenticate: ProtocolAuthenticator;
+  allowedOrigins?: readonly string[];
   execute: (input: RunAgentInput, context: AguiAgentContext) => AguiAgentResult | void | Promise<AguiAgentResult | void>;
   storage?: ProtocolStorage;
   path?: string;
   namespace?: string;
-  allowedOrigins?: readonly string[];
   maxBodyBytes?: number;
   bodyTimeoutMs?: number;
   executionTimeoutMs?: number;
@@ -56,6 +56,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
   const namespace = options.namespace ?? `agui:${path}`;
   const storage = options.storage ?? new MemoryProtocolStorage();
   const origins = protocolOrigins(options.allowedOrigins);
+  const allowedHeaders = protocolAllowedHeaders(['authorization', 'content-type'], options.extraAllowedHeaders);
   const instance = randomUUID();
   instances.set(instance, new Set());
   let stopping = false;
@@ -78,13 +79,13 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
     async handle(request, host) {
       let cors: Record<string, string> = {};
       try {
-        cors = protocolCors(request, origins, ['POST'], ['authorization', 'content-type']);
+        cors = protocolCors(request, origins, ['POST'], allowedHeaders);
         if (request.method === 'OPTIONS') return new Response({ statusCode: 204, headers: cors });
         if (stopping) throw new ProtocolHttpError(503, 'SHUTTING_DOWN', 'Agent is shutting down');
-        const principal = await authenticateProtocol(request, options.authenticate, undefined, 'ag-ui');
+        const { principal, session } = await authenticateProtocolSession(request, options.authenticate, options.resolveSessionScope, 'ag-ui');
         const input = textInput(await request.json(options.maxBodyBytes, options.bodyTimeoutMs), message => host.logger.warn(message), true);
         requireIdentifier(input.threadId, 'threadId'); requireIdentifier(input.runId, 'runId');
-        const scope = createHash('sha256').update(JSON.stringify([namespace, principal.tenantId, principal.subject])).digest('hex');
+        const scope = createHash('sha256').update(JSON.stringify([namespace, principal.tenantId, principal.subject, ...(session ? [session] : [])])).digest('hex');
         const key = input.threadId;
         const local = `${scope}:${key}`;
         if (live.has(local)) throw new ProtocolHttpError(409, 'RUN_ALREADY_ACTIVE', 'Thread already has an active run');

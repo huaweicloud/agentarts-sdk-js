@@ -30,9 +30,9 @@ import { taskListing, validateList } from './list.js';
 import { fields } from './input.js';
 import { advertisedPath } from './public-path.js';
 import {
-  authenticateProtocol,
   protocolFailure,
   protocolOrigins,
+  authenticateProtocolSession, protocolAllowedHeaders, type ProtocolSessionOptions,
   protocolCors,
   ProtocolHttpError,
   JsonResponse,
@@ -47,10 +47,11 @@ import {
   type TextExecutor,
 } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 
-export interface A2aAdapterOptions {
+export interface A2aAdapterOptions extends ProtocolSessionOptions {
   /** A2A v1.0 protobuf model, e.g. AgentCard.fromJSON(...). The public URL is explicit. */
   agentCard: AgentCard;
   authenticate: ProtocolAuthenticator;
+  allowedOrigins?: readonly string[];
   execute: TextExecutor;
   path?: string;
   /** Gateway path prefix for advertised JSON-RPC URLs. The local mount remains at path. */
@@ -59,7 +60,6 @@ export interface A2aAdapterOptions {
   publicAgentCard?: boolean;
   maxBodyBytes?: number;
   bodyTimeoutMs?: number;
-  allowedOrigins?: readonly string[];
 }
 
 /** Single-process A2A 1.0 JSON-RPC text-task profile using the official transport/codec. */
@@ -68,8 +68,9 @@ export function createA2aAdapter(options: A2aAdapterOptions): RuntimeProtocol {
     throw new TypeError('authenticate and execute are required');
   const path = options.path ?? '/a2a';
   const origins = protocolOrigins(options.allowedOrigins);
+  const allowedHeaders = protocolAllowedHeaders(['authorization', 'content-type', 'a2a-version'], options.extraAllowedHeaders);
   const cardPath = options.cardPath ?? '/.well-known/agent-card.json';
-  const namespace = `a2a:${createHash('sha256').update(path).digest('hex').slice(0, 16)}:`;
+  const baseNamespace = `a2a:${createHash('sha256').update(path).digest('hex').slice(0, 16)}:`;
   const card = AgentCard.fromJSON(AgentCard.toJSON(options.agentCard));
   const routingTenant = card.supportedInterfaces[0]?.tenant ?? '';
   if (
@@ -148,7 +149,7 @@ export function createA2aAdapter(options: A2aAdapterOptions): RuntimeProtocol {
         : [],
     });
   }
-  const listTasks = taskListing(namespace, task);
+  const listTasks = taskListing(baseNamespace, task);
   async function wait(handle: ExecutionHandle, signal: AbortSignal): Promise<void> {
     if (signal.aborted) throw new ProtocolHttpError(408, 'REQUEST_ABORTED', 'Request aborted');
     let abort!: () => void;
@@ -178,17 +179,18 @@ export function createA2aAdapter(options: A2aAdapterOptions): RuntimeProtocol {
           request,
           origins,
           [request.path === cardPath ? 'GET' : 'POST'],
-          ['authorization', 'content-type', 'a2a-version'],
+          allowedHeaders,
         );
         if (request.method === 'OPTIONS') return new Response({ statusCode: 204, headers: cors });
         if (request.path === cardPath) {
-          if (!options.publicAgentCard) await authenticateProtocol(request, options.authenticate, undefined, 'a2a-http');
+          if (!options.publicAgentCard) await authenticateProtocolSession(request, options.authenticate, options.resolveSessionScope, 'a2a-http');
           return new JsonResponse({
             content: AgentCard.toJSON(card),
             headers: { ...cors, 'cache-control': 'no-store', 'a2a-version': '1.0' },
           });
         }
-        const principal = await authenticateProtocol(request, options.authenticate, undefined, 'a2a-http');
+        const { principal, session } = await authenticateProtocolSession(request, options.authenticate, options.resolveSessionScope, 'a2a-http');
+        const namespace = session ? `session:${session}:${baseNamespace}` : baseNamespace;
         const body = await request.json(options.maxBodyBytes, options.bodyTimeoutMs);
         if (!body || typeof body !== 'object' || Array.isArray(body))
           throw new ProtocolHttpError(400, 'INVALID_REQUEST', 'Invalid JSON-RPC request');
@@ -422,7 +424,7 @@ export function createA2aAdapter(options: A2aAdapterOptions): RuntimeProtocol {
         let listed;
         if (rpc.method === 'ListTasks') {
           validateList(params);
-          listed = listTasks(host.executions, principal, ListTasksRequest.fromJSON(params));
+          listed = listTasks(host.executions, principal, ListTasksRequest.fromJSON(params), namespace);
         }
         const streamHandle =
           rpc.method === 'SendStreamingMessage'

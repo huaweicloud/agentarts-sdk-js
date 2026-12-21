@@ -5,21 +5,21 @@ import { jsonRpcHandler, restHandler } from '@a2a-js/sdk/server/express';
 import { A2AService, grpcService } from '@a2a-js/sdk/server/grpc';
 import { ServerCallContext, type ServerCallContextBuilder, type A2ARequestHandler } from '@a2a-js/sdk/server';
 import { A2AError, RequestMalformedError, TaskNotFoundError, TaskNotCancelableError, UnsupportedOperationError, PushNotificationNotSupportedError, ExtensionSupportRequiredError, ContentTypeNotSupportedError } from '@a2a-js/sdk/errors';
-import { authenticateProtocol, registerProtocolAuthentication, makeProtocolRequest, protocolCors, protocolOrigins, ProtocolHttpError, ExecutionError, boundedInteger, type ProtocolAuthenticator, type ExecutionPrincipal, type AgentArtsRuntimeApp, type ProtocolRegistration } from '@huaweicloud/agentarts-sdk/sdk/runtime';
+import { registerProtocolAuthentication, makeProtocolRequest, authenticateProtocolSession, protocolAllowedHeaders, type ProtocolSessionOptions, protocolCors, protocolOrigins, ProtocolHttpError, ExecutionError, boundedInteger, type ProtocolAuthenticator, type AgentArtsRuntimeApp, type ProtocolRegistration } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 import { A2aAgentEngine, type A2aEngineOptions } from './engine.js';
 import { A2aPushDispatcher, type A2aPushOptions } from './push.js';
 import { normalizeRpc, normalizeSend, normalizePush } from './wire.js';
 import { advertisedPath } from './public-path.js';
 
-export interface A2aServiceOptions extends Omit<A2aEngineOptions, 'authenticateScope' | 'push'> {
+export interface A2aServiceOptions extends Omit<A2aEngineOptions, 'authenticateScope' | 'push'>, ProtocolSessionOptions {
   authenticate: ProtocolAuthenticator;
+  allowedOrigins?: readonly string[];
   rpcPath?: string;
   restPath?: string;
   /** Path prefix advertised by the Agent Card and stripped by the HTTP gateway before forwarding. */
   publicPathPrefix?: string;
   cardPath?: string;
   publicAgentCard?: boolean;
-  allowedOrigins?: readonly string[];
   push?: A2aPushOptions;
   maxRequests?: number;
 }
@@ -96,7 +96,8 @@ function createService(options: A2aServiceOptions, mountedHttp: boolean): A2aSer
   for (const path of [rpcPath, restPath, cardPath]) if (!/^\/[A-Za-z0-9._/-]+$/.test(path) || path.includes('//') || path.split('/').includes('..')) throw new TypeError('Invalid service path');
   if (new Set([rpcPath, restPath, cardPath]).size !== 3) throw new TypeError('Service paths must be distinct');
   const origins = protocolOrigins(options.allowedOrigins);
-  const authenticated = new WeakMap<Request, ExecutionPrincipal>();
+  const allowedHeaders = protocolAllowedHeaders(['authorization', 'content-type', 'a2a-version', 'a2a-extensions'], options.extraAllowedHeaders);
+  const authenticated = new WeakMap<Request, Awaited<ReturnType<typeof authenticateProtocolSession>>>();
   const wireMessages = new WeakMap<object, unknown>();
   const pushPages = new WeakMap<object, { pageSize?: number; pageToken?: string }>();
   const routing = options.agentCard.supportedInterfaces[0]?.tenant ?? '';
@@ -124,6 +125,7 @@ function createService(options: A2aServiceOptions, mountedHttp: boolean): A2aSer
     if (options.signCard) extended.signatures = [];
     return extended;
   }), ...(push ? { push } : { push: undefined }), authenticateScope(context) {
+    if (options.resolveSessionScope && !context.state.has('agentarts:session')) throw new RequestMalformedError('Missing verified session');
     if (!context.user?.isAuthenticated) throw new RequestMalformedError('Authentication required');
     if ((context.tenant ?? '') !== routing) throw new RequestMalformedError('Routing tenant mismatch');
     try {
@@ -132,9 +134,15 @@ function createService(options: A2aServiceOptions, mountedHttp: boolean): A2aSer
     } catch { throw new RequestMalformedError('Invalid verified identity'); }
   } });
   const handler = guarded(engine);
-  const user = (principal: ExecutionPrincipal) => ({ isAuthenticated: true, userName: JSON.stringify([principal.tenantId, principal.subject]) });
+  const sessions = new WeakMap<object, string>();
+  const user = ({ principal, session }: Awaited<ReturnType<typeof authenticateProtocolSession>>) => {
+    const verified = { isAuthenticated: true, userName: JSON.stringify([principal.tenantId, principal.subject]) };
+    if (session) sessions.set(verified, session);
+    return verified;
+  };
   const contextBuilder: ServerCallContextBuilder = values => {
     const context = new ServerCallContext({ user: values.user, requestedExtensions: values.extensions, requestedVersion: values.requestedVersion, tenant: values.tenant });
+    if (values.user && sessions.has(values.user)) context.state.set('agentarts:session', sessions.get(values.user));
     if (values.user && wireMessages.has(values.user)) context.state.set('agentarts:message', wireMessages.get(values.user));
     if (values.user && pushPages.has(values.user)) context.state.set('agentarts:push-page', pushPages.get(values.user));
     return context;
@@ -160,10 +168,10 @@ function createService(options: A2aServiceOptions, mountedHttp: boolean): A2aSer
     req.on('error', () => {});
     const request = makeProtocolRequest(req, req.path, controller.signal, req.path.startsWith(restPath + '/') ? ['application/json', 'application/a2a+json'] : ['application/json']);
     void (async () => {
-      const cors = protocolCors(request, origins, ['GET', 'POST', 'DELETE'], ['authorization', 'content-type', 'a2a-version', 'a2a-extensions']);
+      const cors = protocolCors(request, origins, ['GET', 'POST', 'DELETE'], allowedHeaders);
       for (const [key, value] of Object.entries(cors)) res.setHeader(key, value);
       if (req.method === 'OPTIONS') { res.status(204).end(); return; }
-      if (!(options.publicAgentCard && req.path === cardPath && req.method === 'GET')) authenticated.set(req, await authenticateProtocol(request, options.authenticate, undefined, 'a2a-http'));
+      if (!(options.publicAgentCard && req.path === cardPath && req.method === 'GET')) authenticated.set(req, await authenticateProtocolSession(request, options.authenticate, options.resolveSessionScope, 'a2a-http'));
       const restWithoutBody = req.path.startsWith(restPath + '/') && /\/(?:tasks\/[^/]+):(?:cancel|subscribe)\/?$/i.test(req.path);
       if (req.method === 'POST' && req.headers['content-length'] !== '0')
         req.body = await request.json(undefined, undefined, restWithoutBody);
@@ -214,7 +222,7 @@ function createService(options: A2aServiceOptions, mountedHttp: boolean): A2aSer
     for (const [key, value] of Object.entries(call.metadata.getMap())) if (typeof value === 'string') headers[key] = value;
     try {
       if (closing) throw new Error('Service is closing');
-      return user(await authenticateProtocol({ headers, signal: controller.signal }, options.authenticate, undefined, 'a2a-http'));
+      return user(await authenticateProtocolSession({ headers, signal: controller.signal }, options.authenticate, options.resolveSessionScope, 'a2a-http'));
     }
     catch { throw Object.assign(new Error('Authentication required'), { code: grpc.status.UNAUTHENTICATED }); }
   } });

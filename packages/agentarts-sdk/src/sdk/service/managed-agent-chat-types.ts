@@ -26,6 +26,53 @@ export type ManagedAgentResumeChatRequest = {
 
 export type ManagedAgentChatRequest = ManagedAgentStartChatRequest | ManagedAgentResumeChatRequest;
 
+export interface ManagedAgentPlaygroundSkill {
+  obs: {
+    /** Time-limited HTTPS download URL for the skill archive. */
+    obs_url: string;
+    name: string;
+    description?: string;
+  };
+}
+
+export type ManagedAgentPlaygroundModelConfig = {
+  name: string;
+  base_url: string;
+  credential_provider_name?: string;
+} & (
+  | { use_model_proxy?: false; credential_provider_type?: never }
+  | { use_model_proxy: true; credential_provider_type?: 'api_key' }
+);
+
+export interface ManagedAgentPlaygroundToolConfig {
+  name: string;
+  endpoint: string;
+  credential_provider_name?: string;
+}
+
+export interface ManagedAgentPlaygroundMcpConfig extends ManagedAgentPlaygroundToolConfig {
+  id: string;
+  auth_type?: 'api_key';
+  auth_location?: 'header';
+  auth_param_name?: 'Authorization';
+  protocol_type?: 'mcp';
+  protocol_configuration?: Record<string, unknown>;
+}
+
+/** Configuration supplied for one Playground turn. Omitted fields use runtime defaults. */
+export interface ManagedAgentPlaygroundRequest {
+  query: string;
+  system_prompt?: string;
+  allowed_tools?: string[];
+  skills?: ManagedAgentPlaygroundSkill[];
+  model_config?: ManagedAgentPlaygroundModelConfig;
+  tools?: {
+    mcp_config?: ManagedAgentPlaygroundMcpConfig[];
+    browser?: ManagedAgentPlaygroundToolConfig;
+    code_interpreter?: ManagedAgentPlaygroundToolConfig;
+  };
+}
+
 export type ManagedAgentInterruptIntent = 'cancel' | 'supplement' | 'pause' | 'resume';
 
 export interface ManagedAgentInterruptRequest {
@@ -48,6 +95,8 @@ export interface ManagedAgentInterruptResponse {
 
 /** JSON body returned for documented HTTP failures before a stream is established. */
 export interface ManagedAgentChatErrorResponse {
+  error_code?: string;
+  error_msg?: string;
   code?: 401 | 404 | 500;
   message?: string;
 }

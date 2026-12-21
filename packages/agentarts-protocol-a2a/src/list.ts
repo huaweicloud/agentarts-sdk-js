@@ -60,11 +60,12 @@ export function taskListing<T extends { executionId: string; key: string; update
     executions: { list(principal: ExecutionPrincipal): T[] },
     principal: ExecutionPrincipal,
     params: ListTasksRequest,
+    scopeNamespace = namespace,
   ): ListTasksResponse => {
     const query = createHash('sha256')
       .update(
         JSON.stringify([
-          namespace,
+          scopeNamespace,
           principal.tenantId,
           principal.subject,
           params.contextId,
@@ -103,7 +104,7 @@ export function taskListing<T extends { executionId: string; key: string; update
     }
     const filtered = executions
       .list(principal)
-      .filter((handle) => handle.key.startsWith(namespace))
+      .filter((handle) => handle.key.startsWith(scopeNamespace))
       .map((handle) => ({ handle, task: task(handle, params.historyLength) }))
       .filter(
         (entry) =>

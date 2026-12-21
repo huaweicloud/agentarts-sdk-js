@@ -59,8 +59,10 @@ import type {
   ManagedAgentHistoryEvent,
   ManagedAgentInterruptRequest,
   ManagedAgentInterruptResponse,
+  ManagedAgentPlaygroundRequest,
 } from './managed-agent-chat-types.js';
 import { parseManagedAgentStream } from './managed-agent-stream.js';
+import { createPlaygroundDiagnosticRedactor } from './managed-agent-playground.js';
 
 const log = getLogger('sdk.service.runtime_client');
 
@@ -1251,6 +1253,50 @@ export class RuntimeClient {
     return parseManagedAgentStream<ManagedAgentChatEvent>(result);
   }
 
+  /** Start a Playground turn with request-scoped configuration and stream its chat events. */
+  async invokeChatPlayground(
+    runtimeName: string,
+    sessionId: string,
+    body: ManagedAgentPlaygroundRequest,
+    options: ManagedAgentChatOptions = {},
+  ): Promise<AsyncGenerator<ManagedAgentChatEvent>> {
+    // Capture credentials and configuration from the same bytes that will be signed and sent.
+    const data = JSON.stringify(body);
+    const snapshot: ManagedAgentPlaygroundRequest | undefined = data ? JSON.parse(data) : undefined;
+    if (typeof snapshot?.query !== 'string' || !snapshot.query.length) {
+      throw new TypeError('invokeChatPlayground requires a nonempty string query');
+    }
+    // Reject removed configuration, including legacy cleartext memory credentials, before I/O.
+    if (
+      'memory' in snapshot ||
+      'project_dir' in snapshot ||
+      'model' in snapshot ||
+      (snapshot.tools && typeof snapshot.tools === 'object' && 'mcp' in snapshot.tools) ||
+      (Array.isArray(snapshot.skills) &&
+        snapshot.skills.some(
+          (skill) =>
+            skill &&
+            typeof skill === 'object' &&
+            ('skill_id' in skill ||
+              'skill_name' in skill ||
+              'description' in skill ||
+              'version' in skill),
+        ))
+    ) {
+      throw new TypeError('invokeChatPlayground received an obsolete configuration field');
+    }
+    const redact = createPlaygroundDiagnosticRedactor(snapshot);
+    const result = await this._managedChatRequest(
+      runtimeName,
+      sessionId,
+      'playground',
+      options,
+      { data, headers: { 'Content-Type': 'application/json' } },
+      redact,
+    );
+    return parseManagedAgentStream<ManagedAgentChatEvent>(result, redact);
+  }
+
   /** Control the current turn. Omitting the body requests the default cancel operation. */
   async invokeChatInterrupt(
     runtimeName: string,
@@ -1286,9 +1332,10 @@ export class RuntimeClient {
   private async _managedChatRequest(
     runtimeName: string,
     sessionId: string,
-    action: 'completions' | 'interrupt' | 'history',
+    action: 'completions' | 'playground' | 'interrupt' | 'history',
     options: ManagedAgentChatOptions,
     request: RequestOptions,
+    redact?: (text: string) => string,
   ): Promise<RequestResult> {
     if (typeof runtimeName !== 'string' || !/^[a-z][a-z0-9-]{0,46}[a-z0-9]$/.test(runtimeName)) {
       throw new TypeError('Invalid Managed Agent runtimeName (expected a 2–48 character runtime name)');
@@ -1298,6 +1345,7 @@ export class RuntimeClient {
     }
     const stream = action !== 'interrupt';
     const headers: Record<string, string> = {
+      ...request.headers,
       [SESSION_HEADER]: sessionId,
       Accept: stream ? 'text/event-stream' : 'application/json',
     };
@@ -1319,18 +1367,25 @@ export class RuntimeClient {
     }
 
     const path = `/runtimes/${runtimeName}/invocations/v1/chat/${action}`;
+    const defaultTimeout =
+      action === 'completions' || action === 'playground' ? 900 : this._timeout;
     const result = await this._data(action === 'history' ? 'GET' : 'POST', path, {
       ...request,
       headers,
-      timeout: options.timeout ?? (action === 'completions' ? 900 : this._timeout),
+      timeout: options.timeout ?? defaultTimeout,
     });
     if (!result.success) {
       result.close();
-      throw new APIException(
-        result.statusCode,
-        String(result.data?.code ?? result.statusCode),
-        result.error ?? `Managed Agent ${action} request failed`,
+      const error = action === 'playground' ? result.data : undefined;
+      let code = String(error?.error_code ?? result.data?.code ?? result.statusCode);
+      let message = String(
+        error?.error_msg ?? result.error ?? `Managed Agent ${action} request failed`,
       );
+      if (redact) {
+        code = redact(code);
+        message = redact(message);
+      }
+      throw new APIException(result.statusCode, code, message);
     }
     if (stream ? !result.streaming || !RuntimeClient._isStreamResponse(result) : result.streaming) {
       result.close();

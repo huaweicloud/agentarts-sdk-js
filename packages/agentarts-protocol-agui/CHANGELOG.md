@@ -1,5 +1,21 @@
 # @huaweicloud/agentarts-protocol-agui
 
+## 0.0.13
+
+### Patch Changes
+
+- 2c65e41: Support optional authenticated session scopes and additional allowed CORS header names in A2A and AG-UI. Keep default storage keys and per-principal quotas unchanged.
+- Updated dependencies [2c65e41]
+  - @huaweicloud/agentarts-sdk@0.0.13
+
+## 0.0.12
+
+### Patch Changes
+
+- Updated dependencies [b65d171]
+- Updated dependencies [16cc867]
+  - @huaweicloud/agentarts-sdk@0.0.12
+
 ## 0.0.11
 
 ### Patch Changes

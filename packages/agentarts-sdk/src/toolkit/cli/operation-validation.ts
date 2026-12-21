@@ -126,6 +126,7 @@ export function validateStructuredArguments(
       createAgentEndpoint: { endpointType: 'string', config: 'object', extra: 'object' },
       updateAgentEndpoint: { config: 'object', extra: 'object' },
       invokeChat: chatOptions,
+      invokeChatPlayground: chatOptions,
       invokeChatInterrupt: chatOptions,
       showChatHistory: { ...chatOptions, pageIdx: 'number' },
       pingAgent: {

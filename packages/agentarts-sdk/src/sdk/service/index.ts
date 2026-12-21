@@ -46,6 +46,10 @@ export type {
   UploadFilesOptions,
 } from './runtime-client.js';
 export type * from './managed-agent-chat-types.js';
+export {
+  createPlaygroundDiagnosticRedactor,
+  redactPlaygroundDiagnostic,
+} from './managed-agent-playground.js';
 
 export { MemoryHttpService } from './memory-service.js';
 export type { MemoryHttpServiceOptions } from './memory-service.js';

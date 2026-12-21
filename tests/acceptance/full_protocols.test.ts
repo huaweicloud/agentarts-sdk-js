@@ -35,9 +35,9 @@ async function frames(response: globalThis.Response): Promise<any[]> {
   return (await response.text()).split('\n\n').filter(line => line.startsWith('data:')).map(line => JSON.parse(line.slice(5).trim()));
 }
 const input = (runId: string, extra: Record<string, unknown> = {}) => ({ threadId: 'thread', runId, messages: [{ id: 'u', role: 'user', content: 'hello' }], ...extra });
-async function aguiServer(execute: AguiAgentOptions['execute'], storage?: ProtocolStorage) {
+async function aguiServer(execute: AguiAgentOptions['execute'], storage?: ProtocolStorage, extra: Partial<AguiAgentOptions> = {}) {
   const app = new AgentArtsRuntimeApp();
-  app.use(createAguiAgent({ authenticate, execute, storage }));
+  app.use(createAguiAgent({ authenticate, execute, storage, ...extra }));
   const server = app.run('127.0.0.1', 0); await once(server, 'listening');
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/ag-ui`;
   let closed = false;
@@ -141,6 +141,47 @@ it('event journal fanout is bounded and closing one subscription does not stop o
   const fresh = journal.subscribe(journal.sequence); const pending = fresh.next(); journal.publish({ n: 4 });
   expect((await pending).value).toEqual({ n: 4 }); journal.finish(); await fresh.return?.();
 });
+
+it.each(['sendMessageStream', 'resubscribe'] as const)(
+  'releases the A2A %s subscription when a reader closes after the snapshot',
+  async (method) => {
+    const { ServerCallContext } = await import(a2areq.resolve('@a2a-js/sdk/server'));
+    const context = new ServerCallContext({
+      user: { isAuthenticated: true, userName: JSON.stringify(['tenant', 'alice']) },
+    });
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const execute = vi.fn(async () => {
+      await barrier;
+      return 'done';
+    });
+    const { service } = await a2aServer(execute);
+    const request = sdk.SendMessageRequest.fromJSON({
+      message: message(),
+      configuration: { returnImmediately: true },
+    });
+    try {
+      const task = await service.handler.sendMessage(request, context);
+      if (!('id' in task)) throw new Error('Expected an A2A task');
+      const subscribe = sdk.SubscribeToTaskRequest.fromJSON({ id: task.id });
+      // Exceed the journal's 16 concurrent readers with just one reader at a time.
+      for (let i = 0; i < 17; i++) {
+        const stream =
+          method === 'sendMessageStream'
+            ? service.handler.sendMessageStream(request, context)
+            : service.handler.resubscribe(subscribe, context);
+        const first = await stream.next();
+        await stream.return();
+        expect(sdk.StreamResponse.toJSON(first.value)).toMatchObject({ task: { id: task.id } });
+      }
+      expect(execute).toHaveBeenCalledOnce();
+    } finally {
+      release();
+    }
+  },
+);
 
 it('full AGUI emits verified tools, state, reasoning, activity, subagents, custom and raw events', async () => {
   const { url } = await aguiServer(async (_input, context) => {
@@ -249,17 +290,24 @@ it('A2A persisted task results can be read after the service restarts', async ()
   expect(fetched.result.artifacts[0].parts[0].text).toBe('persisted');
 });
 
-it('official gRPC binding executes and queries a task using verified metadata', async () => {
+it.each([false, true])('official gRPC binding uses verified metadata (session isolation=%s)', async scoped => {
   const server = new grpc.Server();
   const port = await new Promise<number>((resolve, reject) => server.bindAsync('127.0.0.1:0', grpc.ServerCredentials.createInsecure(), (error: Error | null, port: number) => error ? reject(error) : resolve(port)));
   cleanup.push(async () => { server.forceShutdown(); });
-  const { service } = await a2aServer(() => 'grpc result', {}, `http://127.0.0.1:${port}`);
+  const { service } = await a2aServer(() => 'grpc result', scoped ? sessionOptions : {}, `http://127.0.0.1:${port}`);
   server.addService(service.grpcDefinition, service.grpcService);
   const Client = grpc.makeGenericClientConstructor(grpcModel.A2AService, 'A2A');
   const client = new Client(`127.0.0.1:${port}`, grpc.credentials.createInsecure()); cleanup.push(async () => client.close());
   const metadata = new grpc.Metadata(); metadata.set('authorization', 'Bearer alice'); metadata.set('a2a-version', '1.0');
-  const result: any = await new Promise((resolve, reject) => client.sendMessage(sdk.SendMessageRequest.fromJSON({ message: message() }), metadata, (error: Error | null, response: unknown) => error ? reject(error) : resolve(response)));
+  metadata.set('x-hw-agentarts-session-id', 'first');
+  const send = (): Promise<any> => new Promise((resolve, reject) => client.sendMessage(sdk.SendMessageRequest.fromJSON({ message: message() }), metadata, (error: Error | null, response: unknown) => error ? reject(error) : resolve(response)));
+  const result = await send();
   expect(result.payload.value.status.state).toBe(sdk.TaskState.TASK_STATE_COMPLETED);
+  expect((await send()).payload.value.id).toBe(result.payload.value.id);
+  metadata.set('x-hw-agentarts-session-id', 'second');
+  const second = await send();
+  if (scoped) expect(second.payload.value.id).not.toBe(result.payload.value.id);
+  else expect(second.payload.value.id).toBe(result.payload.value.id);
 });
 
 it('push config delivery reaches an explicitly allowlisted local receiver', async () => {
@@ -842,4 +890,206 @@ it.each([false, true])('propagates workload credentials in isolated HTTP context
   await frames(await post(url + '/ag-ui', input('no-wat')));
   expect(a2aTokens.at(-1)).toBeNull();
   expect(aguiTokens.at(-1)).toBeNull();
+});
+
+const sessionHeader = 'x-hw-agentarts-session-id';
+const sessionOptions = {
+  allowedOrigins: ['https://example.org'],
+  extraAllowedHeaders: [sessionHeader.toUpperCase(), sessionHeader],
+  resolveSessionScope: async ({ headers }: Parameters<ProtocolAuthenticator>[0]) => {
+    const value = headers[sessionHeader];
+    if (value === 'denied') throw new Error('private session failure');
+    return typeof value === 'string' ? value : undefined;
+  },
+};
+
+it('isolates A2A replay, controls and listing while sharing the principal task quota across restarts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'a2a-scope-'));
+  cleanup.push(() => rm(dir, { recursive: true, force: true }));
+  const execute = vi.fn(() => 'done');
+  const start = () => a2aServer(execute, { ...sessionOptions, storage: new FileProtocolStorage(dir), maxTasksPerPrincipal: 3 });
+  let server = await start();
+  const call = async (session: string, method = 'SendMessage', params: unknown = { message: message() }) =>
+    json(await post(server.url + '/a2a', rpc(method, params), 'alice', session ? { [sessionHeader]: session } : {}));
+  const id = (await call('a')).result.task.id;
+  expect((await call('a')).result.task.id).toBe(id);
+  for (const method of ['GetTask', 'CancelTask', 'SubscribeToTask']) {
+    expect((await call('b', method, { id })).error.code).toBe(-32001);
+  }
+  expect((await call('b', 'ListTasks', {})).result.tasks ?? []).toEqual([]);
+  await server.close();
+  server = await start();
+  expect((await call('a')).result.task.id).toBe(id);
+  const b = (await call('b')).result.task.id;
+  const missing = (await call('')).result.task.id;
+  expect(new Set([id, b, missing]).size).toBe(3);
+  expect((await call('')).result.task.id).toBe(missing);
+  expect((await call('c')).error).toBeDefined();
+  expect(execute).toHaveBeenCalledTimes(3);
+});
+
+it('isolates AG-UI replay and checkpoints across sessions, missing headers and restart', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agui-scope-'));
+  cleanup.push(() => rm(dir, { recursive: true, force: true }));
+  let runs = 0;
+  const execute = vi.fn<AguiAgentOptions['execute']>(async (_, context) => {
+    expect(context.checkpoint).toBeUndefined();
+    await context.saveCheckpoint({ saved: true });
+    return { result: ++runs };
+  });
+  const start = () => aguiServer(execute, new FileProtocolStorage(dir), sessionOptions);
+  let server = await start();
+  const run = async (session: string) => (await frames(await post(server.url, input('same'), 'alice', session ? { [sessionHeader]: session } : {}))).at(-1).result;
+  expect(await run('a')).toBe(1);
+  expect(await run('a')).toBe(1);
+  expect(await run('b')).toBe(2);
+  await server.close();
+  server = await start();
+  expect(await run('b')).toBe(2);
+  expect(await run('')).toBe(3);
+  expect(await run('a')).toBe(1);
+  expect(execute).toHaveBeenCalledTimes(3);
+});
+
+it('permits configured CORS headers only for approved origins on RPC, REST and AG-UI', async () => {
+  const a2a = await a2aServer(() => 'ok', sessionOptions);
+  const agui = await aguiServer(() => {}, undefined, sessionOptions);
+  for (const url of [a2a.url + '/a2a', a2a.url + '/a2a/rest/message:send', agui.url]) {
+    const preflight = (origin: string, header: string) => fetch(url, { method: 'OPTIONS', headers: {
+      origin, 'access-control-request-method': 'POST', 'access-control-request-headers': 'authorization, content-type, ' + header,
+    } });
+    const allowed = await preflight('https://example.org', sessionHeader);
+    expect(allowed.status).toBe(204);
+    expect(allowed.headers.get('access-control-allow-headers')?.split(sessionHeader)).toHaveLength(2);
+    expect((await preflight('https://other.org', sessionHeader)).status).toBe(403);
+    expect((await preflight('https://example.org', 'x-other')).status).toBe(403);
+    const denied = await post(url, {}, 'alice', { [sessionHeader]: 'denied' });
+    expect(denied.status).toBe(401);
+    expect(await denied.text()).not.toContain('private session failure');
+  }
+});
+
+it('binds A2A list cursors to the resolved session and shares tasks between REST and RPC', async () => {
+  const { url } = await a2aServer(() => 'ok', sessionOptions);
+  const call = async (session: string, method: string, params: unknown) =>
+    json(await post(url + '/a2a', rpc(method, params), 'alice', { [sessionHeader]: session }));
+  const task = (await json(await post(url + '/a2a/rest/message:send', { message: message('rest') }, 'alice', { [sessionHeader]: 'one' }))).task;
+  expect((await call('one', 'GetTask', { id: task.id })).result.id).toBe(task.id);
+  expect((await call('two', 'GetTask', { id: task.id })).error.code).toBe(-32001);
+  await call('one', 'SendMessage', { message: message('rpc') });
+  const page = (await call('one', 'ListTasks', { pageSize: 1 })).result;
+  expect(page.nextPageToken).toBeTruthy();
+  expect((await call('two', 'ListTasks', { pageToken: page.nextPageToken })).error).toBeDefined();
+  expect((await call('one', 'ListTasks', { pageToken: page.nextPageToken })).result.tasks).toHaveLength(1);
+});
+
+it('rejects malformed extra CORS names and wildcard at registration', () => {
+  for (const name of ['*', '', 'x-a,x-b', 'x-a\r\nx-b', 'bad name']) {
+    expect(() => createAguiAgent({ authenticate, execute: () => {}, extraAllowedHeaders: [name] })).toThrow();
+  }
+});
+
+it('retains default preflight denial and isolates enabled no-session reads from legacy keys', async () => {
+  const storage = new MemoryProtocolStorage();
+  const legacy = await a2aServer(() => 'old', { storage, allowedOrigins: sessionOptions.allowedOrigins });
+  const body = rpc('SendMessage', { message: message() });
+  const id = (await json(await post(legacy.url + '/a2a', body))).result.task.id;
+  expect((await json(await post(legacy.url + '/a2a', body, 'alice', { [sessionHeader]: 'ignored' }))).result.task.id).toBe(id);
+  const preflight = await fetch(legacy.url + '/a2a', { method: 'OPTIONS', headers: {
+    origin: 'https://example.org', 'access-control-request-method': 'POST', 'access-control-request-headers': sessionHeader,
+  } });
+  expect(preflight.status).toBe(403);
+  await legacy.close();
+  const scoped = await a2aServer(() => 'new', { storage, ...sessionOptions });
+  expect((await json(await post(scoped.url + '/a2a', body))).result.task.id).not.toBe(id);
+});
+
+it('serializes concurrent session admission against one principal quota', async () => {
+  const { url } = await a2aServer(() => 'ok', { ...sessionOptions, maxTasksPerPrincipal: 1 });
+  const replies = await Promise.all(['a', 'b'].map(async session =>
+    json(await post(url + '/a2a', rpc('SendMessage', { message: message() }), 'alice', { [sessionHeader]: session }))));
+  expect(replies.filter(reply => reply.result?.task)).toHaveLength(1);
+  expect(replies.filter(reply => reply.error)).toHaveLength(1);
+});
+
+it('does not resolve unauthenticated sessions or fall back when resolution fails', async () => {
+  const resolveSessionScope = vi.fn(() => '');
+  const execute = vi.fn(() => {});
+  const { url } = await aguiServer(execute, undefined, { resolveSessionScope });
+  expect((await post(url, input('same'), 'bad')).status).toBe(401);
+  expect(resolveSessionScope).not.toHaveBeenCalled();
+  expect((await post(url, input('same'))).status).toBe(401);
+  expect(resolveSessionScope).toHaveBeenCalledWith(expect.anything(), { tenantId: 'tenant', subject: 'alice' });
+  expect(execute).not.toHaveBeenCalled();
+});
+
+it('isolates live A2A tasks with identical message IDs, subscriptions and cancellation', async () => {
+  const signals = new Map<string, AbortSignal>();
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  const { url } = await a2aServer(async (_, context) => {
+    signals.set(context.task.id, context.signal);
+    await new Promise<void>(resolve => {
+      context.signal.addEventListener('abort', () => resolve(), { once: true });
+      void barrier.then(resolve);
+    });
+    return 'done';
+  }, { ...sessionOptions, runtime: new AgentArtsRuntimeApp({ maxConcurrency: 2 }) });
+  const call = (session: string, method: string, params: unknown) =>
+    post(url + '/a2a', rpc(method, params), 'alice', { [sessionHeader]: session });
+  const send = async (session: string) => (await json(await call(session, 'SendMessage', {
+    message: message('shared'), configuration: { returnImmediately: true },
+  }))).result.task.id as string;
+  try {
+    const [a, b] = await Promise.all([send('a'), send('b')]);
+    expect(a).not.toBe(b);
+    expect(await send('a')).toBe(a);
+    expect(signals.size).toBe(2);
+    for (const method of ['GetTask', 'SubscribeToTask', 'CancelTask']) {
+      expect((await json(await call('b', method, { id: a }))).error.code).toBe(-32001);
+    }
+    expect(signals.get(a)?.aborted).toBe(false);
+    const subscription = await call('a', 'SubscribeToTask', { id: a });
+    expect(subscription.headers.get('content-type')).toContain('text/event-stream');
+    expect((await json(await call('a', 'CancelTask', { id: a }))).result.status.state).toBe('TASK_STATE_CANCELED');
+    expect(await subscription.text()).toContain(a);
+    expect(signals.get(a)?.aborted).toBe(true);
+    expect(signals.get(b)?.aborted).toBe(false);
+    expect((await json(await call('b', 'GetTask', { id: b }))).result.status.state).toBe('TASK_STATE_WORKING');
+  } finally { release(); }
+});
+
+it('isolates AG-UI simultaneous runs with identical thread/run IDs and rejects same-session overlap', async () => {
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  const execute = vi.fn(async () => { await barrier; });
+  const { url } = await aguiServer(execute, undefined, sessionOptions);
+  const send = (session: string) => post(url, input('same'), 'alice', { [sessionHeader]: session });
+  const streams = [send('a'), send('b')];
+  try {
+    await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(2));
+    expect((await send('a')).status).toBe(409);
+  } finally { release(); }
+  for (const stream of streams) expect((await frames(await stream)).at(-1).type).toBe('RUN_FINISHED');
+});
+
+it('keeps pending AG-UI interrupts and resume payloads private after restarting', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agui-interrupt-'));
+  cleanup.push(() => rm(dir, { recursive: true, force: true }));
+  const first = await aguiServer((_, context) => context.interrupt(
+    [{ id: 'approve', reason: 'approval', message: 'Continue?' }], { owner: 'a' },
+  ), new FileProtocolStorage(dir), sessionOptions);
+  const a = { [sessionHeader]: 'a' };
+  expect((await frames(await post(first.url, input('pause'), 'alice', a))).at(-1).outcome.type).toBe('interrupt');
+  await first.close();
+  const { url } = await aguiServer((_, context) => ({
+    result: { checkpoint: context.checkpoint ?? null, resume: context.resume },
+  }), new FileProtocolStorage(dir), sessionOptions);
+  const resume = [{ interruptId: 'approve', status: 'resolved', payload: true }];
+  const run = async (headers: Record<string, string>) =>
+    (await frames(await post(url, input('continue', { resume }), 'alice', headers))).at(-1).result;
+  expect(await run({ [sessionHeader]: 'b' })).toEqual({ checkpoint: null, resume: [] });
+  expect(await run({})).toEqual({ checkpoint: null, resume: [] });
+  expect((await post(url, input('missing-answer'), 'alice', a)).status).toBe(400);
+  expect(await run(a)).toEqual({ checkpoint: { owner: 'a' }, resume });
 });

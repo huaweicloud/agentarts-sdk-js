@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { RequestResult } from 'agentarts-sdk/sdk/service/http-client';
 import { parseManagedAgentStream } from 'agentarts-sdk/sdk/service/managed-agent-stream';
+import { createPlaygroundDiagnosticRedactor } from '@huaweicloud/agentarts-sdk/sdk/service';
 
 const truncatedUtf8 = Uint8Array.of(0xf0, 0x9f, 0x8c);
 
@@ -28,6 +29,69 @@ function streamResult(text: string, onCancel?: () => void): RequestResult {
 }
 
 describe('parseManagedAgentStream', () => {
+  it('preserves protocol fields and does not redact a replacement twice for short OBS tokens', async () => {
+    const url = 'https://obs.example.test/x?Signature=E&AccessKeyId=e';
+    const data = {
+      session_id: 'sess',
+      request_id: 'req',
+      event_type: 'chat.error',
+      error: 'E/e',
+      detail: { E: 'e' },
+    };
+    const redact = createPlaygroundDiagnosticRedactor({
+      query: 'test',
+      skills: [{ obs: { name: 'test', obs_url: url } }],
+    });
+    expect(redact!(url)).toBe('[REDACTED]');
+    const stream = parseManagedAgentStream(
+      streamResult(`id: req\nevent: chat.error\ndata: ${JSON.stringify(data)}\n\n`),
+      redact,
+    );
+    expect((await stream.next()).value).toEqual({
+      id: 'req',
+      event: 'chat.error',
+      data: {
+        session_id: 'sess',
+        request_id: 'req',
+        event_type: 'chat.error',
+        error: '[REDACTED]/[REDACTED]',
+        'd[REDACTED]tail': { '[REDACTED]': '[REDACTED]' },
+      },
+    });
+    await stream.return(undefined);
+  });
+  it('redacts the OBS signature in Playground error diagnostics and preserves frame metadata', async () => {
+    const key = 'signed-test-value';
+    const data = {
+      session_id: 'session',
+      request_id: 'turn',
+      event_type: 'chat.error',
+      error: `OBS rejected ${key} (${key})`,
+      details: [{ message: key }],
+    };
+    // The gateway can escape characters when serializing its error payload.
+    const json = JSON.stringify(data).replaceAll(key, '\\u0073' + key.slice(1));
+    const stream = parseManagedAgentStream(
+      streamResult(`id: turn\nevent: chat.error\ndata: ${json}\n\n`),
+      createPlaygroundDiagnosticRedactor({
+        query: 'test',
+        skills: [
+          { obs: { name: 'review', obs_url: `https://example.test/review.zip?Signature=${key}` } },
+        ],
+      }),
+    );
+    expect((await stream.next()).value).toEqual({
+      id: 'turn',
+      event: 'chat.error',
+      data: {
+        ...data,
+        error: 'OBS rejected [REDACTED] ([REDACTED])',
+        details: [{ message: '[REDACTED]' }],
+      },
+    });
+    await stream.return(undefined);
+  });
+
   it.each(['return', 'throw'] as const)(
     'cancels an unread response on iterator.%s()',
     async (action) => {

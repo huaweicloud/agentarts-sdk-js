@@ -7,9 +7,9 @@ export { EventType } from '@ag-ui/core';
 export type { Event, RunAgentInput, Message, Tool, Interrupt, RunFinishedOutcome } from '@ag-ui/core';
 export type { AguiAgentOptions, AguiAgentContext, AguiAgentResult } from './agent.js';
 import {
-  authenticateProtocol,
   protocolFailure,
   protocolOrigins,
+  authenticateProtocolSession, protocolAllowedHeaders, type ProtocolSessionOptions,
   protocolCors,
   ProtocolHttpError,
   Response,
@@ -22,13 +22,13 @@ import {
   type TextExecutor,
 } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 
-export interface AguiAdapterOptions {
+export interface AguiAdapterOptions extends ProtocolSessionOptions {
   authenticate: ProtocolAuthenticator;
+  allowedOrigins?: readonly string[];
   execute: TextExecutor;
   path?: string;
   maxBodyBytes?: number;
   bodyTimeoutMs?: number;
-  allowedOrigins?: readonly string[];
 }
 /** AG-UI 1.0 text profile. Connection loss cancels this run; no active-run resume. */
 export function createAguiAdapter(options: AguiAdapterOptions): RuntimeProtocol {
@@ -36,6 +36,7 @@ export function createAguiAdapter(options: AguiAdapterOptions): RuntimeProtocol 
     throw new TypeError('authenticate and execute are required');
   const path = options.path ?? '/ag-ui';
   const origins = protocolOrigins(options.allowedOrigins);
+  const allowedHeaders = protocolAllowedHeaders(['authorization', 'content-type'], options.extraAllowedHeaders);
   const encoder = new EventEncoder({ accept: 'text/event-stream' });
   return {
     routes: [{ path, methods: ['POST', 'OPTIONS'] }],
@@ -43,15 +44,15 @@ export function createAguiAdapter(options: AguiAdapterOptions): RuntimeProtocol 
     async handle(request: ProtocolRequest, host: ProtocolHost) {
       let cors: Record<string, string> = {};
       try {
-        cors = protocolCors(request, origins, ['POST'], ['authorization', 'content-type']);
+        cors = protocolCors(request, origins, ['POST'], allowedHeaders);
         if (request.method === 'OPTIONS') return new Response({ statusCode: 204, headers: cors });
-        const principal = await authenticateProtocol(request, options.authenticate, undefined, 'ag-ui');
+        const { principal, session } = await authenticateProtocolSession(request, options.authenticate, options.resolveSessionScope, 'ag-ui');
         const raw = await request.json(options.maxBodyBytes, options.bodyTimeoutMs);
         const input = textInput(raw, (message) => host.logger.warn(message));
         requireIdentifier(input.threadId, 'threadId');
         requireIdentifier(input.runId, 'runId');
         const key = createHash('sha256')
-          .update(JSON.stringify([path, input.threadId, input.runId]))
+          .update(JSON.stringify([path, input.threadId, input.runId, ...(session ? [session] : [])]))
           .digest('hex');
         let active = false;
         try {

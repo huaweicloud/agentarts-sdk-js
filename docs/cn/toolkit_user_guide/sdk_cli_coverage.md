@@ -185,6 +185,7 @@ pnpm cli code-interpreter execute-code my-tool SESSION_ID --code 'print(1 + 1)'
 | gateway.deleteGatewayTarget | `agentarts gateway delete-target` |
 | runtime.invokeAgent | `agentarts runtime invoke` |
 | runtime.invokeChat | `agentarts runtime invoke-chat` |
+| runtime.invokeChatPlayground | `agentarts runtime invoke-chat-playground` |
 | runtime.invokeChatInterrupt | `agentarts runtime invoke-chat-interrupt` |
 | runtime.showChatHistory | `agentarts runtime show-chat-history` |
 | runtime.execCommand | `agentarts runtime exec-command` |
@@ -198,6 +199,10 @@ LocalRuntimeClient.invokeAgent 由顶层 invoke --mode local 对应。运行时�
 Managed Agent 对话命令共用 `--runtime-name`、`--session-id`，数据面地址可由 `--data-endpoint` 或 `AGENTARTS_RUNTIME_DATA_ENDPOINT` 指定。发送消息时传 `--body '{"query":"你好"}'`，中断时可传 `--body '{"intent":"pause"}'`，查询历史时可传 `--options '{"pageIdx":2}'`。对话和历史命令在流结束后按接收顺序输出 JSON 事件数组。
 
 Bearer 鉴权可通过 `--request-file` 读取含 `options.bearerToken` 的本地 JSON 文件。省略 Bearer 时，命令使用 SDK 的 IAM 凭据与 V11 签名，区域可通过 `--region` 指定。
+
+Playground 调试可运行 `agentarts runtime invoke-chat-playground --request-file request.json`。文件包含 `runtimeName`、`sessionId`、`body` 及可选的 `options`。`body.query` 必填且非空。可在同级传入 `system_prompt`、`allowed_tools`、`model_config`、`skills` 和 `tools`。技能通过 `skills[].obs.obs_url` 指定；带签名的 OBS 下载地址应存放在受限访问的请求文件中。完整请求示例见 [Managed Chat SDK 使用指南](../sdk_user_guide/managed_agent_chat.md#用-playground-试一组配置)。
+
+Playground 命令会输出已收到的 JSON 事件数组。指定 `--output-file events.json` 可将同一数组保存到文件。收到 `chat.final`、`chat.ask_user_question` 或成功的 `cancel`、`supplement` 回执时，退出码为 `0`。流中出现 `chat.error`，或连接正常关闭却没有收到结束事件时，退出码为 `1`。例如，只收到部分回答或暂停回执就结束的流会返回 `1`。
 
 ## 不单独生成云端命令的 SDK 表面
 

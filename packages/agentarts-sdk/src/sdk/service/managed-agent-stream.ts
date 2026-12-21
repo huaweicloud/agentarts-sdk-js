@@ -1,4 +1,5 @@
 import type { RequestResult } from './http-client.js';
+import { redactPlaygroundDiagnostic } from './managed-agent-playground.js';
 
 /** Split UTF-8 input on SSE line endings, including a CRLF split between chunks. */
 async function* sseLines(
@@ -32,7 +33,11 @@ async function* sseLines(
 }
 
 /** Decode the named JSON events emitted by both chat and history endpoints. */
-async function* readFrames<T>(result: RequestResult, signal: AbortSignal): AsyncGenerator<T> {
+async function* readFrames<T>(
+  result: RequestResult,
+  signal: AbortSignal,
+  redact?: (text: string) => string,
+): AsyncGenerator<T> {
   let event = '';
   let id: string | undefined;
   let data: string[] = [];
@@ -50,7 +55,10 @@ async function* readFrames<T>(result: RequestResult, signal: AbortSignal): Async
         yield {
           ...(id === undefined ? {} : { id }),
           event: event || 'message',
-          data: payload,
+          data:
+            event === 'chat.error' && redact
+              ? redactPlaygroundDiagnostic(payload, redact)
+              : payload,
         } as T;
       }
       event = '';
@@ -68,13 +76,16 @@ async function* readFrames<T>(result: RequestResult, signal: AbortSignal): Async
   }
 }
 
-export function parseManagedAgentStream<T>(result: RequestResult): AsyncGenerator<T> {
+export function parseManagedAgentStream<T>(
+  result: RequestResult,
+  redact?: (text: string) => string,
+): AsyncGenerator<T> {
   const controller = new AbortController();
   let started = false;
   async function* read(): AsyncGenerator<T> {
     started = true;
     try {
-      yield* readFrames<T>(result, controller.signal);
+      yield* readFrames<T>(result, controller.signal, redact);
     } finally {
       result.close();
     }

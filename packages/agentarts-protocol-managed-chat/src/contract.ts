@@ -1,9 +1,10 @@
-import type { ExecutionPrincipal } from '@huaweicloud/agentarts-sdk/sdk/runtime';
+import type { ExecutionPrincipal, ProtocolRequest } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 import type {
   ManagedAgentChatEvent,
   ManagedAgentHistoryMessage,
   ManagedAgentInterruptIntent,
   ManagedAgentInterruptResponse,
+  ManagedAgentPlaygroundRequest,
   ManagedAgentResumeChatRequest,
   ManagedAgentStartChatRequest,
 } from '@huaweicloud/agentarts-sdk/sdk/service';
@@ -58,6 +59,13 @@ export interface ManagedChatCallbacks {
   startChat(
     body: ManagedAgentStartChatRequest,
     ctx: ManagedChatContext,
+  ): Awaitable<ChatStream | ManagedChatExecution>;
+  /** Mounts POST /v1/chat/playground. Configuration applies only to this debug turn. */
+  startPlayground?(
+    body: ManagedAgentPlaygroundRequest,
+    ctx: ManagedChatContext,
+    /** Container-side request headers, for verifying gateway authorization. */
+    headers?: ProtocolRequest['headers'],
   ): Awaitable<ChatStream | ManagedChatExecution>;
   answerQuestion(
     body: ManagedAgentResumeChatRequest,

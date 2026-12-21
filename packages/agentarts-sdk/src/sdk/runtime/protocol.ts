@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { validateHeaderName } from 'node:http';
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:http';
 import {
   ExecutionError,
@@ -93,6 +95,27 @@ export function registerProtocolAuthentication({ authenticate, protocol }: Proto
   };
 }
 
+export interface ProtocolSessionOptions {
+  /** Return a verified scope, undefined for no session, or throw to deny access. */
+  resolveSessionScope?: (
+    request: Pick<ProtocolRequest, 'headers' | 'signal'>,
+    principal: ExecutionPrincipal,
+  ) => string | undefined | Promise<string | undefined>;
+  /** Additional explicit request header names for approved HTTP origins. */
+  extraAllowedHeaders?: readonly string[];
+}
+
+export function protocolAllowedHeaders(defaults: readonly string[], extra: readonly string[] = []): string[] {
+  if (!Array.isArray(extra)) throw new TypeError('Expected a list of CORS header names');
+  const names = new Set(defaults);
+  for (const name of extra) {
+    validateHeaderName(name);
+    if (name === '*') throw new TypeError('Wildcard CORS headers are not supported');
+    names.add(name.toLowerCase());
+  }
+  return [...names];
+}
+
 /** Auth providers verify credentials; identity is never inferred from JSON or tenant query fields. */
 export async function authenticateProtocol(
   request: Pick<ProtocolRequest, 'headers' | 'signal'>,
@@ -100,6 +123,17 @@ export async function authenticateProtocol(
   timeoutMs = 5000,
   protocol?: HttpAuthenticationProtocol,
 ): Promise<ExecutionPrincipal> {
+  return (await authenticateProtocolSession(request, authenticate, undefined, protocol, timeoutMs)).principal;
+}
+
+/** Resolve the session under the same timeout, abort and provider capacity as authentication. */
+export async function authenticateProtocolSession(
+  request: Pick<ProtocolRequest, 'headers' | 'signal'>,
+  authenticate: ProtocolAuthenticator,
+  resolveSessionScope: ProtocolSessionOptions['resolveSessionScope'],
+  protocol?: HttpAuthenticationProtocol,
+  timeoutMs = 5000,
+): Promise<{ principal: ExecutionPrincipal; session?: string }> {
   boundedInteger(timeoutMs, 'authentication timeout', 2147483647);
   if (request.signal.aborted)
     throw new ProtocolHttpError(408, 'REQUEST_ABORTED', 'Request aborted');
@@ -138,10 +172,17 @@ export async function authenticateProtocol(
           if (!principal) return null;
           // The provider owns its exceptions (including ProtocolHttpError) and
           // property accessors. None of their messages, codes or headers are public.
-          return Object.freeze({
+          const verified = Object.freeze({
             tenantId: requireIdentifier(principal.tenantId, 'tenantId'),
             subject: requireIdentifier(principal.subject, 'subject'),
           });
+          if (resolveSessionScope === undefined) return { principal: verified };
+          if (controller.signal.aborted) return null;
+          const value = await resolveSessionScope({ headers: request.headers, signal: controller.signal }, verified);
+          const session = createHash('sha256')
+            .update(JSON.stringify(value === undefined ? [] : [requireIdentifier(value, 'sessionScope')]))
+            .digest('hex');
+          return { principal: verified, session };
         } catch {
           throw new ProtocolHttpError(401, 'UNAUTHENTICATED', 'Authentication failed');
         }

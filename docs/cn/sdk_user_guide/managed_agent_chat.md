@@ -5,10 +5,11 @@
 | 调用签名 | 成功结果 |
 | --- | --- |
 | `invokeChat(runtimeName, sessionId, body, options?)` | 聊天事件流，可发起新一轮或回答智能体反问 |
+| `invokeChatPlayground(runtimeName, sessionId, body, options?)` | 使用本次调试配置启动对话，返回同一格式的聊天事件流 |
 | `invokeChatInterrupt(runtimeName, sessionId, body?, options?)` | JSON 控制结果，含 `request_id` 和 `ok` |
 | `showChatHistory(runtimeName, sessionId, options?)` | 一页历史事件流 |
 
-三个方法都需要 `await`。聊天和历史返回异步迭代器，再用 `for await` 读取 `{ id?, event, data }`。公共选项包括 `userId`、`bearerToken` 和以秒为单位的 `timeout`。
+这些方法都需要 `await`。聊天和历史返回异步迭代器，再用 `for await` 读取 `{ id?, event, data }`。公共选项包括 `userId`、`bearerToken` 和以秒为单位的 `timeout`。
 
 界面关闭时，可以调用聊天或历史迭代器的 `return(undefined)` 关闭当前 SSE 连接。即使 `next()` 正在等待数据，也无需等到下一条消息或心跳。要暂停或恢复同一轮对话并继续接收事件，请保持连接并调用 `invokeChatInterrupt()`。
 
@@ -56,6 +57,46 @@ async function submitAnswers(pending, answers) {
 ```
 
 例如，当选项中有“周报”且用户选择了它时，调用 `await submitAnswers(pending, [{ selected_options: ['周报'] }])`。`answered` 至少提交一项回答。自由输入可用 `{ selected_options: [], custom_input: '…' }`，用户跳过时可发送 `status: 'skipped'` 并省略 `answers`。
+
+## 用 Playground 试一组配置
+
+调用方发送一次 `POST /runtimes/{runtime_name}/invocations/v1/chat/playground`。请求类型 `ManagedAgentPlaygroundRequest` 从 `@huaweicloud/agentarts-sdk/sdk/service` 导出。只传非空的 `query` 即可使用运行时默认配置。下面的示例为本轮指定模型、技能和可用工具。示例中的 `signedSkillUrl` 是调用方取得的、仍在有效期内的 OBS HTTPS 下载地址。
+
+```js
+const events = await client.invokeChatPlayground(runtimeName, sessionId, {
+  query: '请列出工作区中的文档',
+  system_prompt: '按文件名称排序，用中文回答。',
+  allowed_tools: ['list_files'],
+  model_config: {
+    name: 'review-model',
+    base_url: 'https://models.example.com/v1',
+    credential_provider_name: 'model_api_key_provider',
+  },
+  skills: [{ obs: { name: 'code-review', obs_url: signedSkillUrl } }],
+  tools: {
+    browser: { name: 'review-browser', endpoint: 'https://browser.example.com' },
+  },
+});
+let playgroundQuestion;
+for await (const { event, data } of events) {
+  if (event === 'chat.delta') process.stdout.write(data.content);
+  if (event === 'chat.ask_user_question') playgroundQuestion = data;
+  if (event === 'chat.error') throw new Error(data.error ?? '调试失败');
+}
+if (playgroundQuestion) console.log(playgroundQuestion.questions);
+// 用户作答后，将原问题和收集到的 answers 交给 submitAnswers(playgroundQuestion, answers)。
+```
+
+| 配置 | 请求格式 |
+| --- | --- |
+| 模型 | `model_config` 是一个对象，必填 `name`、`base_url`。凭据通过 `credential_provider_name` 引用。使用模型代理时可指定 `use_model_proxy: true` 和 `credential_provider_type: 'api_key'`。 |
+| 技能 | `skills` 最多 50 项，每项的 `obs` 必填 `obs_url`、`name`，可选 `description`。下载地址过期后需重新获取。 |
+| MCP 网关 | `tools.mcp_config` 最多 50 项，每项必填 `id`、`name`、`endpoint`。可附带出站身份、认证方式和 `protocol_configuration` 对象。 |
+| 浏览器与代码解释器 | `tools.browser`、`tools.code_interpreter` 均可选，各自必填 `name`、`endpoint`，可选 `credential_provider_name`。 |
+
+迁移旧请求时，请将模型数组 `model` 替换为 `model_config`，将技能 ID 和版本替换为 OBS 技能来源，将 `tools.mcp` 替换为完整的 `tools.mcp_config` 条目，并移除 `project_dir`、`memory`。已签名的下载地址应作为临时凭据保管。
+
+SDK 在调用时固定请求体。Adapter 在 `startPlayground` 中接收这些配置，只应用于当前轮次；收到审批问题后，可继续用原有的 `submitAnswers` 提交答案并恢复这一轮。
 
 ## 控制正在执行的一轮
 

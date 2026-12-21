@@ -35,6 +35,9 @@ export interface A2aEngineOptions {
   extendedAgentCard?: (principal: ExecutionPrincipal) => Promise<AgentCard>;
   signCard?: (card: AgentCard) => Promise<AgentCard>;
 }
+// Keep one storage partition and preparation lock per principal for aggregate quotas.
+// Session prefixes separate all protocol records, including message deduplication.
+interface TaskScope { owner: string; prefix: string }
 interface TaskRecord { task: unknown; owner?: string; checkpoint?: unknown; configs: unknown[]; requests: string[] }
 interface Flow { controller: AbortController; journal: ProtocolEventJournal<unknown>; done: Promise<void>; task: Task; failed?: boolean }
 const flows = new Map<string, Flow>();
@@ -69,6 +72,19 @@ function upsertPushConfig(configs: readonly unknown[], config: TaskPushNotificat
   return [...remaining, TaskPushNotificationConfig.toJSON(config)];
 }
 
+async function* streamTask(task: Task, flow?: Flow): AsyncGenerator<StreamResponse> {
+  // Reserve updates before the snapshot, even if the reader closes at the first yield.
+  const events = flow?.journal.subscribe(flow.journal.sequence);
+  try {
+    yield streamFromJSON({ task: Task.toJSON(task) });
+    if (!events) return;
+    for await (const event of events) yield streamFromJSON(event);
+    if (flow?.failed) throw new A2AError('Task result unavailable');
+  } finally {
+    await events?.return?.();
+  }
+}
+
 export class A2aAgentEngine implements A2ARequestHandler {
   private readonly storage: ProtocolStorage;
   private readonly namespace: string;
@@ -85,10 +101,12 @@ export class A2aAgentEngine implements A2ARequestHandler {
     owners.set(this.instance, new Set());
     this.listing = taskListing(this.namespace, (handle: { executionId: string; key: string; updatedAt: number; input: unknown }) => taskFromJSON(handle.input));
   }
-  private scope(context: ServerCallContext): { scope: string; principal: ExecutionPrincipal } {
+  private scope(context: ServerCallContext): { scope: TaskScope; principal: ExecutionPrincipal } {
     const principal = this.options.authenticateScope(context);
     requireIdentifier(principal.tenantId, 'tenantId'); requireIdentifier(principal.subject, 'subject');
-    return { principal, scope: createHash('sha256').update(JSON.stringify([this.namespace, principal.tenantId, principal.subject])).digest('hex') };
+    const owner = createHash('sha256').update(JSON.stringify([this.namespace, principal.tenantId, principal.subject])).digest('hex');
+    const session = context.state.get('agentarts:session');
+    return { principal, scope: { owner, prefix: session ? `session:${session}:` : '' } };
   }
   private async notifyPush(configs: readonly unknown[], event: StreamResponse) {
     const push = this.options.push;
@@ -98,13 +116,13 @@ export class A2aAgentEngine implements A2ARequestHandler {
         .catch(() => this.options.runtime.logger.warning('A2A webhook delivery failed')),
     ));
   }
-  private key(scope: string, id: string) { return `${scope}:${id}`; }
-  private async record(scope: string, id: string): Promise<TaskRecord> {
+  private key(scope: TaskScope, id: string) { return `${scope.owner}:${scope.prefix}${id}`; }
+  private async record(scope: TaskScope, id: string): Promise<TaskRecord> {
     requireIdentifier(id, 'taskId');
-    let record = await this.storage.get<TaskRecord>(scope, `task:${id}`);
+    let record = await this.storage.get<TaskRecord>(scope.owner, `${scope.prefix}task:${id}`);
     if (!record) throw new TaskNotFoundError('Task not found');
     if (record.owner && orphaned(record.owner, this.key(scope, id))) {
-      record = (await this.storage.update<TaskRecord>(scope, `task:${id}`, current => {
+      record = (await this.storage.update<TaskRecord>(scope.owner, `${scope.prefix}task:${id}`, current => {
         if (!current) throw new TaskNotFoundError('Task not found');
         if (!current.owner || !orphaned(current.owner, this.key(scope, id))) return current;
         const task = taskFromJSON(current.task);
@@ -151,12 +169,12 @@ export class A2aAgentEngine implements A2ARequestHandler {
     const extensions = requested.filter(uri => declared.some(extension => extension.uri === uri));
     for (const uri of extensions) context.addActivatedExtension(uri);
     const hash = protocolFingerprint(Message.toJSON(message));
-    return gate(`${scope}:prepare`, async () => {
-      const dedupeKey = `message:${createHash('sha256').update(message.messageId).digest('hex')}`;
-      const duplicate = await this.storage.get<{ hash: string; taskId: string }>(scope, dedupeKey);
+    return gate(`${scope.owner}:prepare`, async () => {
+      const dedupeKey = `${scope.prefix}message:${createHash('sha256').update(message.messageId).digest('hex')}`;
+      const duplicate = await this.storage.get<{ hash: string; taskId: string }>(scope.owner, dedupeKey);
       if (duplicate) {
         if (duplicate.hash !== hash) throw new RequestMalformedError('Message id reused with different content');
-        const accepted = await this.storage.get<TaskRecord>(scope, `task:${duplicate.taskId}`);
+        const accepted = await this.storage.get<TaskRecord>(scope.owner, `${scope.prefix}task:${duplicate.taskId}`);
         if (accepted?.requests?.includes(message.messageId))
           return { task: taskFromJSON((await this.record(scope, duplicate.taskId)).task), flow: flows.get(this.key(scope, duplicate.taskId)) };
       }
@@ -170,7 +188,8 @@ export class A2aAgentEngine implements A2ARequestHandler {
         if (message.contextId && message.contextId !== task.contextId) throw new RequestMalformedError('Task/context mismatch');
         message.contextId = task.contextId;
       } else {
-        const count = (await this.storage.list<TaskRecord>(scope)).filter(entry => entry.key.startsWith('task:')).length;
+        const count = (await this.storage.list<TaskRecord>(scope.owner)).filter(entry =>
+          entry.key.startsWith('task:') || /^session:[a-f0-9]{64}:task:/.test(entry.key)).length;
         if (count >= (this.options.maxTasksPerPrincipal ?? 64)) throw new UnsupportedOperationError('Task capacity reached');
         message.taskId = duplicate?.taskId ?? randomUUID(); message.contextId ||= randomUUID();
       }
@@ -194,8 +213,8 @@ export class A2aAgentEngine implements A2ARequestHandler {
       const claim = new Promise<void>(resolve => { releaseClaim = resolve; });
       this.claims.add(claim);
       try {
-        await this.storage.update(scope, dedupeKey, () => ({ hash, taskId: task.id }));
-        await this.storage.update<TaskRecord>(scope, `task:${task.id}`, current => {
+        await this.storage.update(scope.owner, dedupeKey, () => ({ hash, taskId: task.id }));
+        await this.storage.update<TaskRecord>(scope.owner, `${scope.prefix}task:${task.id}`, current => {
           const configs = current?.configs ?? [];
           return {
             task: Task.toJSON(task),
@@ -206,7 +225,7 @@ export class A2aAgentEngine implements A2ARequestHandler {
           };
         });
       } catch (error) {
-        if (!duplicate) await this.storage.update(scope, dedupeKey, () => undefined).catch(() => {});
+        if (!duplicate) await this.storage.update(scope.owner, dedupeKey, () => undefined).catch(() => {});
         this.claims.delete(claim); releaseClaim();
         lease.release(); throw error;
       }
@@ -224,11 +243,11 @@ export class A2aAgentEngine implements A2ARequestHandler {
         const json = StreamResponse.toJSON(event);
         if (charge) { outputBytes += Buffer.byteLength(JSON.stringify(json)); if (outputBytes > 2 * 1024 * 1024) throw new Error('Task output limit'); }
         if (broadcast) journal.publish(json);
-        const current = this.options.push ? await this.storage.get<TaskRecord>(scope, `task:${task.id}`) : undefined;
+        const current = this.options.push ? await this.storage.get<TaskRecord>(scope.owner, `${scope.prefix}task:${task.id}`) : undefined;
         await this.notifyPush(current?.configs ?? [], event);
       };
       const persist = async () => {
-        await this.storage.update<TaskRecord>(scope, `task:${task.id}`, current => {
+        await this.storage.update<TaskRecord>(scope.owner, `${scope.prefix}task:${task.id}`, current => {
           if (!current || current.owner !== this.instance) throw new Error('Lost task ownership');
           return { ...current, task: Task.toJSON(task), checkpoint };
         });
@@ -301,7 +320,7 @@ export class A2aAgentEngine implements A2ARequestHandler {
           task.status = { state: controller.signal.aborted ? TaskState.TASK_STATE_CANCELED : TaskState.TASK_STATE_FAILED, timestamp: new Date().toISOString(), message: undefined };
         } finally {
           try {
-            await this.storage.update<TaskRecord>(scope, `task:${task.id}`, current => {
+            await this.storage.update<TaskRecord>(scope.owner, `${scope.prefix}task:${task.id}`, current => {
               if (!current || current.owner !== this.instance) throw new Error('Lost task ownership');
               return { ...current, task: Task.toJSON(task), checkpoint, owner: undefined };
             });
@@ -326,11 +345,7 @@ export class A2aAgentEngine implements A2ARequestHandler {
   }
   async *sendMessageStream(params: SendMessageRequest, context: ServerCallContext): AsyncGenerator<StreamResponse> {
     const { task, flow } = await this.prepare(params, context);
-    const first = streamFromJSON({ task: Task.toJSON(task) });
-    const events = flow?.journal.subscribe(flow.journal.sequence);
-    yield first;
-    if (!events) return;
-    try { for await (const event of events) yield streamFromJSON(event); if (flow?.failed) throw new A2AError('Task result unavailable'); } finally { await events.return?.(); }
+    yield* streamTask(task, flow);
   }
   async getTask(params: GetTaskRequest, context: ServerCallContext): Promise<Task> {
     const { scope } = this.scope(context);
@@ -345,16 +360,17 @@ export class A2aAgentEngine implements A2ARequestHandler {
     validateList(ListTasksRequest.toJSON(params) as Record<string, unknown>);
     const { scope, principal } = this.scope(context);
     const handles: Array<{ executionId: string; key: string; updatedAt: number; input: unknown }> = [];
-    for (const entry of await this.storage.list<TaskRecord>(scope)) if (entry.key.startsWith('task:')) {
-      const task = taskFromJSON((await this.record(scope, entry.key.slice(5))).task);
+    const taskPrefix = scope.prefix + 'task:';
+    for (const entry of await this.storage.list<TaskRecord>(scope.owner)) if (entry.key.startsWith(taskPrefix)) {
+      const task = taskFromJSON((await this.record(scope, entry.key.slice(taskPrefix.length))).task);
       if (params.historyLength !== undefined) task.history = params.historyLength ? task.history.slice(-params.historyLength) : [];
-      handles.push({ executionId: task.id, key: this.namespace, updatedAt: Date.parse(task.status?.timestamp ?? ''), input: Task.toJSON(task) });
+      handles.push({ executionId: task.id, key: scope.prefix + this.namespace, updatedAt: Date.parse(task.status?.timestamp ?? ''), input: Task.toJSON(task) });
     }
-    return this.listing({ list: () => handles }, principal, params);
+    return this.listing({ list: () => handles }, principal, params, scope.prefix + this.namespace);
   }
   async cancelTask(params: CancelTaskRequest, context: ServerCallContext): Promise<Task> {
     const { scope } = this.scope(context);
-    const outcome = await gate(`${scope}:prepare`, async () => {
+    const outcome = await gate(`${scope.owner}:prepare`, async () => {
       const record = await this.record(scope, params.id);
       const task = taskFromJSON(record.task);
       if (terminal(task.status?.state)) throw new TaskNotCancelableError('Task already terminal');
@@ -365,7 +381,7 @@ export class A2aAgentEngine implements A2ARequestHandler {
       }
       // A paused task may still be delivering the previous run's final events.
       await flow?.done;
-      const canceled = await this.storage.update<TaskRecord>(scope, `task:${task.id}`, current => {
+      const canceled = await this.storage.update<TaskRecord>(scope.owner, `${scope.prefix}task:${task.id}`, current => {
         if (!current) throw new TaskNotFoundError('Task not found');
         const latest = taskFromJSON(current.task);
         if (terminal(latest.status?.state) || current.owner) throw new TaskNotCancelableError('Task is no longer cancelable');
@@ -390,15 +406,13 @@ export class A2aAgentEngine implements A2ARequestHandler {
     const task = await this.getTask(params, context);
     if (terminal(task.status?.state)) throw new UnsupportedOperationError('Cannot subscribe to a terminal task');
     const flow = flows.get(this.key(scope, task.id));
-    const events = flow?.journal.subscribe(flow.journal.sequence);
-    yield streamFromJSON({ task: Task.toJSON(task) });
-    if (events) try { for await (const event of events) yield streamFromJSON(event); if (flow?.failed) throw new A2AError('Task result unavailable'); } finally { await events.return?.(); }
+    yield* streamTask(task, flow);
   }
   async createTaskPushNotificationConfig(config: TaskPushNotificationConfig, context: ServerCallContext): Promise<TaskPushNotificationConfig> {
     if (!this.options.push) throw new PushNotificationNotSupportedError('Push delivery is not configured');
     const { scope } = this.scope(context); await this.record(scope, config.taskId);
     await this.options.push.validate(config); config.id ||= randomUUID();
-    await this.storage.update<TaskRecord>(scope, `task:${config.taskId}`, record => {
+    await this.storage.update<TaskRecord>(scope.owner, `${scope.prefix}task:${config.taskId}`, record => {
       if (!record) throw new TaskNotFoundError('Task not found');
       return { ...record, configs: upsertPushConfig(record.configs, config) };
     }); return config;
@@ -426,7 +440,7 @@ export class A2aAgentEngine implements A2ARequestHandler {
   async deleteTaskPushNotificationConfig(params: DeleteTaskPushNotificationConfigRequest, context: ServerCallContext) {
     if (!this.options.push) throw new PushNotificationNotSupportedError('Push delivery is not configured');
     const { scope } = this.scope(context); await this.record(scope, params.taskId);
-    await this.storage.update<TaskRecord>(scope, `task:${params.taskId}`, record => {
+    await this.storage.update<TaskRecord>(scope.owner, `${scope.prefix}task:${params.taskId}`, record => {
       if (!record || !record.configs.some(raw => TaskPushNotificationConfig.fromJSON(raw).id === params.id)) throw new TaskNotFoundError('Push config not found');
       return { ...record, configs: record.configs.filter(raw => TaskPushNotificationConfig.fromJSON(raw).id !== params.id) };
     });

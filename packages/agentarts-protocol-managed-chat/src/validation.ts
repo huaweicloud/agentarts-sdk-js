@@ -5,6 +5,7 @@ import type {
   ManagedAgentChatRequest,
   ManagedAgentInterruptIntent,
   ManagedAgentInterruptResponse,
+  ManagedAgentPlaygroundRequest,
 } from '@huaweicloud/agentarts-sdk/sdk/service';
 import type {
   ManagedChatContext,
@@ -56,6 +57,80 @@ const start = z.object({
   skills: z.array(z.string().min(1).max(64)).max(50).refine(unique).optional(),
   project_dir: projectDir.optional(),
 });
+// The contract accepts any 8-4-4-4-12 hex identifier, including non-RFC version/variant bits.
+const configId = z
+  .string()
+  .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu);
+const credentialProviderName = shortId.regex(/^[a-zA-Z0-9_-]+$/u);
+const serviceUrl = z.string().min(8).max(2048);
+const httpsUrl = /^https:\/\/.+/u;
+const toolEndpoint = serviceUrl.regex(httpsUrl);
+const model = z.object({
+  name: shortId,
+  base_url: serviceUrl,
+  credential_provider_name: credentialProviderName.optional(),
+});
+const modelConfig = z.discriminatedUnion('use_model_proxy', [
+  model.extend({
+    use_model_proxy: z.literal(false).optional(),
+    credential_provider_type: z.never().optional(),
+  }),
+  model.extend({
+    use_model_proxy: z.literal(true),
+    credential_provider_type: z.literal('api_key').optional(),
+  }),
+]);
+// Reject obsolete overrides explicitly instead of silently starting a different debug turn.
+const removedField = z.never().optional();
+const skillConfig = z.object({
+  obs: z.object({
+    obs_url: z.string().min(8).max(16383).regex(httpsUrl),
+    name: shortId,
+    description: z.string().max(4096).optional(),
+  }),
+  skill_id: removedField,
+  skill_name: removedField,
+  description: removedField,
+  version: removedField,
+});
+const mcpConfig = z.object({
+  id: configId,
+  name: z.string().regex(/^[a-z][a-z0-9-]{0,38}[a-z0-9]$/u),
+  endpoint: toolEndpoint,
+  auth_type: z.literal('api_key').optional(),
+  credential_provider_name: credentialProviderName.optional(),
+  auth_location: z.literal('header').optional(),
+  auth_param_name: z.literal('Authorization').optional(),
+  protocol_type: z.literal('mcp').optional(),
+  protocol_configuration: z.record(z.string(), z.unknown()).optional(),
+});
+const toolConfig = z.object({
+  name: z
+    .string()
+    .min(1)
+    .max(64)
+    .regex(/^[a-zA-Z0-9_-]+$/u),
+  endpoint: toolEndpoint,
+  credential_provider_name: credentialProviderName.optional(),
+});
+const playground = z.object({
+  query: longText.min(1),
+  system_prompt: z.string().max(32768).optional(),
+  allowed_tools: z.array(shortId).max(100).optional(),
+  skills: z.array(skillConfig).max(50).optional(),
+  model_config: modelConfig.optional(),
+  tools: z
+    .object({
+      mcp_config: z.array(mcpConfig).max(50).optional(),
+      browser: toolConfig.optional(),
+      code_interpreter: toolConfig.optional(),
+      mcp: removedField,
+    })
+    .optional(),
+  project_dir: removedField,
+  model: removedField,
+  memory: removedField,
+});
 const resume = z.discriminatedUnion('status', [
   z.object({
     request_id: nonemptyFrameId,
@@ -71,12 +146,25 @@ const resume = z.discriminatedUnion('status', [
   }),
 ]);
 
+function parseStartRequest<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    'query' in value &&
+    ('request_id' in value || 'source' in value || 'status' in value || 'answers' in value)
+  ) {
+    throw new ProtocolHttpError(400, 'invalid_request', 'Cannot mix start and answer fields');
+  }
+  return checked(schema, value, label, 400);
+}
+
+export function parsePlaygroundRequest(value: unknown): ManagedAgentPlaygroundRequest {
+  return parseStartRequest(playground, value, 'playground request');
+}
+
 export function parseChatRequest(value: unknown): ManagedAgentChatRequest {
   if (typeof value === 'object' && value !== null && 'query' in value) {
-    if ('request_id' in value || 'source' in value || 'status' in value || 'answers' in value) {
-      throw new ProtocolHttpError(400, 'invalid_request', 'Cannot mix start and answer fields');
-    }
-    return checked(start, value, 'chat request', 400);
+    return parseStartRequest(start, value, 'chat request');
   }
   return checked(resume, value, 'question answer', 400);
 }

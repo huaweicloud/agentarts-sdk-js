@@ -1,5 +1,29 @@
 # @huaweicloud/agentarts-protocol-managed-chat
 
+## 0.1.1
+
+### Patch Changes
+
+- 9a639c0: Expose forwarded headers to Playground start callbacks and allow applications to publish selected pre-stream Playground error codes with fixed public messages.
+- Updated dependencies [2c65e41]
+  - @huaweicloud/agentarts-sdk@0.0.13
+
+## 0.1.0
+
+### Minor Changes
+
+- 4dab0c8: Add an explicit `trustedGateway` option to `mountManagedChatHttp`. When enabled, the container trusts an upstream managed gateway to have authenticated the caller and no longer requires or parses the client's original `Authorization` / IAM signature headers; `authenticate` is still invoked and must return a valid `ExecutionPrincipal`. The default remains direct mode, and both modes keep the existing session, error and SSE contracts.
+
+### Patch Changes
+
+- b65d171: Support per-turn Playground configuration through `RuntimeClient.invokeChatPlayground`, the `runtime invoke-chat-playground` command, and the optional `startPlayground` server callback.
+
+  Send a nonempty query with optional model settings, OBS-hosted skills, MCP gateways, browser tools and code interpreters. Model and tool credentials are referenced by outbound identity name.
+
+- Updated dependencies [b65d171]
+- Updated dependencies [16cc867]
+  - @huaweicloud/agentarts-sdk@0.0.12
+
 ## 0.0.11
 
 ### Patch Changes

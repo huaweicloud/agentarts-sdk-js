@@ -52,8 +52,8 @@ async function serve(callbacks: Partial<ManagedChatCallbacks>, heartbeat = 10_00
     await new Promise<void>((done) => server.close(() => done()));
   });
   return {
-    call: (body: object) =>
-      fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`, {
+    call: (body: object, route = 'completions') =>
+      fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/${route}`, {
         method: 'POST',
         headers: {
           authorization: 'Bearer local',
@@ -169,6 +169,49 @@ it.each(['before', 'after'] as const)(
     await vi.waitFor(() => expect(borrowSlot).not.toThrow());
   },
 );
+
+it('redacts Playground callback error diagnostics on the container wire', async () => {
+  const signature = 'synthetic-obs-signature';
+  const token = 'synthetic-obs-token';
+  const obsUrl = `https://obs.example.test/skills/review.zip?Signature=${signature}&x-obs-security-token=${token}`;
+  let turnId!: string;
+  const { call } = await serve({
+    async *startPlayground(body, ctx) {
+      turnId = ctx.requestId;
+      // The adapter can discard the signed link after downloading the skill.
+      const link = body.skills!.pop()!.obs.obs_url;
+      yield {
+        id: turnId,
+        event: 'chat.error',
+        data: {
+          session_id: ctx.sessionId,
+          request_id: turnId,
+          error: `cannot download ${link}`,
+          details: [{ signature, token }],
+        },
+      };
+    },
+  });
+  const response = await call(
+    {
+      query: 'hello',
+      skills: [{ obs: { name: 'review', obs_url: obsUrl } }],
+    },
+    'playground',
+  );
+  expect(response.status).toBe(200);
+  const wire = await response.text();
+  expect(wire).not.toContain(signature);
+  expect(wire).not.toContain(token);
+  expect(wire).toContain(`id: ${turnId}\nevent: chat.error\n`);
+  expect(JSON.parse(wire.match(/^data: (.+)$/m)![1]!)).toEqual({
+    session_id: 'session',
+    request_id: turnId,
+    event_type: 'chat.error',
+    error: expect.stringContaining('cannot download'),
+    details: [{ signature: '[REDACTED]', token: '[REDACTED]' }],
+  });
+});
 
 it('notifies the answer callback when its resumed event stream fails', async () => {
   const aborted = vi.fn();

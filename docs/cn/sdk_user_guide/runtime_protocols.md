@@ -145,3 +145,31 @@ Card 签名通过 `signCard` 在最终能力声明后生成；导出官方 `gene
 未提供云端测试地址，本轮不包含 AgentArts 网关路径、SSE 透传、实际凭据/模型与 TLS 部署验收；也不包含多实例/分布式验收。
 
 规范参考：[A2A 1.0](https://a2a-protocol.org/latest/specification/)、[AG-UI](https://docs.ag-ui.com/spec/1.0)。
+
+## 可选的平台会话隔离与跨域会话头
+
+`createA2aService`、`mountA2aHttp`、`createAguiAgent` 以及两个简化适配器都接受以下选项。两个选项独立生效。请同时升级核心 SDK 和使用的协议包。
+
+```ts
+import type { ProtocolSessionOptions } from '@huaweicloud/agentarts-sdk/sdk/runtime';
+
+const sessionOptions: ProtocolSessionOptions = {
+  async resolveSessionScope({ headers, signal }, principal) {
+    const id = headers['x-hw-agentarts-session-id'];
+    if (id === undefined) return undefined;
+    // verifyOwnership 由应用实现，必须核对租户、主体和会话归属。
+    if (typeof id !== 'string' || !await verifyOwnership(principal, id, signal)) {
+      throw new Error('Denied');
+    }
+    return id;
+  },
+  extraAllowedHeaders: ['x-hw-agentarts-session-id'],
+};
+// 将 ...sessionOptions 和 allowedOrigins: ['https://app.example.com'] 传给协议工厂。
+```
+
+SDK 先认证，再调用解析器，在访问协议状态前完成两步。两步共享认证超时和取消信号。解析器应返回稳定的非空标识（最多 256 个字符，不含控制字符）。返回 undefined 表示无平台会话，仍可使用原生协议字段续聊。归属校验失败必须抛错，不能返回 undefined。会话头本身不能证明身份。A2A gRPC 从文本元数据获取请求头。
+
+未配置解析器时沿用原有键。启用后，无头请求、有头请求和旧记录分开，原有记录不会自动迁移。A2A 在同一主体的存储分区内按会话区分任务和消息键，所有会话及原有任务共同计入该主体配额。查询、取消、订阅、推送配置和分页必须使用原会话。AG-UI 按会话隔离线程、重放、运行占用、检查点及中断恢复。调用方应在重试、查询和重启后保持相同的会话映射。
+
+仅在浏览器需直接发送额外请求头时配置 extraAllowedHeaders。名称按 HTTP 头名校验，统一小写并去重，不允许通配符。原有来源、方法及默认头限制继续生效。由网关注入会话头时可以省略该选项。

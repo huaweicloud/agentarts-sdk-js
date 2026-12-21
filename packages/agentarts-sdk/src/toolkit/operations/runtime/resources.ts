@@ -31,6 +31,16 @@ export function invokeChat(
   );
 }
 
+export function invokeChatPlayground(
+  args: Parameters<RuntimeClient['invokeChatPlayground']>,
+  options: OperationOptions = {},
+) {
+  return executeOperation(
+    () => chatClient(options, args[3]?.bearerToken),
+    (client) => collectEvents(client.invokeChatPlayground(...args)),
+  );
+}
+
 export function invokeChatInterrupt(
   args: Parameters<RuntimeClient['invokeChatInterrupt']>,
   options: OperationOptions = {},
