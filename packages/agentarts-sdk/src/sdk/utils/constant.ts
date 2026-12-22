@@ -17,6 +17,7 @@ export const ENV_HUAWEICLOUD_SDK_ID_TOKEN_FILE = 'HUAWEICLOUD_SDK_ID_TOKEN_FILE'
 export const ENV_HUAWEICLOUD_SDK_PROJECT_ID = 'HUAWEICLOUD_SDK_PROJECT_ID';
 
 export const ENV_AGENTARTS_CONTROL_ENDPOINT = 'AGENTARTS_CONTROL_ENDPOINT';
+export const ENV_AGENTARTS_KNOWLEDGE_BASE_ENDPOINT = 'AGENTARTS_KNOWLEDGE_BASE_ENDPOINT';
 export const ENV_AGENTARTS_RUNTIME_DATA_ENDPOINT = 'AGENTARTS_RUNTIME_DATA_ENDPOINT';
 export const ENV_AGENTARTS_MEMORY_DATA_ENDPOINT = 'AGENTARTS_MEMORY_DATA_ENDPOINT';
 export const ENV_AGENTARTS_CODEINTERPRETER_DATA_ENDPOINT = 'AGENTARTS_CODEINTERPRETER_DATA_ENDPOINT';
@@ -59,6 +60,15 @@ export function getControlPlaneEndpoint(region?: string | null): string {
   }
   const effectiveRegion = region || getRegion();
   return `https://agentarts.${effectiveRegion}.myhuaweicloud.com`;
+}
+
+/** Knowledge Base uses a dedicated gateway, independent of the shared control endpoint. */
+export function getKnowledgeBaseEndpoint(region?: string | null): string {
+  const endpoint = process.env[ENV_AGENTARTS_KNOWLEDGE_BASE_ENDPOINT];
+  if (endpoint) {
+    return ensureHttps(endpoint);
+  }
+  return `https://knowledge-base.${region || getRegion()}.huaweicloud-agentarts.com`;
 }
 
 /** Get the AgentArts runtime data plane endpoint URL. */

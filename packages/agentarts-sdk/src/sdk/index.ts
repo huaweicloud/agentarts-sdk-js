@@ -72,3 +72,4 @@ export { ConcurrencyLimitError } from './runtime/index.js';
 export type { SlotLease } from './runtime/index.js';
 
 export * from './custom-model-provider/index.js';
+export * from './knowledge_base/index.js';

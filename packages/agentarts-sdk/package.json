@@ -114,6 +114,10 @@
       "types": "./dist/toolkit/cli/index.d.ts",
       "import": "./dist/toolkit/cli/index.js"
     },
+    "./sdk/knowledge_base": {
+      "types": "./dist/sdk/knowledge_base/index.d.ts",
+      "import": "./dist/sdk/knowledge_base/index.js"
+    },
     "./sdk/memory": {
       "types": "./dist/sdk/memory/index.d.ts",
       "import": "./dist/sdk/memory/index.js"

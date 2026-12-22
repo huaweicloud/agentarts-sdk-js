@@ -54,6 +54,12 @@ export {
 export { MemoryHttpService } from './memory-service.js';
 export type { MemoryHttpServiceOptions } from './memory-service.js';
 export { AsyncMemoryHttpService } from './memory-service-async.js';
+export {
+  AsyncKnowledgeBaseHttpService,
+  KnowledgeBaseAPIException,
+  KnowledgeBaseHttpService,
+} from './knowledge-base-service.js';
+export type { KnowledgeBaseHttpServiceOptions } from './knowledge-base-service.js';
 
 export { IdentityClient } from './identity/identity-client.js';
 export type {
