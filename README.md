@@ -24,6 +24,7 @@ agentarts-sdk-js/
 │   │       ├── sdk/                 # 核心 SDK 模块
 │   │       │   ├── runtime/         # HTTP/WebSocket 运行时（AgentArtsRuntimeApp）
 │   │       │   ├── memory/          # 对话记忆管理
+│   │       │   ├── knowledge_base/  # 知识库检索与文档切片查询
 │   │       │   ├── tools/           # 内置工具（Code Interpreter、Browser）
 │   │       │   ├── gateway/         # Gateway（MCP 网关）客户端
 │   │       │   ├── identity/        # 认证与授权（OAuth2 / API Key / STS）
@@ -414,6 +415,7 @@ pnpm cli memory search-memories SPACE_ID --query '出行偏好' \
 ## Documentation
 
 - [SDK 使用指南](docs/cn/sdk_user_guide/) - Runtime、Memory、Code Interpreter、Gateway、Agent Identity
+- [知识库使用指南](docs/cn/sdk_user_guide/knowledge_base_user_guide.md) - 检索知识库、分页列出切片和查询切片详情
 - [Managed Agent 对话接口](docs/cn/sdk_user_guide/managed_agent_chat.md) - 发起对话、控制当前执行和读取历史
 - [CLI 使用指南](docs/cn/toolkit_user_guide/) - init、config、deploy、invoke、destroy、dev、runtime、gateway
 - [移植约定](PORTING.md) - Python → TypeScript 的命名/目录/行为约定

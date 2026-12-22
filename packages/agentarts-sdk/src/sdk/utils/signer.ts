@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto';
 
 import { AKSKSigner } from '@huaweicloud/huaweicloud-sdk-core/auth/AKSKSigner.js';
+import { DerivedAKSKSigner } from '@huaweicloud/huaweicloud-sdk-core/auth/DerivedAKSKSigner.js';
 import { BasicCredentials } from '@huaweicloud/huaweicloud-sdk-core';
 import type { IHttpRequest } from '@huaweicloud/huaweicloud-sdk-core/http/IHttpRequest.js';
 
@@ -19,7 +20,10 @@ export class SDKSigner {
    * @param credentials Huawei Cloud credentials. If not provided they are
    *   loaded lazily from the environment/profile/metadata chain.
    */
-  constructor(credentials?: BasicCredentials) {
+  constructor(
+    credentials?: BasicCredentials,
+    private readonly derivedScope?: { regionName: string; service: string },
+  ) {
     this._credentials = credentials;
   }
 
@@ -85,7 +89,17 @@ export class SDKSigner {
       queryParams: query,
     };
 
-    const signedHeaders = AKSKSigner.sign(request, credentials);
+    // Control-plane V11 includes the query and the exact body, unlike data-plane V11.
+    const signedHeaders = this.derivedScope
+      ? DerivedAKSKSigner.sign(
+          request,
+          new BasicCredentials({
+            ...credentials,
+            regionId: this.derivedScope.regionName,
+            derivedAuthServiceName: this.derivedScope.service,
+          }),
+        )
+      : AKSKSigner.sign(request, credentials);
     Object.assign(headers, signedHeaders);
 
     const securityToken = this._getSecurityToken();
