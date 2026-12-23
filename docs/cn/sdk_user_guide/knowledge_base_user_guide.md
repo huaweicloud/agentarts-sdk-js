@@ -53,7 +53,7 @@ try {
 - 地址优先级依次为构造参数 `endpoint`、环境变量 `AGENTARTS_KNOWLEDGE_BASE_ENDPOINT` 和区域默认域名。知识库客户端忽略共享的 `AGENTARTS_CONTROL_ENDPOINT`。自定义地址应指向可信的知识库网关，无需附加 API 路径或查询串。
 - 签名优先级依次为 `signMode`、`KB_SIGN_MODE` 和默认值 `v11`。知识库网关使用 V11 派生签名，默认服务名为 `apic`，签名包含查询参数。仅当目标网关明确支持普通 SDK 签名时才使用 `{ signMode: 'sdk' }`。升级后请清除旧示例中的 `KB_SIGN_MODE=sdk` 及共享控制面地址参数。
 - `timeout` 单位为秒，默认 30。`verifySsl` 默认开启，可传 CA 文件路径。显式指定的 CA 文件无法读取时，客户端在发出请求前报错。
-- `KnowledgeBaseAPIException` 提供 `statusCode`、`errorCode`、`errorMsg`、`isNetworkError` 和 `retryable`。网络失败时状态码为 0，错误码为 `NETWORK_ERROR`。成功响应中的 JSON 无法解析时，错误码为 `PARSE_ERROR`。网络失败和 HTTP 429、500、502、503、504 会标记为可重试，客户端不会自动重试。
+- `KnowledgeBaseAPIException` 提供 `statusCode`、`errorCode`、`errorMsg`、`isNetworkError` 和 `retryable`。网络失败时状态码为 0，错误码为 `NETWORK_ERROR`。HTTP 200 或 201 响应应返回 JSON 对象。媒体类型需为 `application/json`（忽略大小写和参数）。媒体类型不符、JSON 无法解析或顶层值不是对象时，错误码为 `PARSE_ERROR`。网络失败和 HTTP 429、500、502、503、504 会标记为可重试，客户端不会自动重试。
 - `AsyncKnowledgeBaseClient` 与 `KnowledgeBaseClient` 都返回 Promise。前者也可用 `await client.aclose()` 释放资源。
 
 ## 对照 AgentArts Python SDK 的 HTTP 服务层
