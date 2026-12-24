@@ -69,23 +69,33 @@ export function a2aRequest(
     throw new TypeError('Invalid A2A request');
   }
   // An RPC id correlates envelopes, not the task inside a result or stream.
-  const targeted = method === 'GetTask' || method === 'CancelTask' || method === 'SubscribeToTask';
-  const expectedTaskId = targeted ? params.id : undefined;
-  if (targeted && (typeof expectedTaskId !== 'string' || !expectedTaskId)) {
-    throw new TypeError('Expected an A2A task ID');
+  // V11 signing can yield before serialization. Snapshot the target for both bindings.
+  let wireParams: Record<string, unknown> = params;
+  let expectedTaskId: string | undefined;
+  if (method === 'SendMessage' || method === 'SendStreamingMessage') {
+    if (!object(params.message)) throw new TypeError('Expected an A2A message');
+    const message = { ...params.message };
+    if (message.taskId !== undefined && typeof message.taskId !== 'string') {
+      throw new TypeError('Expected an A2A task ID');
+    }
+    // An omitted or empty taskId lets the server assign a new task.
+    expectedTaskId = message.taskId || undefined;
+    wireParams = { ...params, message };
+  } else if (method === 'GetTask' || method === 'CancelTask' || method === 'SubscribeToTask') {
+    if (typeof params.id !== 'string' || !params.id) throw new TypeError('Expected an A2A task ID');
+    expectedTaskId = params.id;
+    wireParams = { ...params, id: expectedTaskId };
   }
   const stream = streamingOperations[method];
   if (binding === 'JSONRPC') {
     const id = request.id === undefined ? randomUUID() : request.id;
-    // V11 signing can yield before serialization. Keep the wire target and validation in sync.
-    const rpcParams = targeted ? { ...params, id: expectedTaskId } : params;
     return {
       method: 'POST',
       path: '/a2a',
       stream,
       rpcId: id,
       expectedTaskId,
-      body: { jsonrpc: '2.0', method, params: rpcParams, id },
+      body: { jsonrpc: '2.0', method, params: wireParams, id },
     };
   }
   if (binding !== 'HTTP+JSON') throw new TypeError('Unsupported A2A binding');
@@ -98,7 +108,7 @@ export function a2aRequest(
         ...common,
         method: 'POST',
         path: base + (stream ? '/message:stream' : '/message:send'),
-        body: params,
+        body: wireParams,
       };
     case 'GetTask':
       return {
@@ -230,6 +240,12 @@ function isSendResult(value: Record<string, unknown>): value is A2aSendResult {
   return isMessage(value.message);
 }
 
+function decodeSendResult(value: Record<string, unknown>, expectedTaskId?: string): A2aSendResult {
+  if (!isSendResult(value)) throw new RuntimeProtocolError('Invalid A2A send result');
+  checkTaskId(expectedTaskId, value.task ? value.task.id : value.message.taskId);
+  return value;
+}
+
 function isTaskList(value: unknown): value is A2aTaskList {
   if (!object(value)) return false;
   // Protobuf JSON may omit default values, including an empty repeated field.
@@ -257,16 +273,19 @@ function decodeUpdate(value: Record<string, unknown>, expectedTaskId?: string): 
   if (fields.filter((key) => key in value).length !== 1) {
     throw new RuntimeProtocolError('Expected one A2A stream payload');
   }
-  if (isSendResult(value)) {
-    checkTaskId(expectedTaskId, value.task ? value.task.id : value.message.taskId);
-    return value;
-  }
+  if ('task' in value || 'message' in value) return decodeSendResult(value, expectedTaskId);
   const update = value.statusUpdate ?? value.artifactUpdate;
   if (object(update) && typeof update.taskId === 'string' && typeof update.contextId === 'string') {
     checkTaskId(expectedTaskId, update.taskId);
     if (value.statusUpdate === update && isStatus(update.status)) return value as A2aStreamEvent;
-    if (value.artifactUpdate === update && isArtifact(update.artifact))
+    if (
+      value.artifactUpdate === update &&
+      isArtifact(update.artifact) &&
+      (update.append === undefined || typeof update.append === 'boolean') &&
+      (update.lastChunk === undefined || typeof update.lastChunk === 'boolean')
+    ) {
       return value as A2aStreamEvent;
+    }
   }
   throw new RuntimeProtocolError('Invalid A2A stream event');
 }
@@ -306,8 +325,7 @@ export function a2aResponse(
   const value = unwrapA2a(result.data, request.rpcId);
   switch (method) {
     case 'SendMessage':
-      if (isSendResult(value)) return value;
-      break;
+      return decodeSendResult(value, request.expectedTaskId);
     case 'GetTask':
     case 'CancelTask':
       if (isTask(value)) {

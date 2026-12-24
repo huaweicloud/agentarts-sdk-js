@@ -485,57 +485,124 @@ for (const binding of ['JSONRPC', 'HTTP+JSON'] as const) {
     },
   );
 
-  it(
-    binding + ' rejects a foreign terminal event before delivery and releases the reader',
-    async () => {
-      const update = (taskId: string, state: string) => ({
-        statusUpdate: { taskId, contextId: 'ctx', status: { state } },
-      });
-      const frames = [
-        { task },
-        update(other.id, 'TASK_STATE_COMPLETED'),
-        update(task.id, 'TASK_STATE_FAILED'),
-      ];
-      const cancel = vi.fn();
-      serve(
-        sse(
-          new ReadableStream({
-            start(c) {
-              c.enqueue(
-                new TextEncoder().encode(frames.map((frame) => data(wrap(frame))).join('')),
-              );
-            },
-            cancel,
-          }),
-        ),
-      );
-      const stream = await client.invokeA2a(...args, subscribe, { binding });
-      expect((await stream.next()).value).toEqual({ task });
-      await expect(stream.next()).rejects.toMatchObject({ name: 'RuntimeProtocolError' });
-      expect(cancel).toHaveBeenCalledOnce();
-    },
-  );
-
+  const streamingSend = { ...send, method: 'SendStreamingMessage' } as const;
   it.each([
     ['task', { task: other }],
     ['message', { message: { ...send.params.message, taskId: other.id } }],
-    [
-      'artifact',
-      {
-        artifactUpdate: {
-          taskId: other.id,
-          contextId: 'ctx',
-          artifact: { artifactId: 'a', parts: [{ text: 'other' }] },
-        },
-      },
-    ],
-  ] as const)(binding + ' rejects a foreign %s on a task subscription', async (_, frame) => {
-    serve(sse(data(wrap(frame))));
-    const stream = await client.invokeA2a(...args, subscribe, { binding });
-    await expect(stream.next()).rejects.toMatchObject({ name: 'RuntimeProtocolError' });
+  ] as const)(binding + ' rejects a foreign %s when continuing a task', async (_, reply) => {
+    serve(Response.json(wrap(reply)));
+    await expect(client.invokeA2a(...args, send, { binding })).rejects.toMatchObject({
+      name: 'RuntimeProtocolError',
+    });
   });
 
+  for (const operation of [subscribe, streamingSend]) {
+    it(
+      binding +
+        ' ' +
+        operation.method +
+        ' rejects a foreign terminal event before delivery and releases the reader',
+      async () => {
+        const update = (taskId: string, state: string) => ({
+          statusUpdate: { taskId, contextId: 'ctx', status: { state } },
+        });
+        const frames = [
+          { task },
+          update(other.id, 'TASK_STATE_COMPLETED'),
+          update(task.id, 'TASK_STATE_FAILED'),
+        ];
+        const cancel = vi.fn();
+        serve(
+          sse(
+            new ReadableStream({
+              start(c) {
+                c.enqueue(
+                  new TextEncoder().encode(frames.map((frame) => data(wrap(frame))).join('')),
+                );
+              },
+              cancel,
+            }),
+          ),
+        );
+        const stream = await client.invokeA2a(...args, operation, { binding });
+        expect((await stream.next()).value).toEqual({ task });
+        await expect(stream.next()).rejects.toMatchObject({ name: 'RuntimeProtocolError' });
+        expect(cancel).toHaveBeenCalledOnce();
+      },
+    );
+
+    it.each([
+      ['task', { task: other }],
+      ['message', { message: { ...send.params.message, taskId: other.id } }],
+      [
+        'artifact',
+        {
+          artifactUpdate: {
+            taskId: other.id,
+            contextId: 'ctx',
+            artifact: { artifactId: 'a', parts: [{ text: 'other' }] },
+          },
+        },
+      ],
+    ] as const)(binding + ' ' + operation.method + ' rejects a foreign %s', async (_, frame) => {
+      serve(sse(data(wrap(frame))));
+      const stream = await client.invokeA2a(...args, operation, { binding });
+      await expect(stream.next()).rejects.toMatchObject({ name: 'RuntimeProtocolError' });
+    });
+  }
+
+  it.each(['SendMessage', 'SendStreamingMessage'] as const)(
+    binding + ' snapshots the %s task before V11 signing for new and existing tasks',
+    async (method) => {
+      for (const taskId of [task.id, undefined, '']) {
+        const message = { ...send.params.message, taskId };
+        const result = {
+          task: { ...task, id: taskId || 'assigned', status: { state: 'TASK_STATE_COMPLETED' } },
+        };
+        const request = serve(
+          method === 'SendMessage' ? Response.json(wrap(result)) : sse(data(wrap(result))),
+        );
+        const pending = signedClient().invokeA2a(
+          ...args,
+          { id: 0, method, params: { message } },
+          { binding },
+        );
+        message.taskId = other.id;
+        const response = await pending;
+        if ('next' in response) expect(await collect(response)).toEqual([result]);
+        else expect(response).toEqual(result);
+        const { body } = request();
+        expect((binding === 'JSONRPC' ? body.params : body).message.taskId).toBe(taskId);
+      }
+    },
+  );
+
   const update = { taskId: task.id, contextId: task.contextId };
+  const chunk = { ...update, artifact: { artifactId: 'a', parts: [{ text: 'chunk' }] } };
+  it.each(['append', 'lastChunk'])(
+    binding + ' rejects a non-boolean %s before delivery',
+    async (field) => {
+      for (const bad of ['false', 0, null]) {
+        serve(sse(data(wrap({ artifactUpdate: { ...chunk, [field]: bad } }))));
+        const stream = await client.invokeA2a(...args, streamingSend, { binding });
+        await expect(stream.next()).rejects.toMatchObject({ name: 'RuntimeProtocolError' });
+      }
+    },
+  );
+
+  it(binding + ' preserves omitted, false and true artifact flags', async () => {
+    const frames = [
+      { artifactUpdate: chunk },
+      { artifactUpdate: { ...chunk, append: false, lastChunk: false } },
+      { artifactUpdate: { ...chunk, append: true, lastChunk: true } },
+      { statusUpdate: { ...update, status: { state: 'TASK_STATE_COMPLETED' } } },
+    ];
+    serve(sse(frames.map((frame) => data(wrap(frame))).join('')));
+    expect(
+      await collect(await client.invokeA2a(...args, streamingSend, { binding })),
+    ).toStrictEqual(frames);
+  });
+
   const badMessage = { ...send.params.message, parts: [null] };
   const badArtifact = { artifactId: 'a', parts: 42 };
   it.each([
