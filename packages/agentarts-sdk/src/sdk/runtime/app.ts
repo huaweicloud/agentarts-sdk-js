@@ -109,6 +109,57 @@ function streamIterator<T>(content: Iterable<T> | AsyncIterable<T>): Iterator<T>
     : (content as Iterable<T>)[Symbol.iterator]();
 }
 
+/**
+ * Wrap a stream so its iteration and cleanup run inside the request store that
+ * was active when this wrapper was created.
+ *
+ * A streaming response is consumed after `_handleInvocation` returns and its
+ * `runInNewContext` scope has exited, so without this re-entry the stream frames
+ * would read the process-level fallback store (or a previous request's values).
+ */
+function withRequestStore<T>(content: Iterable<T> | AsyncIterable<T>): AsyncIterable<T> {
+  const store = AgentArtsRuntimeContext.currentStore();
+  if (store === undefined) return content as AsyncIterable<T>;
+
+  const iterator: any = streamIterator(content);
+  let cleared = false;
+  const clearOnce = (): void => {
+    if (cleared) return;
+    cleared = true;
+    void AgentArtsRuntimeContext.runInStore(store, () => AgentArtsRuntimeContext.clear());
+  };
+
+  const self: any = {
+    [Symbol.asyncIterator]() { return self; },
+    async next(): Promise<IteratorResult<T, any>> {
+      const result = await AgentArtsRuntimeContext.runInStore(store, () => iterator.next());
+      if (result?.done) clearOnce();
+      return result;
+    },
+  };
+
+  // Preserve the source's cancellation shape: only expose return()/throw() when the
+  // source has them, so `retainSlot` keeps its drain path for non-cancellable streams.
+  if (typeof iterator.return === 'function') {
+    self.return = async (value?: any): Promise<IteratorResult<T, any>> =>
+      AgentArtsRuntimeContext.runInStore(store, async () => {
+        const result = await iterator.return.call(iterator, value);
+        clearOnce();
+        return result;
+      });
+  }
+  if (typeof iterator.throw === 'function') {
+    self.throw = async (error?: any): Promise<IteratorResult<T, any>> =>
+      AgentArtsRuntimeContext.runInStore(store, async () => {
+        const result = await iterator.throw.call(iterator, error);
+        clearOnce();
+        return result;
+      });
+  }
+
+  return self as AsyncIterable<T>;
+}
+
 /** Own the raw iterator, its in-flight work and cleanup independently of SSE formatting. */
 function retainSlot<T>(
   content: Iterable<T> | AsyncIterable<T>,
@@ -1190,6 +1241,7 @@ export class AgentArtsRuntimeApp {
   async _handleInvocation(request: JsonRequestLike): Promise<Response> {
     return AgentArtsRuntimeContext.runInNewContext(async () => {
       const startTime = Date.now();
+      let streaming = false;
 
       try {
         let payload: any;
@@ -1224,6 +1276,7 @@ export class AgentArtsRuntimeApp {
           this.logger.debug(
             `Returning predefined response type ${result.constructor?.name ?? 'Response'}`,
           );
+          streaming = result instanceof StreamingResponse;
           return result;
         }
 
@@ -1245,7 +1298,9 @@ export class AgentArtsRuntimeApp {
           content: { error: errorName(err), message: errorMessage(err) },
         });
       } finally {
-        AgentArtsRuntimeContext.clear();
+        // A streaming response owns its cleanup: its frames run (and the store is
+        // cleared) when the stream completes or is cancelled, after this scope exits.
+        if (!streaming) AgentArtsRuntimeContext.clear();
       }
     });
   }
@@ -1277,7 +1332,7 @@ export class AgentArtsRuntimeApp {
     try {
       const result = taskContext ? await handler(payload, requestContext) : await handler(payload);
       if (result instanceof StreamingResponse) {
-        const response = new StreamingResponse(retainSlot(result.contentStream, lease), {
+        const response = new StreamingResponse(retainSlot(withRequestStore(result.contentStream), lease), {
           statusCode: result.statusCode,
           headers: result.headers,
           mediaType: result.mediaType ?? undefined,
@@ -1288,7 +1343,7 @@ export class AgentArtsRuntimeApp {
         return response;
       } else if (isSyncGenerator(result) || isAsyncIterable(result)) {
         const sync = isSyncGenerator(result);
-        const stream = retainSlot(result, lease, value => this._convertToSse(value), (error, cleanupFailure) => {
+        const stream = retainSlot(withRequestStore(result), lease, value => this._convertToSse(value), (error, cleanupFailure) => {
           this.logger.exception(`${sync ? 'Sync' : 'Async'} stream error: ${errorName(error)}: ${errorMessage(error)}`);
           if (cleanupFailure) {
             this.logger.exception(`Stream cleanup failed: ${errorName(cleanupFailure.error)}: ${errorMessage(cleanupFailure.error)}`);
@@ -1391,25 +1446,31 @@ export class AgentArtsRuntimeApp {
 
   /** Handle `GET /ping`. */
   async _handlePing(request: HttpRequestLike): Promise<Response> {
-    try {
-      const requestContext = this._buildRequestContext(request);
-      const status = await this._getCurrentPingStatusAsync(requestContext);
-      this.logger.debug(`Ping request - status: ${status}`);
-      return new JsonResponse({
-        content: {
-          status,
-          time_of_last_update: Math.trunc(this._lastStatusUpdateTime / 1000),
-        },
-      });
-    } catch (err) {
-      this.logger.exception(`Ping handler failed: ${errorName(err)}: ${errorMessage(err)}`);
-      return new JsonResponse({
-        content: {
-          status: PingStatus.UNHEALTHY,
-          time_of_last_update: Math.trunc(this._lastStatusUpdateTime / 1000),
-        },
-      });
-    }
+    // Each ping gets its own store so one request never leaks into the next via the
+    // process-level fallback store (see `_buildRequestContext` for why that matters).
+    return AgentArtsRuntimeContext.runInNewContext(async () => {
+      try {
+        const requestContext = this._buildRequestContext(request);
+        const status = await this._getCurrentPingStatusAsync(requestContext);
+        this.logger.debug(`Ping request - status: ${status}`);
+        return new JsonResponse({
+          content: {
+            status,
+            time_of_last_update: Math.trunc(this._lastStatusUpdateTime / 1000),
+          },
+        });
+      } catch (err) {
+        this.logger.exception(`Ping handler failed: ${errorName(err)}: ${errorMessage(err)}`);
+        return new JsonResponse({
+          content: {
+            status: PingStatus.UNHEALTHY,
+            time_of_last_update: Math.trunc(this._lastStatusUpdateTime / 1000),
+          },
+        });
+      } finally {
+        AgentArtsRuntimeContext.clear();
+      }
+    });
   }
 
   /**
@@ -1491,30 +1552,34 @@ export class AgentArtsRuntimeApp {
    * handler the connection is closed with code `1011`, matching Python.
    */
   async _handleWebsocket(websocket: WebSocketLike): Promise<void> {
-    const requestContext = this._buildRequestContext(websocket);
-    try {
-      const handler = this._wsHandler;
-      if (!handler) {
-        this.logger.error('No WebSocket handler registered. Default echo handler used.');
-        await websocket.close?.(1011);
-        return;
-      }
-      this.logger.debug('WebSocket connection accepted');
-      await handler(websocket as WebSocketConnection, requestContext);
-    } catch (err) {
-      if (err instanceof WebSocketDisconnect || (err as any)?.name === 'WebSocketDisconnect') {
-        this.logger.debug('WebSocket connection closed');
-        return;
-      }
-      this.logger.exception(`WebSocket handler failed: ${errorName(err)}: ${errorMessage(err)}`);
+    return AgentArtsRuntimeContext.runInNewContext(async () => {
+      const requestContext = this._buildRequestContext(websocket);
       try {
-        await websocket.close?.(1011);
-      } catch (closeErr) {
-        this.logger.exception(
-          `WebSocket connection close failed: ${errorName(closeErr)}: ${errorMessage(closeErr)}`,
-        );
+        const handler = this._wsHandler;
+        if (!handler) {
+          this.logger.error('No WebSocket handler registered. Default echo handler used.');
+          await websocket.close?.(1011);
+          return;
+        }
+        this.logger.debug('WebSocket connection accepted');
+        await handler(websocket as WebSocketConnection, requestContext);
+      } catch (err) {
+        if (err instanceof WebSocketDisconnect || (err as any)?.name === 'WebSocketDisconnect') {
+          this.logger.debug('WebSocket connection closed');
+          return;
+        }
+        this.logger.exception(`WebSocket handler failed: ${errorName(err)}: ${errorMessage(err)}`);
+        try {
+          await websocket.close?.(1011);
+        } catch (closeErr) {
+          this.logger.exception(
+            `WebSocket connection close failed: ${errorName(closeErr)}: ${errorMessage(closeErr)}`,
+          );
+        }
+      } finally {
+        AgentArtsRuntimeContext.clear();
       }
-    }
+    });
   }
 
   // ------------------------------------------------------------------

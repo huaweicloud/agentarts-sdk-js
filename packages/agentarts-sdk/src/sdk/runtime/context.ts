@@ -177,6 +177,17 @@ export class AgentArtsRuntimeContext {
   static async runInNewContext<T>(fn: () => Promise<T> | T): Promise<T> {
     return storage.run(new Map(), async () => fn());
   }
+
+  /** The current request-scoped store, or `undefined` when outside any request scope. */
+  static currentStore(): Map<string, any> | undefined {
+    return storage.getStore();
+  }
+
+  /** Run `fn` inside `store`; without a store, `fn` runs directly in the caller's context. */
+  static async runInStore<T>(store: Map<string, any> | undefined, fn: () => T | Promise<T>): Promise<T> {
+    if (store === undefined) return fn();
+    return storage.run(store, () => fn());
+  }
 }
 
 /**
