@@ -43,6 +43,8 @@ export type {
   UploadFileSpec,
   UploadFilesOptions,
 } from './runtime-client.js';
+export type * from './runtime-protocol-types.js';
+export { RuntimeProtocolError, RuntimeStreamError } from './runtime-protocol.js';
 export type * from './managed-agent-chat-types.js';
 export {
   createPlaygroundDiagnosticRedactor,
