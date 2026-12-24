@@ -109,57 +109,6 @@ function streamIterator<T>(content: Iterable<T> | AsyncIterable<T>): Iterator<T>
     : (content as Iterable<T>)[Symbol.iterator]();
 }
 
-/**
- * Wrap a stream so its iteration and cleanup run inside the request store that
- * was active when this wrapper was created.
- *
- * A streaming response is consumed after `_handleInvocation` returns and its
- * `runInNewContext` scope has exited, so without this re-entry the stream frames
- * would read the process-level fallback store (or a previous request's values).
- */
-function withRequestStore<T>(content: Iterable<T> | AsyncIterable<T>): AsyncIterable<T> {
-  const store = AgentArtsRuntimeContext.currentStore();
-  if (store === undefined) return content as AsyncIterable<T>;
-
-  const iterator: any = streamIterator(content);
-  let cleared = false;
-  const clearOnce = (): void => {
-    if (cleared) return;
-    cleared = true;
-    void AgentArtsRuntimeContext.runInStore(store, () => AgentArtsRuntimeContext.clear());
-  };
-
-  const self: any = {
-    [Symbol.asyncIterator]() { return self; },
-    async next(): Promise<IteratorResult<T, any>> {
-      const result = await AgentArtsRuntimeContext.runInStore(store, () => iterator.next());
-      if (result?.done) clearOnce();
-      return result;
-    },
-  };
-
-  // Preserve the source's cancellation shape: only expose return()/throw() when the
-  // source has them, so `retainSlot` keeps its drain path for non-cancellable streams.
-  if (typeof iterator.return === 'function') {
-    self.return = async (value?: any): Promise<IteratorResult<T, any>> =>
-      AgentArtsRuntimeContext.runInStore(store, async () => {
-        const result = await iterator.return.call(iterator, value);
-        clearOnce();
-        return result;
-      });
-  }
-  if (typeof iterator.throw === 'function') {
-    self.throw = async (error?: any): Promise<IteratorResult<T, any>> =>
-      AgentArtsRuntimeContext.runInStore(store, async () => {
-        const result = await iterator.throw.call(iterator, error);
-        clearOnce();
-        return result;
-      });
-  }
-
-  return self as AsyncIterable<T>;
-}
-
 /** Own the raw iterator, its in-flight work and cleanup independently of SSE formatting. */
 function retainSlot<T>(
   content: Iterable<T> | AsyncIterable<T>,
@@ -167,6 +116,9 @@ function retainSlot<T>(
   format?: (value: T) => string | Buffer,
   formatError?: (error: unknown, cleanupFailure?: { error: unknown }) => string | Buffer,
 ): AsyncIterableIterator<string | Buffer> {
+  const store = AgentArtsRuntimeContext.currentStore();
+  const inStore = <R>(fn: () => R): Promise<R> =>
+    store === undefined ? Promise.resolve(fn()) : AgentArtsRuntimeContext.runInStore(store, fn);
   let iterator: Iterator<T> | AsyncIterator<T> | undefined;
   let closed = false;
   let sourceFinished = false;
@@ -190,13 +142,13 @@ function retainSlot<T>(
           let result: IteratorResult<T> | undefined;
           const terminate: (() => IteratorResult<T> | Promise<IteratorResult<T>>) | undefined = source.return;
           if (terminate != null) {
-            result = await terminate.call(source);
+            result = await inStore(() => terminate.call(source));
           } else {
             // No cancellation hook: finish any existing reads first, then drain
             // to natural completion. Absence of return() is not completion.
             await Promise.allSettled([...pending]);
             if (sourceFinished) return;
-            result = await source.next();
+            result = await inStore(() => source.next());
           }
           // Generators may yield from finally while handling return(). Those
           // cleanup yields must be exhausted before execution actually finishes.
@@ -207,7 +159,7 @@ function retainSlot<T>(
             if (++drained % 256 === 0) {
               await new Promise<void>(resolve => setImmediate(resolve));
             }
-            result = await source.next();
+            result = await inStore(() => source.next());
           }
           sourceFinished = true;
         });
@@ -216,6 +168,11 @@ function retainSlot<T>(
         if (cleanup.status === 'rejected') throw cleanup.reason;
         return { done: true, value: undefined } as const;
       } finally {
+        // Clear the request store only after the full cleanup (return + drain) has
+        // settled, so frames and finally-yields still read it, and a failure still clears it.
+        if (store !== undefined) {
+          await AgentArtsRuntimeContext.runInStore(store, () => AgentArtsRuntimeContext.clear()).catch(() => {});
+        }
         lease.release();
       }
     });
@@ -229,7 +186,7 @@ function retainSlot<T>(
       }
       const operation = Promise.resolve().then(async () => {
         try {
-          const result = await getIterator().next();
+          const result = await inStore(() => getIterator().next());
           if (result.done) sourceFinished = true;
           return result;
         } catch (error) {
@@ -1332,7 +1289,7 @@ export class AgentArtsRuntimeApp {
     try {
       const result = taskContext ? await handler(payload, requestContext) : await handler(payload);
       if (result instanceof StreamingResponse) {
-        const response = new StreamingResponse(retainSlot(withRequestStore(result.contentStream), lease), {
+        const response = new StreamingResponse(retainSlot(result.contentStream, lease), {
           statusCode: result.statusCode,
           headers: result.headers,
           mediaType: result.mediaType ?? undefined,
@@ -1343,7 +1300,7 @@ export class AgentArtsRuntimeApp {
         return response;
       } else if (isSyncGenerator(result) || isAsyncIterable(result)) {
         const sync = isSyncGenerator(result);
-        const stream = retainSlot(withRequestStore(result), lease, value => this._convertToSse(value), (error, cleanupFailure) => {
+        const stream = retainSlot(result, lease, value => this._convertToSse(value), (error, cleanupFailure) => {
           this.logger.exception(`${sync ? 'Sync' : 'Async'} stream error: ${errorName(error)}: ${errorMessage(error)}`);
           if (cleanupFailure) {
             this.logger.exception(`Stream cleanup failed: ${errorName(cleanupFailure.error)}: ${errorMessage(cleanupFailure.error)}`);

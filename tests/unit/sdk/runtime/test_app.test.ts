@@ -555,6 +555,35 @@ describe('TestHandleInvocation', () => {
     expect(all).toContain('channel-B');
     expect(all).toContain('user-B');
   });
+
+  it('keeps the request context during cancellation cleanup yields', async () => {
+    const app = new AgentArtsRuntimeApp();
+    const seen: Array<string | null> = [];
+
+    app.entrypoint(async function* () {
+      try {
+        yield 'start';
+      } finally {
+        seen.push(AgentArtsRuntimeContext.getProjectId());
+        yield 'cleanup-1';
+        seen.push(AgentArtsRuntimeContext.getProjectId());
+        yield 'cleanup-2';
+      }
+    });
+
+    const response = (await app._handleInvocation(makeRequest({ input: 'x' }, {
+      'x-hw-agentarts-project-id': 'project-E',
+    }))) as any;
+
+    const stream = (response.contentStream as AsyncIterable<string>)[Symbol.asyncIterator]();
+    await stream.next();
+    await stream.return!();
+
+    // The finally block keeps yielding during cancellation cleanup; every one of
+    // those frames must still read the request-scoped value, and the slot clears.
+    expect(seen).toEqual(['project-E', 'project-E']);
+    expect(app.getCurrentPingStatus()).toBe(PingStatus.HEALTHY);
+  });
 });
 
 describe('TestHandlePing', () => {
