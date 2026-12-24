@@ -35,6 +35,8 @@
 # You can also flip the single row off in Plugins instead of editing this file.
 - id: session-persistence-jsonl
   disabled: true
+- id: dsh-agentarts-memory
+  disabled: true
 - insert:
     - id: dsh-agentarts-memory
       name: '@huaweicloud/dsh-agentarts-memory'
