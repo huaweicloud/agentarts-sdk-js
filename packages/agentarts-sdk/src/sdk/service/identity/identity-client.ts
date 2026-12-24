@@ -83,6 +83,7 @@ import { getLogger } from '../../utils/logging.js';
 import { createCredential } from '../../utils/metadata.js';
 import { buildUserAgent } from '../../utils/user-agent.js';
 import { buildSslRequestOptions } from '../../utils/http-options.js';
+import { disableUpstreamLogging } from '../../utils/upstream-logging.js';
 import { OAuth2Vendor, type OAuth2Discovery, type StsCredentials } from '../../identity/types.js';
 import {
   DefaultApiTokenPoller,
@@ -155,6 +156,7 @@ export class IdentityClient {
     if (this._client) {
       return this._client;
     }
+    disableUpstreamLogging();
     this._client = AgentIdentityClient.newBuilder()
       .withRegion(new Region(this.region, getIdentityEndpoint(this.region)))
       .withOptions({

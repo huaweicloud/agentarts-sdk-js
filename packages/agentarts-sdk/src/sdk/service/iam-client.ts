@@ -18,6 +18,7 @@ import { getIamEndpoint, getRegion } from '../utils/constant.js';
 import { createCredential } from '../utils/metadata.js';
 import { buildUserAgent } from '../utils/user-agent.js';
 import { buildSslRequestOptions } from '../utils/http-options.js';
+import { disableUpstreamLogging } from '../utils/upstream-logging.js';
 
 export class IAMClient {
   private _verifySsl: boolean | string;
@@ -34,6 +35,7 @@ export class IAMClient {
   }
 
   private async _getIamClient(): Promise<IamClient> {
+    disableUpstreamLogging();
     this._iamClient = IamClient.newBuilder()
       .withCredential(await createCredential())
       .withRegion(new Region(getRegion(), getIamEndpoint()))
@@ -158,17 +160,14 @@ export class IAMClient {
       );
       agencyId = (createResponse as any)?.agency?.agency_id;
     } catch (error) {
-      if (!String(error).includes('409')) {
+      if (!isConflict(error)) {
         throw error;
       }
       // Agency already exists, need to get its ID from listAgencies.
-      const listResponse = await this.listAgencies(agencyName);
-      const agencies: any[] = (listResponse as any)?.agencies ?? [];
-      const matchingAgency = agencies.find((agency) => agency.agency_name === agencyName);
-      if (!matchingAgency) {
+      agencyId = await this.findAgencyIdByName(agencyName);
+      if (!agencyId) {
         throw new Error(`Agency '${agencyName}' already exists but cannot be found in list`);
       }
-      agencyId = matchingAgency.agency_id;
     }
 
     if (!agencyId) {
@@ -200,13 +199,50 @@ export class IAMClient {
       await this.attachAgencyPolicy(agencyId, (matchingPolicy as any).policy_id);
     } catch (error) {
       // If policy already attached (409), ignore the error.
-      if (!String(error).includes('409')) {
+      if (!isConflict(error)) {
         throw error;
       }
     }
 
     return createResponse ?? null;
   }
+
+  /**
+   * Find an agency by its exact name, following `page_info.next_marker`.
+   *
+   * The generated `ListAgenciesV5Request` has no name filter, so an existing agency can be on
+   * any page; a marker that was already followed stops the loop.
+   */
+  private async findAgencyIdByName(agencyName: string): Promise<string | undefined> {
+    let marker: string | undefined;
+    const visitedMarkers = new Set<string>();
+    for (;;) {
+      const listResponse = await this.listAgencies(agencyName, undefined, marker);
+      const agencies: any[] = (listResponse as any)?.agencies ?? [];
+      const matchingAgency = agencies.find((agency) => agency.agency_name === agencyName);
+      if (matchingAgency) {
+        return matchingAgency.agency_id;
+      }
+      const nextMarker: unknown = (listResponse as any)?.page_info?.next_marker;
+      if (typeof nextMarker !== 'string' || nextMarker.length === 0 || visitedMarkers.has(nextMarker)) {
+        return undefined;
+      }
+      visitedMarkers.add(nextMarker);
+      marker = nextMarker;
+    }
+  }
+}
+
+/**
+ * True for an IAM 409 Conflict (agency or policy attachment already exists).
+ *
+ * The generated SDK exposes the status on the exception and its message only carries the
+ * service `error_msg`, so the status is checked first; the text check only covers errors
+ * raised without a status.
+ */
+function isConflict(error: unknown): boolean {
+  const status = (error as { httpStatusCode?: unknown } | null)?.httpStatusCode;
+  return status === 409 || /\b409\s+Conflict\b/i.test(String(error));
 }
 
 

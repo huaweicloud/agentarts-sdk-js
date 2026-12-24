@@ -180,15 +180,18 @@ importers:
       '@changesets/cli':
         specifier: ^3.0.3
         version: 3.0.3
+      '@huaweicloud/huaweicloud-sdk-agentarts':
+        specifier: 3.1.227
+        version: 3.1.227(debug@4.4.3)
       '@huaweicloud/huaweicloud-sdk-core':
-        specifier: 3.1.222
-        version: 3.1.222(debug@4.4.3)
+        specifier: 3.1.227
+        version: 3.1.227(debug@4.4.3)
       '@huaweicloud/huaweicloud-sdk-iam':
-        specifier: 3.1.222
-        version: 3.1.222(debug@4.4.3)
+        specifier: 3.1.226
+        version: 3.1.226(debug@4.4.3)
       '@huaweicloud/huaweicloud-sdk-swr':
-        specifier: 3.1.222
-        version: 3.1.222(debug@4.4.3)
+        specifier: 3.1.224
+        version: 3.1.224(debug@4.4.3)
       '@langchain/core':
         specifier: ^1.4.1
         version: 1.4.2(openai@7.60.0(undici@7.30.2)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0)
@@ -285,18 +288,21 @@ importers:
 
   packages/agentarts-sdk:
     dependencies:
+      '@huaweicloud/huaweicloud-sdk-agentarts':
+        specifier: 3.1.227
+        version: 3.1.227(debug@4.4.3)
       '@huaweicloud/huaweicloud-sdk-agentidentity':
         specifier: workspace:*
         version: link:../huaweicloud-sdk-agentidentity
       '@huaweicloud/huaweicloud-sdk-core':
-        specifier: 3.1.222
-        version: 3.1.222(debug@4.4.3)
+        specifier: 3.1.227
+        version: 3.1.227(debug@4.4.3)
       '@huaweicloud/huaweicloud-sdk-iam':
-        specifier: 3.1.222
-        version: 3.1.222(debug@4.4.3)
+        specifier: 3.1.226
+        version: 3.1.226(debug@4.4.3)
       '@huaweicloud/huaweicloud-sdk-swr':
-        specifier: 3.1.222
-        version: 3.1.222(debug@4.4.3)
+        specifier: 3.1.224
+        version: 3.1.224(debug@4.4.3)
       '@langchain/core':
         specifier: '>=1.0.0'
         version: 1.4.2(openai@7.60.0(undici@7.30.2)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0)
@@ -329,8 +335,8 @@ importers:
   packages/huaweicloud-sdk-agentidentity:
     dependencies:
       '@huaweicloud/huaweicloud-sdk-core':
-        specifier: 3.1.222
-        version: 3.1.222(debug@4.4.3)
+        specifier: 3.1.227
+        version: 3.1.227(debug@4.4.3)
       uuid:
         specifier: ^14.0.0
         version: 14.0.3
@@ -634,14 +640,17 @@ packages:
     peerDependencies:
       hono: ^4 || ^5.0.0-0
 
-  '@huaweicloud/huaweicloud-sdk-core@3.1.222':
-    resolution: {integrity: sha512-TwDzu5WmuQCOfX9RNvnaV4GZCjuCfvimiFGhe9LZpBbckLqAOS27vVst2vS71mfBadOxNcrV0iit934ZKeecSQ==}
+  '@huaweicloud/huaweicloud-sdk-agentarts@3.1.227':
+    resolution: {integrity: sha512-yNkWajesgm8sDQbK354h/iT9gXZjN3aRNDW+g4t8SbSGDxBSsOLZ44hEASqY11sI2DGJKbdW5aLiC1xjNq8y+w==}
 
-  '@huaweicloud/huaweicloud-sdk-iam@3.1.222':
-    resolution: {integrity: sha512-i5IGRksCkuOnKOgqa7GwcyOgFBqOmJ+f4fZKr7Kgc+OIBGp782D3GaYB89uuxEJGd1IVTbSaJ3FybNu5qbCZLg==}
+  '@huaweicloud/huaweicloud-sdk-core@3.1.227':
+    resolution: {integrity: sha512-56Nl1vXGsntaZ+T6cuhqvDqJ9SEDbfL5kKpM+geBimiQRIxu1JECnRDEWpEQ4rMPb0+qjPYNpdPKhpquHzZACg==}
 
-  '@huaweicloud/huaweicloud-sdk-swr@3.1.222':
-    resolution: {integrity: sha512-aAioTxpkKLNUL9olZv6qQrJ/+2L0Vi6U5CG3raPOdPN2AxLeVrAHfBpHTbuyF6lmhgom54l8aZzBKXdcMB9cuw==}
+  '@huaweicloud/huaweicloud-sdk-iam@3.1.226':
+    resolution: {integrity: sha512-STKjwxSXrW/eUgOhZc9v/rk2AOw9brL2KTbwzHhWsfyRKBXD1esm7O5UfMJ3e2aeqT0XNcZYf302KX+W4NFeqw==}
+
+  '@huaweicloud/huaweicloud-sdk-swr@3.1.224':
+    resolution: {integrity: sha512-+l4S+wDnTumjR40dOMAYaEsnzjTsO6HeLaoVdtnrpq/ni10XvLJn946ikmPG2amMwU+ptxVWGPgQFtgsCG8B6w==}
 
   '@jridgewell/sourcemap-codec@1.6.0':
     resolution: {integrity: sha512-T7jf+5zgsZHwNJ4lvQ7/aezbyk0nNX+zJVWpmHA7VYsEx7a7qr5Rg5IbtJFqkgze5Y2sruq1RUY8Q837Od7iFw==}
@@ -2132,7 +2141,14 @@ snapshots:
     dependencies:
       hono: 4.13.19
 
-  '@huaweicloud/huaweicloud-sdk-core@3.1.222(debug@4.4.3)':
+  '@huaweicloud/huaweicloud-sdk-agentarts@3.1.227(debug@4.4.3)':
+    dependencies:
+      '@huaweicloud/huaweicloud-sdk-core': 3.1.227(debug@4.4.3)
+    transitivePeerDependencies:
+      - debug
+      - supports-color
+
+  '@huaweicloud/huaweicloud-sdk-core@3.1.227(debug@4.4.3)':
     dependencies:
       axios: 1.21.1(debug@4.4.3)
       form-data: 4.0.6
@@ -2148,16 +2164,16 @@ snapshots:
       - debug
       - supports-color
 
-  '@huaweicloud/huaweicloud-sdk-iam@3.1.222(debug@4.4.3)':
+  '@huaweicloud/huaweicloud-sdk-iam@3.1.226(debug@4.4.3)':
     dependencies:
-      '@huaweicloud/huaweicloud-sdk-core': 3.1.222(debug@4.4.3)
+      '@huaweicloud/huaweicloud-sdk-core': 3.1.227(debug@4.4.3)
     transitivePeerDependencies:
       - debug
       - supports-color
 
-  '@huaweicloud/huaweicloud-sdk-swr@3.1.222(debug@4.4.3)':
+  '@huaweicloud/huaweicloud-sdk-swr@3.1.224(debug@4.4.3)':
     dependencies:
-      '@huaweicloud/huaweicloud-sdk-core': 3.1.222(debug@4.4.3)
+      '@huaweicloud/huaweicloud-sdk-core': 3.1.227(debug@4.4.3)
     transitivePeerDependencies:
       - debug
       - supports-color

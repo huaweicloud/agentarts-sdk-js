@@ -7,7 +7,7 @@ Gateway CLI 提供命令行工具，用于管理 MCP（Model Context Protocol）
 ## 环境要求
 
 - Node.js 20 及以上
-- 已安装 AgentArts CLI：`pnpm add -g agentarts-sdk`（或 `npm install -g agentarts-sdk`，安装后提供 `agentarts` 命令）
+- 已安装 AgentArts CLI：`pnpm add -g @huaweicloud/agentarts-sdk`（或 `npm install -g @huaweicloud/agentarts-sdk`，安装后提供 `agentarts` 命令）
 
 ## 认证配置
 

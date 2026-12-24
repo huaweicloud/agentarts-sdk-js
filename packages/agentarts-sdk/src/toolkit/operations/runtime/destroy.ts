@@ -2,16 +2,25 @@
  * Destroy agent operation.
  *
  * Ported from `agentarts/toolkit/operations/runtime/destroy.py`.
+ *
+ * The management-plane lookup and deletion go through `ControlPlaneClient` (the
+ * generated `AgentArtsClient`): exact-name `listCoreRuntimes` followed by
+ * `deleteCoreRuntime`.
  */
 
 import { existsSync } from 'node:fs';
 
-import { RuntimeClient } from '../../../sdk/service/index.js';
-import { getControlPlaneEndpoint, getRegion } from '../../../sdk/utils/constant.js';
+import { DeleteCoreRuntimeRequest, ListCoreRuntimesRequest } from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+import { ControlPlaneClient } from '../../../sdk/service/control-plane-client.js';
+import { getRegion } from '../../../sdk/utils/constant.js';
+import { getLogger } from '../../../sdk/utils/logging.js';
 import { console, echoError, echoInfo, echoSuccess } from '../../utils/common.js';
 import { getAgent, getConfigFilePath } from './config.js';
 
 export { console };
+
+const logger = getLogger('toolkit.operations.runtime.destroy');
 
 /** Convert an unknown error to a message string. */
 function errorMessage(error: unknown): string {
@@ -81,16 +90,30 @@ export async function destroyAgent(
     );
 
     const verifySsl = !(options.skipSslVerification ?? false);
-    const controlEndpoint = getControlPlaneEndpoint(actualRegion);
-    const client = new RuntimeClient({ controlEndpoint, verifySsl });
+    const control = await ControlPlaneClient.create({
+      region: actualRegion,
+      ignoreSslVerification: !verifySsl,
+    });
+    const client = control.getClient();
 
-    const result = await client.deleteAgentByName(agentName);
+    const listing = await control.invoke('ListCoreRuntimes', () =>
+      client.listCoreRuntimes(new ListCoreRuntimesRequest().withName(agentName!).withMatchType('EXACT')),
+    );
+    const items: any[] = Array.isArray(listing) ? listing
+      : Array.isArray(listing?.items) ? (listing.items as any[]) : [];
+    const target = items.find((item) => item['name'] === agentName) ?? null;
 
-    if (result) {
+    if (target !== null) {
+      await control.invoke('DeleteCoreRuntime', () =>
+        client.deleteCoreRuntime(
+          new DeleteCoreRuntimeRequest().withRuntimeId(String(target['id'] ?? '')),
+        ),
+      );
       console.print();
       echoSuccess(`Agent '${agentName}' destroyed successfully`);
       return true;
     }
+    logger.warning(`Agent '${agentName}' not found, nothing to delete`);
     echoError(`Failed to destroy agent '${agentName}'`);
     return false;
   } catch (error) {
