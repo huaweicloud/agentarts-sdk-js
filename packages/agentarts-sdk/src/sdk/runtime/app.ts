@@ -32,9 +32,12 @@ import { ExecutionCoordinator, boundedInteger, type ExecutionLimits } from './ex
 import { ProtocolHttpError, makeProtocolRequest, registerProtocolAuthentication, type RuntimeProtocol, type RuntimeHttpProtocol, type ProtocolRegistration } from './protocol.js';
 import {
   ACCESS_TOKEN_HEADER,
+  CHANNEL_ID_HEADER,
   PingStatus,
+  PROJECT_ID_HEADER,
   SESSION_HEADER,
   USER_ID_HEADER,
+  WORKSPACE_ID_HEADER,
   toPingStatus,
 } from './model.js';
 import { getLogger, type Logger } from '../utils/logging.js';
@@ -1125,6 +1128,21 @@ export class AgentArtsRuntimeApp {
     const userId = this._readHeader(headers, USER_ID_HEADER);
     if (userId) {
       AgentArtsRuntimeContext.setUserId(userId);
+    }
+
+    const projectId = this._readHeader(headers, PROJECT_ID_HEADER);
+    if (projectId) {
+      AgentArtsRuntimeContext.setProjectId(projectId);
+    }
+
+    const workspaceId = this._readHeader(headers, WORKSPACE_ID_HEADER);
+    if (workspaceId) {
+      AgentArtsRuntimeContext.setWorkspaceId(workspaceId);
+    }
+
+    const channelId = this._readHeader(headers, CHANNEL_ID_HEADER);
+    if (channelId) {
+      AgentArtsRuntimeContext.setChannelId(channelId);
     }
 
     const requestId = this._readHeader(headers, 'X-Request-Id') ?? randomUUID();

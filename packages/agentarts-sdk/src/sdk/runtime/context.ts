@@ -88,6 +88,30 @@ export class AgentArtsRuntimeContext {
     setValue('user_id', value ?? null);
   }
 
+  static getProjectId(): string | null {
+    return getValue<string>('project_id');
+  }
+
+  static setProjectId(value: string | null | undefined): void {
+    setValue('project_id', value ?? null);
+  }
+
+  static getWorkspaceId(): string | null {
+    return getValue<string>('workspace_id');
+  }
+
+  static setWorkspaceId(value: string | null | undefined): void {
+    setValue('workspace_id', value ?? null);
+  }
+
+  static getChannelId(): string | null {
+    return getValue<string>('channel_id');
+  }
+
+  static setChannelId(value: string | null | undefined): void {
+    setValue('channel_id', value ?? null);
+  }
+
   static getOauth2CallbackUrl(): string | null {
     return getValue<string>('oauth2_callback_url');
   }
@@ -136,6 +160,9 @@ export class AgentArtsRuntimeContext {
     AgentArtsRuntimeContext.setRequestId(null);
     AgentArtsRuntimeContext.setWorkloadAccessToken(null);
     AgentArtsRuntimeContext.setUserId(null);
+    AgentArtsRuntimeContext.setProjectId(null);
+    AgentArtsRuntimeContext.setWorkspaceId(null);
+    AgentArtsRuntimeContext.setChannelId(null);
     AgentArtsRuntimeContext.setOauth2CallbackUrl(null);
     AgentArtsRuntimeContext.setUserToken(null);
     AgentArtsRuntimeContext.setOauth2CustomState(null);

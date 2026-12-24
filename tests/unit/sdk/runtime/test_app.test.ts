@@ -270,6 +270,28 @@ describe('TestBuildContext', () => {
 
     AgentArtsRuntimeContext.clear();
   });
+
+  it('build request context extracts project, workspace and channel headers', () => {
+    const app = new AgentArtsRuntimeApp();
+
+    const mockRequest = {
+      headers: {
+        'x-hw-agentarts-project-id': 'project-123',
+        'x-hw-agentarts-workspace-id': 'workspace-456',
+        'x-hw-agentgateway-user-id': 'user-789',
+        'x-hw-agentarts-channel-id': 'channel-000',
+      } as Record<string, string>,
+    };
+
+    app._buildRequestContext(mockRequest);
+
+    expect(AgentArtsRuntimeContext.getProjectId()).toBe('project-123');
+    expect(AgentArtsRuntimeContext.getWorkspaceId()).toBe('workspace-456');
+    expect(AgentArtsRuntimeContext.getUserId()).toBe('user-789');
+    expect(AgentArtsRuntimeContext.getChannelId()).toBe('channel-000');
+
+    AgentArtsRuntimeContext.clear();
+  });
 });
 
 describe('TestTaskContext', () => {
