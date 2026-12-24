@@ -1,6 +1,6 @@
 {
   "name": "@huaweicloud/agentarts-protocol-managed-chat",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "description": "Managed Chat HTTP and SSE server for AgentArts runtimes",
   "main": "./dist/index.js",

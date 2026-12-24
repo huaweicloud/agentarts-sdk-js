@@ -1,5 +1,16 @@
 # @huaweicloud/agentarts-sdk
 
+## 0.0.14
+
+### Patch Changes
+
+- ac9e8a5: 新增知识库客户端，支持语义检索、分页筛选文档切片和查询切片详情，支持 SDK 与 V11 控制面签名。
+- 4152c7f: 新增运行时上下文的项目/工作区/渠道标识提取：`AgentArtsRuntimeContext` 增加
+  `getProjectId()` / `getWorkspaceId()` / `getChannelId()`（含对应 set 与 clear），
+  `AgentArtsRuntimeApp` 会从 `x-hw-agentarts-project-id`、`x-hw-agentarts-workspace-id`、
+  `x-hw-agentarts-channel-id` 三个网关请求头提取并写入上下文。
+- c3eb2b7: RuntimeClient 和 runtime CLI 新增 A2A 1.0 Agent Card 发现、JSON-RPC、HTTP+JSON 任务与消息调用，以及 AG-UI 1.0 事件流。
+
 ## 0.0.13
 
 ### Patch Changes
