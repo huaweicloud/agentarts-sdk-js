@@ -1,0 +1,53 @@
+# agentarts-dsh bundle layer.
+#
+# One row, two capabilities: AgentArts-backed DSH session persistence (always
+# mounted by this plugin) plus the switchable long-term memory features.
+#
+# Deployment coordinates come from the environment, not from this row:
+#   AGENTARTS_MEMORY_SPACE_ID          (required)
+#   HUAWEICLOUD_SDK_MEMORY_API_KEY     (required for API_KEY auth; also the
+#                                       Bearer key of the memory features)
+#   AGENTARTS_MEMORY_DATA_ENDPOINT     (required; HTTPS origin)
+#   HUAWEICLOUD_SDK_REGION             (IAM auth region)
+#   AGENTARTS_MEMORY_USER_ID           (optional actor_id; must match the writer)
+#   AGENTARTS_MEMORY_RERANK            (optional; 1/true or 0/false)
+#   AGENTARTS_MEMORY_SESSION_ID_PREFIX (optional; default memory-)
+#
+# The memory.* keys below are the behaviour switches and local fallbacks for
+# runs without env exports; the environment wins whenever it is set:
+#
+#   memory.enabled: false     -> no memory tools, no recall, no capture
+#                                 (session persistence keeps running)
+#   memory.tools.enabled      -> huawei_memory_search / huawei_memory_save tools
+#   memory.recall.mode        -> tool (default) | auto | off
+#   memory.capture.enabled    -> transcript push after a session ends
+#
+# You can also flip the single row off in Plugins instead of editing this file.
+- insert:
+    - id: agentarts-dsh
+      name: '@huaweicloud/agentarts-dsh'
+      config:
+        authType: API_KEY
+        memory:
+          enabled: true
+          actorId: ''                # fallback: $AGENTARTS_MEMORY_USER_ID (default dsh-user)
+          assistantId: dsh
+          # Namespace of the cloud Sessions the memory features own. Session
+          # persistence writes under the bare DSH session id, so this prefix
+          # keeps the two message streams apart in one Space. Never empty.
+          sessionIdPrefix: 'memory-'  # fallback: $AGENTARTS_MEMORY_SESSION_ID_PREFIX
+          timeoutMs: 5000
+          rerank: true               # fallback: $AGENTARTS_MEMORY_RERANK
+          recall:
+            mode: tool               # auto | tool | off (default: tool)
+            timeoutMs: 1000          # search deadline in front of the model
+            topK: 5
+            minScore: 0.35
+            maxInjectTokens: 600
+            cacheMs: 60000
+            minQueryChars: 8
+          tools:
+            enabled: true
+          capture:
+            enabled: false
+            maxMessages: 40
