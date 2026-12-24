@@ -213,6 +213,7 @@
     "langgraph"
   ],
   "dependencies": {
+    "@ag-ui/core": "1.0.5",
     "@huaweicloud/huaweicloud-sdk-core": "3.1.222",
     "@huaweicloud/huaweicloud-sdk-iam": "3.1.222",
     "@huaweicloud/huaweicloud-sdk-swr": "3.1.222",
@@ -222,7 +223,8 @@
     "undici": "^7.16.0",
     "uuid": "^14.0.0",
     "ws": "^8.23.0",
-    "yaml": "^2.9.1"
+    "yaml": "^2.9.1",
+    "zod": "4.6.7"
   },
   "optionalDependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2"

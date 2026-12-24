@@ -5,23 +5,63 @@ import * as operations from '../../operations/runtime/index.js';
 import { registerOperationCommands } from '../operation-commands.js';
 import type { OperationCommand, OperationField } from '../operation-commands.js';
 
-const chatContext: OperationField[] = [
+const runtimeContext: OperationField[] = [
   { key: 'runtimeName', flag: 'runtime-name', kind: 'string', required: true },
   { key: 'sessionId', flag: 'session-id', kind: 'string', required: true },
 ];
-const chatOptions: OperationField = {
+const invocationOptions: OperationField = {
   key: 'options',
   flag: 'options',
   kind: 'object',
   required: false,
 };
 const chatTurnFields: OperationField[] = [
-  ...chatContext,
+  ...runtimeContext,
   { key: 'body', flag: 'body', kind: 'object', required: true },
-  chatOptions,
+  invocationOptions,
 ];
 
 export const runtimeCommands: OperationCommand[] = [
+  {
+    name: 'get-a2a-agent-card',
+    method: 'getA2aAgentCard',
+    fields: [...runtimeContext, invocationOptions],
+    destructive: false,
+    session: false,
+    dataEndpoint: true,
+    run: (args, options) =>
+      operations.getA2aAgentCard(args as Parameters<RuntimeClient['getA2aAgentCard']>, options),
+  },
+  {
+    name: 'invoke-a2a',
+    method: 'invokeA2a',
+    fields: [
+      ...runtimeContext,
+      { key: 'request', flag: 'request', kind: 'object', required: true },
+      invocationOptions,
+    ],
+    destructive: false,
+    session: false,
+    dataEndpoint: true,
+    run: (args, options) =>
+      operations.invokeA2a(args as Parameters<RuntimeClient['invokeA2a']>, options),
+  },
+  {
+    name: 'invoke-agui',
+    method: 'invokeAgui',
+    fields: [
+      ...runtimeContext,
+      { key: 'input', flag: 'input', kind: 'object', required: true },
+      invocationOptions,
+    ],
+    destructive: false,
+    session: false,
+    dataEndpoint: true,
+    isErrorResult: (events) =>
+      Array.isArray(events) && events.some((event) => event.type === 'RUN_ERROR'),
+    run: (args, options) =>
+      operations.invokeAgui(args as Parameters<RuntimeClient['invokeAgui']>, options),
+  },
   {
     name: 'invoke-chat',
     method: 'invokeChat',
@@ -61,9 +101,9 @@ export const runtimeCommands: OperationCommand[] = [
     name: 'invoke-chat-interrupt',
     method: 'invokeChatInterrupt',
     fields: [
-      ...chatContext,
+      ...runtimeContext,
       { key: 'body', flag: 'body', kind: 'object', required: false },
-      chatOptions,
+      invocationOptions,
     ],
     destructive: false,
     session: false,
@@ -77,7 +117,7 @@ export const runtimeCommands: OperationCommand[] = [
   {
     name: 'show-chat-history',
     method: 'showChatHistory',
-    fields: [...chatContext, chatOptions],
+    fields: [...runtimeContext, invocationOptions],
     destructive: false,
     session: false,
     dataEndpoint: true,

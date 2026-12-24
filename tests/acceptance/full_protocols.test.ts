@@ -1,3 +1,4 @@
+import { RuntimeClient } from '@huaweicloud/agentarts-sdk/sdk/service';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, rm, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -67,8 +68,15 @@ function testCard(url: string, grpcUrl?: string) {
 }
 function message(id = 'm', extra: Record<string, unknown> = {}) { return { messageId: id, role: 'ROLE_USER', parts: [{ text: 'hello' }], ...extra }; }
 
-it('serves A2A discovery, RPC, REST and AG-UI behind a PREFIX_MATCH gateway', async () => {
-  const { app, url } = await aguiServer(() => {});
+async function prefixGateway() {
+  const { app, url } = await aguiServer((_input, context) => {
+    context.emitText('hello');
+  });
+  const requests: Array<{
+    method?: string;
+    url?: string;
+    headers: import('node:http').IncomingHttpHeaders;
+  }> = [];
   const origin = new URL(url).origin;
   const prefix = '/runtimes/demo/invocations';
   const gateway = createServer((req, res) => {
@@ -76,11 +84,12 @@ it('serves A2A discovery, RPC, REST and AG-UI behind a PREFIX_MATCH gateway', as
       res.writeHead(404).end();
       return;
     }
+    requests.push({ method: req.method, url: req.url, headers: req.headers });
     // Model PREFIX_MATCH by forwarding only the portion after the configured prefix.
     const upstream = proxyRequest(
       origin + req.url.slice(prefix.length),
       { method: req.method, headers: req.headers },
-      response => {
+      (response) => {
         res.writeHead(response.statusCode!, response.headers);
         response.pipe(res);
       },
@@ -90,11 +99,112 @@ it('serves A2A discovery, RPC, REST and AG-UI behind a PREFIX_MATCH gateway', as
   });
   gateway.listen(0, '127.0.0.1');
   await once(gateway, 'listening');
-  cleanup.push(() => new Promise<void>(resolve => {
-    gateway.closeAllConnections();
-    gateway.close(() => resolve());
-  }));
+  cleanup.push(
+    () =>
+      new Promise<void>((resolve) => {
+        gateway.closeAllConnections();
+        gateway.close(() => resolve());
+      }),
+  );
   const publicBase = `http://127.0.0.1:${(gateway.address() as AddressInfo).port}${prefix}`;
+  return { app, publicBase, prefix, origin, requests };
+}
+
+it.each(['JSONRPC', 'HTTP+JSON'] as const)(
+  'RuntimeClient interoperates with the mounted %s and AG-UI services',
+  async (binding) => {
+    const { app, publicBase, prefix, requests } = await prefixGateway();
+    mountA2aHttp(app, {
+      authenticate,
+      agentCard: testCard(publicBase),
+      publicPathPrefix: prefix,
+      execute: () => ({ state: sdk.TaskState.TASK_STATE_INPUT_REQUIRED }),
+    });
+    const client = new RuntimeClient({
+      dataEndpoint: new URL(publicBase).origin,
+      accessToken: 'alice',
+    });
+    const args = ['demo', 'platform-session'] as const;
+    const options = { binding, endpoint: 'blue' };
+    const card = await client.getA2aAgentCard(...args, options);
+    expect(card.supportedInterfaces[0]?.url).toBe(publicBase + '/a2a');
+    const params = {
+      message: { messageId: 'm', role: 'ROLE_USER' as const, parts: [{ text: 'hello' }] },
+    };
+    const sent = await client.invokeA2a(...args, { method: 'SendMessage', params }, options);
+    const id = sent.task!.id;
+    const task = await client.invokeA2a(...args, { method: 'GetTask', params: { id } }, options);
+    expect(task.status.state).toBe('TASK_STATE_INPUT_REQUIRED');
+    const page = await client.invokeA2a(...args, { method: 'ListTasks', params: {} }, options);
+    expect(page.tasks).toContainEqual(expect.objectContaining({ id }));
+    const canceled = await client.invokeA2a(
+      ...args,
+      { method: 'CancelTask', params: { id } },
+      options,
+    );
+    expect(canceled.status.state).toBe('TASK_STATE_CANCELED');
+    const events = await client.invokeA2a(
+      ...args,
+      {
+        method: 'SendStreamingMessage',
+        params: { message: { ...params.message, messageId: 'stream' } },
+      },
+      options,
+    );
+    const updates = [];
+    for await (const event of events) updates.push(event);
+    expect(updates.at(-1)).toMatchObject({
+      statusUpdate: { status: { state: 'TASK_STATE_INPUT_REQUIRED' } },
+    });
+    const run = await client.invokeAgui(
+      ...args,
+      {
+        threadId: 'thread',
+        runId: 'run',
+        tools: [],
+        context: [],
+        messages: [{ id: 'u', role: 'user', content: 'hello' }],
+      },
+      options,
+    );
+    const output = [];
+    for await (const event of run) output.push(event);
+    expect(output).toContainEqual(
+      expect.objectContaining({ type: 'TEXT_MESSAGE_CONTENT', delta: 'hello' }),
+    );
+    expect(output.at(-1)).toMatchObject({ type: 'RUN_FINISHED', threadId: 'thread', runId: 'run' });
+    const routes =
+      binding === 'JSONRPC'
+        ? Array(5).fill('POST /a2a')
+        : [
+            'POST /a2a/rest/message:send',
+            'GET /a2a/rest/tasks/' + id,
+            'GET /a2a/rest/tasks',
+            'POST /a2a/rest/tasks/' + id + ':cancel',
+            'POST /a2a/rest/message:stream',
+          ];
+    expect(requests.map((r) => r.method + ' ' + r.url)).toEqual(
+      ['GET /.well-known/agent-card.json', ...routes, 'POST /ag-ui'].map(
+        (route) => route.replace(' /', ' /runtimes/demo/invocations/') + '?endpoint=blue',
+      ),
+    );
+    const media = binding === 'JSONRPC' ? 'application/json' : 'application/a2a+json';
+    for (const { headers } of requests) {
+      expect(headers.authorization).toBe('Bearer alice');
+      expect(headers['x-hw-agentarts-session-id']).toBe('platform-session');
+    }
+    for (const { headers } of requests.slice(0, -1)) expect(headers['a2a-version']).toBe('1.0');
+    expect(requests.map(({ headers }) => headers.accept)).toEqual([
+      'application/json', media, media, media, media, 'text/event-stream', 'text/event-stream',
+    ]);
+    expect(requests[1]!.headers['content-type']).toBe(media);
+    expect(requests.at(-2)!.headers['content-type']).toBe(media);
+    expect(requests.at(-1)!.headers['content-type']).toBe('application/json');
+  },
+);
+
+it('serves A2A discovery, RPC, REST and AG-UI behind a PREFIX_MATCH gateway', async () => {
+  const { app, publicBase, prefix, origin } = await prefixGateway();
   const rpcPath = '/agent/rpc';
   const restPath = '/agent/rest';
   const agentCard = testCard(publicBase);

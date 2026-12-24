@@ -18,6 +18,56 @@
 
 基于 `@a2a-js/sdk@1.3.0` 和 `@ag-ui/core/client/encoder@1.0.5`。这是具体版本的实现及本地互操作验收，不代表通过官方完整 TCK 或支持后续所有协议版本。A2A 不提供 0.3 兼容绑定。
 
+## 调用已部署的运行时
+
+从 `@huaweicloud/agentarts-sdk/sdk/service` 导入 `RuntimeClient`、`A2aAgentCard`、`A2aRequest`、`A2aSendResult`、`A2aTask`、`A2aStreamEvent`、`RunAgentInput` 和 `AguiEvent`。调用方只提供网关数据面基址、运行时名称、平台会话 ID 和协议对象。SDK 固定生成一层 `/runtimes/{runtimeName}/invocations`，不会向 Card 中声明的远端地址自动转发凭据。
+
+| 客户端调用 | 网关剥离前缀后容器收到的请求 | 返回值 |
+| --- | --- | --- |
+| `getA2aAgentCard` | GET `/.well-known/agent-card.json` | Agent Card |
+| `invokeA2a` 默认 JSONRPC | POST `/a2a` | 解包后的 result 或事件流 |
+| HTTP+JSON 发送消息 | POST `/a2a/rest/message:send` 或 `message:stream` | 任务或消息，流式时返回事件流 |
+| HTTP+JSON 查询、列举 | GET `/a2a/rest/tasks/{id}` 或 `/a2a/rest/tasks` | 任务或分页结果 |
+| HTTP+JSON 取消、订阅 | POST `/a2a/rest/tasks/{id}:cancel` 或 `{id}:subscribe` | 任务或事件流 |
+| `invokeAgui` | POST `/ag-ui` | AG-UI 事件流 |
+
+例如网关接收 `GET /runtimes/demo/invocations/.well-known/agent-card.json`，按 `PREFIX_MATCH` 转发到容器的 `GET /.well-known/agent-card.json`。部署时保留容器默认短路径，并按下文配置 Card 的 `publicPathPrefix`。直接运行容器示例时，需要在前面接入执行上述转发的网关才能运行此客户端。
+
+### 运行客户端示例
+
+[TypeScript 示例](../../../packages/agentarts-sdk/examples/runtime-protocol-client.ts) 包含独立的 A2A 和 AG-UI 调用。先安装仓库依赖，设置 `AGENTARTS_RUNTIME_DATA_ENDPOINT`（如 `https://gateway.example.com`）、`AGENTARTS_RUNTIME_NAME` 和 `AGENTARTS_PROTOCOL_TOKEN`（仅令牌值）。可选的 `AGENTARTS_ENDPOINT_NAME` 选择发布的 Endpoint。以下命令从仓库根目录执行，Node.js 22.18 及以上可直接运行此 TypeScript 文件。
+
+```sh
+pnpm build
+pnpm typecheck
+node packages/agentarts-sdk/examples/runtime-protocol-client.ts a2a
+node packages/agentarts-sdk/examples/runtime-protocol-client.ts rest
+node packages/agentarts-sdk/examples/runtime-protocol-client.ts agui
+```
+
+Bearer 凭据由构造参数 `accessToken` 提供，单次请求可用 `options.bearerToken` 覆盖。IAM 调用使用 `signMode: SignMode.V11_HMAC_SHA256`、`regionId` 和 SDK 凭据配置，不能混用 Bearer。公共选项还包括 `userId`、`endpoint` 和以秒计的 `timeout`。默认 POST 为 900 秒，GET 使用客户端超时。平台会话 ID 写入 `x-hw-agentarts-session-id`，协议里的 `contextId`、`taskId`、`threadId`、`runId` 由应用独立管理。
+
+A2A 使用 `A2A-Version: 1.0`，方法为 `SendMessage`、`SendStreamingMessage`、`GetTask`、`ListTasks`、`CancelTask` 和 `SubscribeToTask`。参数采用 JSON 格式的协议字段。JSON-RPC 的 `id` 省略时自动生成，任务 ID 用 `params.id`。在第四个参数传入 `{ binding: 'HTTP+JSON' }` 可切换传输，路由租户通过 `params.tenant` 指定。AG-UI 使用请求体的 `protocolVersion`，默认值为 `1.0`。仅在调用 `invokeAgui` 时加载 `@ag-ui/core` 的校验模块。
+
+```ts
+const events = await client.invokeA2a(runtime, sessionId, {
+  method: 'SendStreamingMessage',
+  params: { message: { messageId: randomUUID(), role: 'ROLE_USER', parts: [{ text: '你好' }] } },
+});
+for await (const event of events) {
+  if ('statusUpdate' in event) console.log(event.statusUpdate.status.state);
+}
+```
+
+### 错误和关闭
+
+- HTTP 非 2xx 抛出 `APIException`，读取 `statusCode`、`errorCode`。建立响应前超时或网络失败时 `statusCode` 为 0。
+- HTTP 200 中的 JSON-RPC 错误和不合法的事件抛出 `RuntimeProtocolError`。JSON-RPC 错误保留 `code`、`message` 和 `data`。HTTP+JSON 流内错误的 `details` 可从 `data` 读取。AG-UI 开始和完成事件的 `threadId`、`runId` 必须与请求一致。AG-UI 的 `RUN_ERROR`、A2A 的失败状态作为协议事件交付。
+- 流读取失败或缺少结束事件时抛出 `RuntimeStreamError`。A2A 返回直接消息、任务终态或等待输入/授权时，本次事件流结束。AG-UI 以 `RUN_FINISHED` 或 `RUN_ERROR` 结束。
+- `for await` 中的 `break` 或显式 `await events.return(undefined)` 会释放连接，包括尚未开始或正在等待下一帧的情况。若需取消 A2A 任务，调用 `invokeA2a(runtime, sessionId, { method: 'CancelTask', params: { id } })`。
+
+**验证范围**　本地 `tests/acceptance/full_protocols.test.ts` 用剥离前缀的 HTTP 网关连接仓库的 A2A 和 AG-UI 服务，覆盖发现、发送、单任务查询、列表、取消和事件流。可用 `pnpm test:protocol` 复验。真实云网关的 GET/POST 放行、路径与查询参数转发、会话头透传、IAM 鉴权及 SSE 缓冲行为仍待联调。
+
 ## 完整 API 的使用
 
 可运行示例：[protocol_agent/full.ts](../../../examples/protocol_agent/full.ts)，命令见该目录 README。它通过一次 `app.run()` 在 8000 同时提供 AG-UI、A2A Agent Card、JSON-RPC 和 REST，两者共用运行时和本地存储。
