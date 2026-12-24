@@ -9,7 +9,7 @@
  * the tool registry. If DSH widens the real Cordis context, these interfaces
  * widen with the call sites — no deep type coupling.
  *
- * @module agentarts-dsh/types
+ * @module dsh-agentarts-memory/types
  */
 
 /** A teardown callback returned by registrations. */

@@ -57,7 +57,8 @@ export class CredentialProvider {
     this.#fetchMetadata = fetchMetadata;
     this.#now = now;
     if (authType === 'IAM') return;
-    if (authType !== 'API_KEY') throw new Error('Session persistence authType must be API_KEY or IAM');
+    if (authType !== 'API_KEY')
+      throw new Error('Session persistence authType must be API_KEY or IAM');
 
     const key =
       apiKey?.trim() ||
@@ -70,7 +71,8 @@ export class CredentialProvider {
   async getCredentials(signal?: AbortSignal): Promise<Credentials> {
     signal?.throwIfAborted();
     if (this.#apiKeyCredentials) return this.#apiKeyCredentials;
-    if (this.#metadataCredentials && this.#now() < this.#refreshAt) return this.#metadataCredentials;
+    if (this.#metadataCredentials && this.#now() < this.#refreshAt)
+      return this.#metadataCredentials;
 
     // Share the refresh between requests. Cancelling a waiter leaves it running for the others.
     const refresh = (this.#pendingRefresh ??= this.#refreshMetadataCredentials().finally(() => {

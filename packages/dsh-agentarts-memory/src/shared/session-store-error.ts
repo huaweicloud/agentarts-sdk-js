@@ -6,7 +6,8 @@ export type SessionStoreErrorKind =
   | 'conflict'
   | 'duplicate_message'
   | 'missing_fork_prefix'
-  | 'unavailable';
+  | 'unavailable'
+  | 'queue_full';
 
 /** Details of a session store failure. */
 export interface SessionStoreErrorDetails {
@@ -25,8 +26,14 @@ export class SessionStoreError extends Error {
   status?: number;
   /** `Retry-After` header value, when the backend supplied one. */
   retryAfter?: string | null;
+  /** Absolute epoch ms until which a retriable failure should not be re-sent. */
+  retryAt?: number;
 
-  constructor(kind: SessionStoreErrorKind, message: string, { code, status, retryAfter }: SessionStoreErrorDetails = {}) {
+  constructor(
+    kind: SessionStoreErrorKind,
+    message: string,
+    { code, status, retryAfter }: SessionStoreErrorDetails = {},
+  ) {
     super(message);
     this.kind = kind;
     this.code = code;

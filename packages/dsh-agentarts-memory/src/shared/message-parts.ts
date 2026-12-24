@@ -35,6 +35,8 @@ export interface RowHarnessMeta {
   type: string;
   encoding: 'projected' | 'raw';
   visibility: 'dialogue' | 'runtime';
+  /** Marks a tool row whose first part is the extraction copy. */
+  extract?: 'tool-call' | 'tool-result';
 }
 
 /** One message row as accepted by the AgentArts data plane. */
@@ -54,6 +56,58 @@ interface ProjectableMessage {
 }
 
 export const messageId = (offset: number): string => 'hmsg-' + offset;
+
+// The extraction side reads text parts and serializes everything else when a
+// row has none, so every skip_extract=false row must carry a controlled text
+// part. Tool rows get a marked copy as their first part; its format is
+// deterministic, and the read side recomputes exactly this for validation.
+export const EXTRACT_TEXT_LIMIT = 8000;
+const TRUNCATED_SUFFIX = '…[dsh:truncated]';
+const EXTRACT_KINDS: Readonly<Record<string, 'tool-call' | 'tool-result'>> = {
+  'tool/call': 'tool-call',
+  'tool/result': 'tool-result',
+};
+
+const show = (value: unknown): string =>
+  typeof value === 'string' ? value : value === undefined ? '?' : JSON.stringify(value);
+
+interface ToolResultMessage {
+  content?: Array<{ type?: string; text?: unknown }>;
+}
+
+function resultBody(message: ToolResultMessage | undefined): string {
+  const texts = (Array.isArray(message?.content) ? message.content : [])
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text as string);
+  return texts.length ? texts.join('\n') : '(no textual content)';
+}
+
+/**
+ * The deterministic extraction text of one tool row: a marked header (call id
+ * plus tool name, or the related call id) followed by the original arguments
+ * or the result's textual body. NUL-stripped, well-formed, and truncated by
+ * code points with a marker when it exceeds {@link EXTRACT_TEXT_LIMIT}.
+ *
+ * @param payload - the DSH event payload of the row
+ * @param kind - which tool row kind the text is derived for
+ */
+export function deriveExtractText(
+  payload: { data?: any },
+  kind: 'tool-call' | 'tool-result',
+): string {
+  const data = payload?.data ?? {};
+  const header =
+    kind === 'tool-call'
+      ? `[dsh:tool-call id=${show(data.callId)} name=${show(data.name)}]`
+      : `[dsh:tool-result id=${show(data.message?.toolCallId)}]`;
+  const body = kind === 'tool-call' ? show(data.arguments) : resultBody(data.message);
+  const text = (header + '\n' + body).replaceAll('\0', '').toWellFormed();
+  const units = [...text];
+  if (units.length <= EXTRACT_TEXT_LIMIT) return text;
+  return (
+    units.slice(0, EXTRACT_TEXT_LIMIT - [...TRUNCATED_SUFFIX].length).join('') + TRUNCATED_SUFFIX
+  );
+}
 
 /**
  * Whether a string is legal as projected text: well-formed, NUL-free and
@@ -139,7 +193,7 @@ export function resultParts(message: ProjectableMessage): ToolResultPart[] | und
 function dataParts(value: unknown): DataPart[] {
   const serialized = JSON.stringify(value);
   const parts: DataPart[] = [];
-  for (let start = 0; start < serialized.length; ) {
+  for (let start = 0; start < serialized.length;) {
     let end = Math.min(start + CHAR_LIMIT, serialized.length);
     const last = serialized.charCodeAt(end - 1);
     if (end < serialized.length && last >= 0xd800 && last <= 0xdbff) end--;
@@ -161,7 +215,8 @@ export function restoreContent(
   }
   for (const [index, block] of (message.content as Array<Record<string, unknown>>).entries()) {
     const part = parts[index];
-    if (block.type === 'text' && part.type === 'text' && typeof part.text === 'string') block.text = part.text;
+    if (block.type === 'text' && part.type === 'text' && typeof part.text === 'string')
+      block.text = part.text;
     else if (block.type === toolType && part.type === 'tool_call') {
       const { id, name, arguments: args } = part.tool_call;
       Object.assign(block, { id, name, arguments: parseArguments(args) });
@@ -194,6 +249,57 @@ export interface MessageRowOptions {
   projection?: { parts: MessagePart[]; layout: string; rest: unknown };
   role: string;
   dialogue: boolean;
+  /** True only for an ordinary append the instance's whitelist selected. */
+  extractAllowed?: boolean;
+}
+
+/** The DSH event payload surface extraction decisions read. */
+interface ExtractablePayload {
+  type?: string;
+  surfaceOp?: string;
+  data?: { source?: { kind?: string }; interrupted?: boolean; [key: string]: unknown };
+}
+
+/**
+ * Whether a stored row may carry skip_extract=false: it must qualify again
+ * today under the same rules the write side applied. Two row kinds qualify:
+ * dialogue rows (projected, dialogue-visible, every native segment text) and
+ * tool rows whose first part is exactly the recomputed extraction copy.
+ *
+ * @param row - one Message row
+ * @param payload - the decoded DSH event payload of that row
+ */
+export function extractableRow(
+  row: MessageRow & { seq?: number },
+  payload: ExtractablePayload,
+): boolean {
+  const harness = harnessMeta(row);
+  if (harness?.extract !== undefined) {
+    if (
+      (harness.extract !== 'tool-call' && harness.extract !== 'tool-result') ||
+      harness.visibility !== 'runtime' ||
+      row.role !== 'tool' ||
+      payload.type !== (harness.extract === 'tool-call' ? 'tool/call' : 'tool/result')
+    ) {
+      return false;
+    }
+    const copy = row.parts[0];
+    if (copy?.type !== 'text' || typeof copy.text !== 'string') return false;
+    return copy.text === deriveExtractText(payload as { data?: any }, harness.extract);
+  }
+  if (harness?.encoding !== 'projected' || harness?.visibility !== 'dialogue') return false;
+  const parts = row.parts.slice(
+    0,
+    row.parts.findIndex((part) => part.type === 'data'),
+  );
+  return (
+    parts.length > 0 &&
+    parts.every((part) => part.type === 'text') &&
+    parts.some((part) => typeof part.text === 'string' && part.text.trim()) &&
+    payload.surfaceOp === 'append' &&
+    ((payload.type === 'user/message' && payload.data?.source?.kind === 'user') ||
+      (payload.type === 'assistant/message' && !payload.data?.interrupted))
+  );
 }
 
 /** Build one message row, falling back to raw encoding when projection overflows. */
@@ -205,14 +311,37 @@ export function messageRow({
   projection,
   role,
   dialogue,
+  extractAllowed = false,
 }: MessageRowOptions): MessageRow {
-  if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid message position or codec');
-  const projectedParts = projection
+  if (!Number.isSafeInteger(offset) || offset < 0)
+    throw new Error('Invalid message position or codec');
+  const native = projection
     ? [...projection.parts, ...dataParts({ layout: projection.layout, rest: projection.rest })]
     : undefined;
-  const projected = projectedParts !== undefined && projectedParts.length <= PART_LIMIT;
-  const parts: MessagePart[] = projected ? projectedParts : dataParts(payload);
+  const projected = native !== undefined && native.length <= PART_LIMIT;
+  // An append allowed by extract.types may carry a marked extraction copy as
+  // the first part: dialogue rows already own their native text, tool rows
+  // need one so the extraction side never serializes the data parts.
+  const event = payload as { type?: string };
+  const kind =
+    extractAllowed && typeof event.type === 'string' ? EXTRACT_KINDS[event.type] : undefined;
+  const copy =
+    kind !== undefined
+      ? { type: 'text' as const, text: deriveExtractText(payload as { data?: any }, kind) }
+      : undefined;
+  let parts: MessagePart[];
+  if (projected) {
+    parts = copy && native!.length < PART_LIMIT ? [copy, ...native!] : native!;
+  } else {
+    const raw = dataParts(payload);
+    parts = copy && raw.length < PART_LIMIT ? [copy, ...raw] : raw;
+  }
   if (parts.length > PART_LIMIT) throw new Error('Runtime record exceeds message part limit');
+  const marked = kind !== undefined && parts[0] === copy;
+  const visible = role !== 'tool' && projected && dialogue;
+  const drops =
+    marked ||
+    (extractAllowed && visible && projection!.parts.every((part) => part.type === 'text'));
   return {
     id: messageId(offset),
     role,
@@ -221,11 +350,12 @@ export function messageRow({
       harness: {
         codec,
         type,
-        encoding: projected ? 'projected' : 'raw',
-        visibility: role !== 'tool' && projected && dialogue ? 'dialogue' : 'runtime',
+        encoding: projected ? ('projected' as const) : ('raw' as const),
+        visibility: visible ? ('dialogue' as const) : ('runtime' as const),
+        ...(marked && { extract: kind }),
       },
     }),
-    skip_extract: true,
+    skip_extract: !drops,
   };
 }
 
@@ -237,7 +367,9 @@ export function messageRow({
  */
 export function harnessMeta(row: { meta?: unknown }): RowHarnessMeta | undefined {
   const meta = typeof row?.meta === 'string' ? JSON.parse(row.meta) : row?.meta;
-  return meta !== null && typeof meta === 'object' ? (meta as { harness?: RowHarnessMeta }).harness : undefined;
+  return meta !== null && typeof meta === 'object'
+    ? (meta as { harness?: RowHarnessMeta }).harness
+    : undefined;
 }
 
 /**
@@ -294,18 +426,38 @@ export function readMessageRow(row: ReadRowInput, codec: string): ReadRowResult 
   ) {
     throw new Error('Invalid runtime message identity');
   }
+  const extract = metadata.extract;
+  if (extract !== undefined && extract !== 'tool-call' && extract !== 'tool-result') {
+    throw new Error('Invalid runtime message extraction part');
+  }
   const parts = row.parts as MessagePart[];
+  // A marked row opens with its extraction copy: raw rows then start their
+  // data segments at position 1, projected rows keep at least one native
+  // segment before the data tail.
   const position = parts.findIndex((part) => part.type === 'data');
+  const rawAt = extract !== undefined ? 1 : 0;
   if (
     position < 0 ||
-    (metadata.encoding === 'raw' ? position !== 0 : metadata.encoding !== 'projected' || position === 0)
+    (metadata.encoding === 'raw'
+      ? position !== rawAt
+      : metadata.encoding !== 'projected' ||
+        position === 0 ||
+        (extract !== undefined && position === 1))
   ) {
     throw new Error('Invalid runtime message encoding');
   }
+  if (extract !== undefined && (parts[0]?.type !== 'text' || typeof parts[0].text !== 'string')) {
+    throw new Error('Invalid runtime message extraction part');
+  }
+  const first = extract !== undefined ? 1 : 0;
   const raw = parts
     .slice(position)
     .map((part) => {
-      if (part.type !== 'data' || part.data?.kind !== 'custom' || typeof part.data.content !== 'string') {
+      if (
+        part.type !== 'data' ||
+        part.data?.kind !== 'custom' ||
+        typeof part.data.content !== 'string'
+      ) {
         throw new Error('Invalid runtime message data part');
       }
       return part.data.content;
@@ -322,6 +474,6 @@ export function readMessageRow(row: ReadRowInput, codec: string): ReadRowResult 
     seq,
     type: metadata.type,
     payload: data.rest,
-    projection: { layout: data.layout as string, parts: parts.slice(0, position) },
+    projection: { layout: data.layout as string, parts: parts.slice(first, position) },
   };
 }

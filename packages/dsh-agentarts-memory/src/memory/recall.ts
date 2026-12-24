@@ -15,7 +15,7 @@
  * - Every failure degrades to `next()`: memory recall must never be able to
  *   break a conversation.
  *
- * @module agentarts-dsh/memory/recall
+ * @module dsh-agentarts-memory/memory/recall
  */
 
 import { randomUUID } from 'node:crypto';
@@ -77,16 +77,17 @@ export function extractQuery(messages: unknown): string {
     }
     if (!Array.isArray(blocks)) continue;
     for (const block of blocks) {
-      if (block !== null && typeof block === 'object' && (block as { type?: unknown }).type === 'text') {
+      if (
+        block !== null &&
+        typeof block === 'object' &&
+        (block as { type?: unknown }).type === 'text'
+      ) {
         const text = (block as { text?: unknown }).text;
         if (typeof text === 'string') parts.push(text);
       }
     }
   }
-  return parts
-    .join('\n')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return parts.join('\n').replace(/\s+/g, ' ').trim();
 }
 
 /**
@@ -103,8 +104,14 @@ export function renderRecallBlock(
   limits: { maxInjectTokens: number; minScore: number },
 ): RenderedRecall {
   const usable = (Array.isArray(hits) ? hits : [])
-    .filter((hit) => typeof (hit as MemoryHit)?.content === 'string' && (hit as MemoryHit).content !== '')
-    .filter((hit) => (typeof (hit as MemoryHit).score === 'number' ? (hit as MemoryHit).score : 0) >= limits.minScore)
+    .filter(
+      (hit) => typeof (hit as MemoryHit)?.content === 'string' && (hit as MemoryHit).content !== '',
+    )
+    .filter(
+      (hit) =>
+        (typeof (hit as MemoryHit).score === 'number' ? (hit as MemoryHit).score : 0) >=
+        limits.minScore,
+    )
     .sort((a, b) => ((b as MemoryHit).score ?? 0) - ((a as MemoryHit).score ?? 0)) as MemoryHit[];
 
   if (usable.length === 0) return { block: '', included: [] };
@@ -116,7 +123,8 @@ export function renderRecallBlock(
   let used = header.length;
 
   for (const hit of usable) {
-    const type = hit.strategyType === undefined || hit.strategyType === '' ? 'memory' : hit.strategyType;
+    const type =
+      hit.strategyType === undefined || hit.strategyType === '' ? 'memory' : hit.strategyType;
     const line = `- [${(hit.score ?? 0).toFixed(2)}] (${type}) ${hit.content}`;
     if (used + line.length + 1 > budgetChars) break;
     lines.push(line);
@@ -173,7 +181,8 @@ export function applyRecall(
   /** Actor + query → hits cache. Results must never cross user boundaries. */
   const cache = new Map<string, { at: number; hits: MemoryHit[] }>();
 
-  const cacheKey = (actorId: string, query: string) => JSON.stringify([actorId, query.toLowerCase()]);
+  const cacheKey = (actorId: string, query: string) =>
+    JSON.stringify([actorId, query.toLowerCase()]);
 
   const search = async (actorId: string, query: string): Promise<MemoryHit[]> => {
     const key = cacheKey(actorId, query);

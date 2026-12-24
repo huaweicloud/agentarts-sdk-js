@@ -20,7 +20,7 @@
  * signing. Failures become {@link GatewayError} so callers can degrade instead
  * of throwing into the agent loop.
  *
- * @module agentarts-dsh/memory/gateway
+ * @module dsh-agentarts-memory/memory/gateway
  */
 
 import { createHash } from 'node:crypto';
@@ -40,7 +40,8 @@ export interface MemoryHit {
 }
 
 /** Stable error codes of {@link GatewayError}. */
-export type GatewayErrorCode = 'unconfigured' | 'timeout' | 'aborted' | 'http' | 'network' | 'conflict';
+export type GatewayErrorCode =
+  'unconfigured' | 'timeout' | 'aborted' | 'http' | 'network' | 'conflict';
 
 /** Options of a single gateway request. */
 interface RequestOptions {
@@ -82,7 +83,9 @@ export interface PushMessage {
  * @returns stable 64-character cloud session id
  */
 export function actorSessionId(spaceId: string, sessionId: string, actorId: string): string {
-  return createHash('sha256').update(JSON.stringify([spaceId, sessionId, actorId])).digest('hex');
+  return createHash('sha256')
+    .update(JSON.stringify([spaceId, sessionId, actorId]))
+    .digest('hex');
 }
 
 /** Failure of one gateway call. `code` is stable and safe to branch on. */
@@ -117,11 +120,16 @@ const MEMORY_CODEC = 'dsh-memory/v1';
  * @param session - cloud Session payload
  */
 function sessionMeta(session: unknown): Record<string, unknown> | undefined {
-  const meta = session !== null && typeof session === 'object' ? (session as { meta?: unknown }).meta : undefined;
+  const meta =
+    session !== null && typeof session === 'object'
+      ? (session as { meta?: unknown }).meta
+      : undefined;
   if (typeof meta === 'string') {
     try {
       const parsed = JSON.parse(meta);
-      return parsed !== null && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : undefined;
+      return parsed !== null && typeof parsed === 'object'
+        ? (parsed as Record<string, unknown>)
+        : undefined;
     } catch {
       return undefined;
     }
@@ -143,7 +151,9 @@ export function resolveBaseUrl(
 ): string {
   const raw =
     (typeof config.endpoint === 'string' ? config.endpoint.trim() : '') ||
-    (typeof env.AGENTARTS_MEMORY_DATA_ENDPOINT === 'string' ? env.AGENTARTS_MEMORY_DATA_ENDPOINT.trim() : '') ||
+    (typeof env.AGENTARTS_MEMORY_DATA_ENDPOINT === 'string'
+      ? env.AGENTARTS_MEMORY_DATA_ENDPOINT.trim()
+      : '') ||
     `memory.${config.region}.huaweicloud-agentarts.com`;
 
   const withScheme = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
@@ -170,9 +180,11 @@ export interface SearchBodyOptions {
  */
 export function buildSearchBody(options: SearchBodyOptions): Record<string, unknown> {
   const body: Record<string, unknown> = { query: options.query };
-  if (options.strategyType !== undefined && options.strategyType !== '') body.strategy_type = options.strategyType;
+  if (options.strategyType !== undefined && options.strategyType !== '')
+    body.strategy_type = options.strategyType;
   if (options.actorId !== undefined && options.actorId !== '') body.actor_id = options.actorId;
-  if (options.assistantId !== undefined && options.assistantId !== '') body.assistant_id = options.assistantId;
+  if (options.assistantId !== undefined && options.assistantId !== '')
+    body.assistant_id = options.assistantId;
   if (options.topK !== undefined) body.top_k = options.topK;
   if (options.minScore !== undefined) body.min_score = options.minScore;
   body.only_actived = false;
@@ -190,8 +202,11 @@ export function buildSearchBody(options: SearchBodyOptions): Record<string, unkn
 export function normalizeHit(raw: unknown): MemoryHit {
   const holder = raw !== null && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const record =
-    holder.record !== null && typeof holder.record === 'object' ? (holder.record as Record<string, unknown>) : holder;
-  const score = typeof holder.score === 'number' && Number.isFinite(holder.score) ? holder.score : 0;
+    holder.record !== null && typeof holder.record === 'object'
+      ? (holder.record as Record<string, unknown>)
+      : holder;
+  const score =
+    typeof holder.score === 'number' && Number.isFinite(holder.score) ? holder.score : 0;
 
   const recordText = (record as { content?: unknown; text?: unknown }).content;
   const holderText = (holder as { content?: unknown }).content;
@@ -205,8 +220,10 @@ export function normalizeHit(raw: unknown): MemoryHit {
           : '';
 
   const recordId = (record as { id?: unknown }).id;
-  const recordStrategy = (record as { strategy_type?: unknown; strategyType?: unknown }).strategy_type;
-  const recordStrategyCamel = (record as { strategy_type?: unknown; strategyType?: unknown }).strategyType;
+  const recordStrategy = (record as { strategy_type?: unknown; strategyType?: unknown })
+    .strategy_type;
+  const recordStrategyCamel = (record as { strategy_type?: unknown; strategyType?: unknown })
+    .strategyType;
   return {
     id: typeof recordId === 'string' ? recordId : '',
     content: content.replace(/\s+/g, ' ').trim(),
@@ -227,12 +244,16 @@ export function normalizeHit(raw: unknown): MemoryHit {
  * @param payload - parsed response body
  */
 export function normalizeSearchResponse(payload: unknown): MemoryHit[] {
-  const data = payload !== null && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
+  const data =
+    payload !== null && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
   let entries: unknown[] = [];
   if (Array.isArray(data.records)) {
     entries = data.records.map((record) =>
       record !== null && typeof record === 'object'
-        ? { record: (record as Record<string, unknown>).record, score: (record as Record<string, unknown>).score }
+        ? {
+            record: (record as Record<string, unknown>).record,
+            score: (record as Record<string, unknown>).score,
+          }
         : record,
     );
   } else if (Array.isArray(data.results)) {
@@ -290,13 +311,17 @@ export class MemoryGateway {
    */
   async request(method: string, path: string, options: RequestOptions): Promise<any> {
     if (this.apiKey === '') {
-      throw new GatewayError('unconfigured', `environment variable ${this.#config.apiKeyEnv} is empty`);
+      throw new GatewayError(
+        'unconfigured',
+        `environment variable ${this.#config.apiKeyEnv} is empty`,
+      );
     }
 
     const url = `${this.baseUrl}${path}`;
     const timeoutMs = options.timeoutMs ?? this.#config.timeoutMs;
     const timeout = AbortSignal.timeout(timeoutMs);
-    const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
+    const signal =
+      options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
 
     let response: Response;
     try {
@@ -354,7 +379,8 @@ export class MemoryGateway {
   /** The space path prefix every call uses. */
   #spacePath(): string {
     const spaceId = String(this.#config.spaceId ?? '').trim();
-    if (spaceId === '') throw new GatewayError('unconfigured', 'space id is not set (AGENTARTS_MEMORY_SPACE_ID)');
+    if (spaceId === '')
+      throw new GatewayError('unconfigured', 'space id is not set (AGENTARTS_MEMORY_SPACE_ID)');
     return `/v1/core/spaces/${encodeURIComponent(spaceId)}`;
   }
 
@@ -390,9 +416,13 @@ export class MemoryGateway {
    * @param id - cloud memory record id
    */
   async remove(id: string): Promise<void> {
-    await this.request('DELETE', `${this.#spacePath()}/memories/${encodeURIComponent(String(id))}`, {
-      label: 'memory delete',
-    });
+    await this.request(
+      'DELETE',
+      `${this.#spacePath()}/memories/${encodeURIComponent(String(id))}`,
+      {
+        label: 'memory delete',
+      },
+    );
   }
 
   /**
@@ -409,7 +439,11 @@ export class MemoryGateway {
    * @param options - per-batch key and session actor
    * @returns number of messages accepted
    */
-  async pushMessages(sessionId: string, messages: PushMessage[], options: PushMessagesOptions = {}): Promise<number> {
+  async pushMessages(
+    sessionId: string,
+    messages: PushMessage[],
+    options: PushMessagesOptions = {},
+  ): Promise<number> {
     const dshId = String(sessionId ?? '').trim();
     if (dshId === '') throw new GatewayError('http', 'session id must not be empty');
     if (!Array.isArray(messages) || messages.length === 0) return 0;
@@ -431,20 +465,24 @@ export class MemoryGateway {
 
     await this.#ensureSession(space, cloudId, actorId);
 
-    const batch = await this.request('POST', `${space}/sessions/${encodeURIComponent(cloudId)}/messages`, {
-      body: {
-        // `parts`, not `content`: the SDK's TextMessage.toDict shape.
-        messages: messages.map((message) => ({
-          role: message.role === 'assistant' ? 'assistant' : 'user',
-          parts: [{ type: 'text', text: message.content }],
-          ...(actorId === '' ? {} : { actor_id: actorId }),
-          ...(this.#config.assistantId === '' ? {} : { assistant_id: this.#config.assistantId }),
-        })),
-        is_force_extract: true,
-        idempotency_key: options.idempotencyKey ?? cloudId,
+    const batch = await this.request(
+      'POST',
+      `${space}/sessions/${encodeURIComponent(cloudId)}/messages`,
+      {
+        body: {
+          // `parts`, not `content`: the SDK's TextMessage.toDict shape.
+          messages: messages.map((message) => ({
+            role: message.role === 'assistant' ? 'assistant' : 'user',
+            parts: [{ type: 'text', text: message.content }],
+            ...(actorId === '' ? {} : { actor_id: actorId }),
+            ...(this.#config.assistantId === '' ? {} : { assistant_id: this.#config.assistantId }),
+          })),
+          is_force_extract: true,
+          idempotency_key: options.idempotencyKey ?? cloudId,
+        },
+        label: 'memory message push',
       },
-      label: 'memory message push',
-    });
+    );
 
     return Array.isArray((batch as { messages?: unknown })?.messages)
       ? (batch as { messages: unknown[] }).messages.length
@@ -466,20 +504,34 @@ export class MemoryGateway {
    * @param actorId - actor override for a request-scoped Session
    * @returns the cloud Session payload
    */
-  async #ensureSession(space: string, id: string, actorId: string = this.#config.actorId): Promise<unknown> {
-    const body: Record<string, unknown> = { id, meta: { [MEMORY_SESSION_META]: { codec: MEMORY_CODEC } } };
+  async #ensureSession(
+    space: string,
+    id: string,
+    actorId: string = this.#config.actorId,
+  ): Promise<unknown> {
+    const body: Record<string, unknown> = {
+      id,
+      meta: { [MEMORY_SESSION_META]: { codec: MEMORY_CODEC } },
+    };
     if (actorId !== '') body.actor_id = actorId;
     if (this.#config.assistantId !== '') body.assistant_id = this.#config.assistantId;
 
     try {
-      const created = await this.request('POST', `${space}/sessions`, { body, label: 'memory session create' });
+      const created = await this.request('POST', `${space}/sessions`, {
+        body,
+        label: 'memory session create',
+      });
       this.#assertOwner(created, id);
       return created;
     } catch (error) {
       // A session that already exists is the normal case after the first
       // capture; only a genuine failure is worth reporting.
       const message = error instanceof Error ? error.message : String(error);
-      if ((error as { code?: string })?.code !== 'http' || !/exist|conflict|duplicate|409/i.test(message)) throw error;
+      if (
+        (error as { code?: string })?.code !== 'http' ||
+        !/exist|conflict|duplicate|409/i.test(message)
+      )
+        throw error;
     }
 
     // The Session already exists: read it back to find out who owns it.

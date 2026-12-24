@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
 import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
 
-import { Config, apply } from '../../../../packages/agentarts-dsh/src/index.js';
-import { CredentialProvider } from '../../../../packages/agentarts-dsh/src/shared/credential-provider.js';
-import type { SessionJournal } from '../../../../packages/agentarts-dsh/src/persistence/journal.js';
+import { Config, apply } from '../../../../packages/dsh-agentarts-memory/src/index.js';
+import { CredentialProvider } from '../../../../packages/dsh-agentarts-memory/src/shared/credential-provider.js';
+import type { SessionJournal } from '../../../../packages/dsh-agentarts-memory/src/persistence/journal.js';
 
 function metadata(expiresAt: number, token = 'fixture-token') {
   return {
@@ -100,14 +100,20 @@ test('plugin defaults to Bearer and signs IAM requests with the metadata token',
   }
 
   const memory = mock.get(origin);
-  const endpoint = { method: 'GET', path: '/v1/core/spaces/fixture-space/sessions?limit=100&offset=0' };
+  const endpoint = {
+    method: 'GET',
+    path: '/v1/core/spaces/fixture-space/sessions?limit=100&offset=0',
+  };
   const json = { headers: { 'content-type': 'application/json' } };
   let journal: SessionJournal | undefined;
   let persistence: ((header: unknown) => Promise<{ session: { id: string } }>) | undefined;
   const context = {
     plugin(service: any, registeredJournal: SessionJournal) {
       journal = registeredJournal;
-      persistence = service.prototype.create.bind({ journal, openWriter: (_id: string, create: () => unknown) => create() });
+      persistence = service.prototype.create.bind({
+        journal,
+        openWriter: (_id: string, create: () => unknown) => create(),
+      });
     },
   };
 
@@ -116,12 +122,16 @@ test('plugin defaults to Bearer and signs IAM requests with the metadata token',
   memory
     .intercept({ ...endpoint, headers: { authorization: 'Bearer fixture-api-key' } })
     .reply(200, { items: [] }, json);
-  await apply(context as never, Config({ endpoint: 'memory.example', apiKey: 'fixture-api-key' }) as never);
+  await apply(
+    context as never,
+    Config({ endpoint: 'memory.example', apiKey: 'fixture-api-key' }) as never,
+  );
   assert.equal(journal!.storageNamespace, origin + '/v1/core/spaces/fixture-space');
   assert.equal((await journal!.listSessions().next()).done, true);
   mock.assertNoPendingInterceptors();
 
-  mock.get('http://169.254.169.254')
+  mock
+    .get('http://169.254.169.254')
     .intercept({ method: 'GET', path: '/v1/metadata/securitykey' })
     .reply(200, metadata(Date.now() + 300_000), json);
   const iamHeaders = {
@@ -130,11 +140,22 @@ test('plugin defaults to Bearer and signs IAM requests with the metadata token',
     'x-security-token': 'fixture-token',
     'x-sdk-content-sha256': 'UNSIGNED-PAYLOAD',
   };
-  const header = { id: 'fixture-session', version: SESSION_FORMAT_VERSION, createdAt: Date.now(), isSeeded: false };
+  const header = {
+    id: 'fixture-session',
+    version: SESSION_FORMAT_VERSION,
+    createdAt: Date.now(),
+    isSeeded: false,
+  };
   const session = {
     id: header.id,
     meta: {
-      harness: { format: 'dsh/v1', header, inherited_event_count: 0, initial_event_count: 0, storage: 'messages/v1' },
+      harness: {
+        format: 'dsh/v1',
+        header,
+        inherited_event_count: 0,
+        initial_event_count: 0,
+        storage: 'messages/v1',
+      },
     },
   };
   memory.intercept({ ...endpoint, headers: iamHeaders }).reply(200, { items: [] }, json);
@@ -149,7 +170,11 @@ test('plugin defaults to Bearer and signs IAM requests with the metadata token',
   process.env.AGENTARTS_MEMORY_DATA_ENDPOINT = origin;
   await apply(
     context as never,
-    Config({ endpoint: 'https://unused.example', authType: 'IAM', apiKey: 'fixture-api-key' }) as never,
+    Config({
+      endpoint: 'https://unused.example',
+      authType: 'IAM',
+      apiKey: 'fixture-api-key',
+    }) as never,
   );
   assert.equal((await journal!.listSessions().next()).done, true);
   assert.equal((await persistence!(header)).session.id, session.id);

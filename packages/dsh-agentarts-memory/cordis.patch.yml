@@ -1,7 +1,8 @@
-# agentarts-dsh bundle layer.
+# dsh-agentarts-memory bundle layer.
 #
-# One row, two capabilities: AgentArts-backed DSH session persistence (always
-# mounted by this plugin) plus the switchable long-term memory features.
+# One row, three capabilities: AgentArts-backed DSH session persistence (always
+# mounted by this plugin), session-log memory extraction (extract.*) and the
+# switchable long-term memory features (memory.*).
 #
 # Deployment coordinates come from the environment, not from this row:
 #   AGENTARTS_MEMORY_SPACE_ID          (required)
@@ -13,28 +14,45 @@
 #   AGENTARTS_MEMORY_RERANK            (optional; 1/true or 0/false)
 #   AGENTARTS_MEMORY_SESSION_ID_PREFIX (optional; default memory-)
 #
+# Extraction is configured by the extract.* keys below, or by the environment:
+#   DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED   (true/false/1/0; wins over the row)
+#   DSH_AGENTARTS_MEMORY_EXTRACT_TYPES     (comma list of user/message,
+#       assistant/message, tool/call, tool/result; wins over the row)
+#
+# Extraction rides the session log itself: eligible rows are written with
+# skip_extract=false and the platform extracts memories from that one stream.
+# The conversation is uploaded once — there is no separate capture push and no
+# separate extraction session namespace.
+#
 # The memory.* keys below are the behaviour switches and local fallbacks for
 # runs without env exports; the environment wins whenever it is set:
 #
-#   memory.enabled: false     -> no memory tools, no recall, no capture
+#   memory.enabled: false     -> no memory tools, no recall
 #                                 (session persistence keeps running)
 #   memory.tools.enabled      -> huawei_memory_search / huawei_memory_save tools
 #   memory.recall.mode        -> tool (default) | auto | off
-#   memory.capture.enabled    -> transcript push after a session ends
 #
 # You can also flip the single row off in Plugins instead of editing this file.
 - insert:
-    - id: agentarts-dsh
-      name: '@huaweicloud/agentarts-dsh'
+    - id: dsh-agentarts-memory
+      name: '@huaweicloud/dsh-agentarts-memory'
       config:
         authType: API_KEY
+        extract:
+          enabled: false               # false: every row keeps skip_extract
+          # types:                     # unset: all four event types;
+          #  - user/message            # []: skip everything; unknown types
+          #  - assistant/message       #     fail startup
+          #  - tool/call
+          #  - tool/result
         memory:
           enabled: true
           actorId: ''                # fallback: $AGENTARTS_MEMORY_USER_ID (default dsh-user)
           assistantId: dsh
-          # Namespace of the cloud Sessions the memory features own. Session
-          # persistence writes under the bare DSH session id, so this prefix
-          # keeps the two message streams apart in one Space. Never empty.
+          # Namespace of the cloud Sessions the huawei_memory_save tool owns.
+          # Session persistence (and extraction) use the bare DSH session id;
+          # this prefix keeps the save tool's short-term memory writes apart.
+          # Never empty.
           sessionIdPrefix: 'memory-'  # fallback: $AGENTARTS_MEMORY_SESSION_ID_PREFIX
           timeoutMs: 5000
           rerank: true               # fallback: $AGENTARTS_MEMORY_RERANK
@@ -48,6 +66,3 @@
             minQueryChars: 8
           tools:
             enabled: true
-          capture:
-            enabled: false
-            maxMessages: 40

@@ -1,8 +1,8 @@
 {
-  "name": "@huaweicloud/agentarts-dsh",
+  "name": "@huaweicloud/dsh-agentarts-memory",
   "version": "0.1.0",
   "type": "module",
-  "description": "DeepSeek Harness adapter for AgentArts: session persistence plus switchable long-term memory, one Cordis plugin.",
+  "description": "DeepSeek Harness adapter for AgentArts: session persistence, session-log memory extraction and long-term memory recall, one Cordis plugin.",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {

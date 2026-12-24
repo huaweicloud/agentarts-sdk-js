@@ -21,7 +21,7 @@ import {
   resolveSessionIdPrefix,
   STRATEGY_TYPES,
   type RawMemoryConfig,
-} from '../../../../packages/agentarts-dsh/src/memory/memory-config.js';
+} from '../../../../packages/dsh-agentarts-memory/src/memory/memory-config.js';
 
 const wrong = (value: unknown): RawMemoryConfig => value as RawMemoryConfig;
 
@@ -48,8 +48,6 @@ test('resolveConfig fills every default', () => {
     },
   );
   assert.equal(config.tools.enabled, true);
-  // Capture is deliberately opt-in.
-  assert.equal(config.capture.enabled, false);
   // The cloud Session namespace never defaults to the bare DSH session id:
   // the runtime session store owns that one.
   assert.equal(config.sessionIdPrefix, DEFAULT_SESSION_ID_PREFIX);
@@ -63,7 +61,10 @@ test('the session namespace prefix keeps the runtime session store out', () => {
   assert.equal(resolveSessionIdPrefix({ sessionIdPrefix: 'dsh-mem-' }, {}), 'dsh-mem-');
   assert.equal(resolveSessionIdPrefix({}, { [ENV_SESSION_ID_PREFIX]: 'env-' }), 'env-');
   // The environment wins over the patch row.
-  assert.equal(resolveSessionIdPrefix({ sessionIdPrefix: 'row-' }, { [ENV_SESSION_ID_PREFIX]: 'env-' }), 'env-');
+  assert.equal(
+    resolveSessionIdPrefix({ sessionIdPrefix: 'row-' }, { [ENV_SESSION_ID_PREFIX]: 'env-' }),
+    'env-',
+  );
   // An empty prefix would put both streams in one namespace: fall back.
   assert.equal(resolveSessionIdPrefix({ sessionIdPrefix: '' }, {}), 'memory-');
   assert.equal(resolveSessionIdPrefix({ sessionIdPrefix: '   ' }, {}), 'memory-');
@@ -84,7 +85,8 @@ test('the complete cloud session id stays inside the AgentArts limits', () => {
   // 28 + 36 = 64: the last legal prefix for a 36-character DSH session id.
   assert.equal(cloudSessionId('p'.repeat(28), sessionId).length, 64);
   assert.throws(() => cloudSessionId('p'.repeat(29), sessionId), {
-    message: /is 65 characters; AgentArts allows at most 64\. .*at most 28 characters \(configured: 29\)/,
+    message:
+      /is 65 characters; AgentArts allows at most 64\. .*at most 28 characters \(configured: 29\)/,
   });
   // A prefix that fits a short session id can still be too long for a longer one.
   assert.throws(() => cloudSessionId('memory-', 'a'.repeat(58)), {
@@ -92,7 +94,10 @@ test('the complete cloud session id stays inside the AgentArts limits', () => {
   });
   assert.throws(() => cloudSessionId('memory-', 'a'.repeat(70)), /alone exceeds 64 characters/);
   assert.throws(() => cloudSessionId('memory/', sessionId), /characters outside \[A-Za-z0-9\._-\]/);
-  assert.throws(() => cloudSessionId('memory-', 'session/1'), /characters outside \[A-Za-z0-9\._-\]/);
+  assert.throws(
+    () => cloudSessionId('memory-', 'session/1'),
+    /characters outside \[A-Za-z0-9\._-\]/,
+  );
   assert.throws(() => cloudSessionId('', sessionId), /must not be empty/);
 });
 
@@ -157,7 +162,12 @@ test('the environment wins over the patch row (hosted deployment contract)', () 
 
 test('the patch row is the fallback when the environment is empty', () => {
   const config = resolveConfig(
-    { spaceId: 'row-space', region: 'row-region', actorId: 'row-user', endpoint: 'https://row.example' },
+    {
+      spaceId: 'row-space',
+      region: 'row-region',
+      actorId: 'row-user',
+      endpoint: 'https://row.example',
+    },
     {},
   );
   assert.equal(config.spaceId, 'row-space');
@@ -167,8 +177,17 @@ test('the patch row is the fallback when the environment is empty', () => {
 });
 
 test('resolveRegion follows the SDK chain and keeps the row as fallback', () => {
-  assert.equal(resolveRegion({ region: 'row' }, { [ENV_REGION]: 'a', [ENV_REGION_ALT]: 'b', [ENV_REGION_OS]: 'c' }), 'a');
-  assert.equal(resolveRegion({ region: 'row' }, { [ENV_REGION_ALT]: 'b', [ENV_REGION_OS]: 'c' }), 'b');
+  assert.equal(
+    resolveRegion(
+      { region: 'row' },
+      { [ENV_REGION]: 'a', [ENV_REGION_ALT]: 'b', [ENV_REGION_OS]: 'c' },
+    ),
+    'a',
+  );
+  assert.equal(
+    resolveRegion({ region: 'row' }, { [ENV_REGION_ALT]: 'b', [ENV_REGION_OS]: 'c' }),
+    'b',
+  );
   assert.equal(resolveRegion({ region: 'row' }, { [ENV_REGION_OS]: 'c' }), 'c');
   assert.equal(resolveRegion({ region: 'row' }, {}), 'row');
   assert.equal(resolveRegion(undefined, {}), 'cn-southwest-2');
@@ -191,7 +210,6 @@ test('resolveConfig keeps explicit switches and clamps numbers', () => {
       spaceId: '  sp-123  ',
       recall: { enabled: false, topK: 999, minScore: 9, cacheMs: -1, timeoutMs: 1 },
       tools: { enabled: false },
-      capture: { enabled: true, maxMessages: 0 },
     },
     {},
   );
@@ -203,24 +221,30 @@ test('resolveConfig keeps explicit switches and clamps numbers', () => {
   assert.equal(config.recall.cacheMs, 0);
   assert.equal(config.recall.timeoutMs, 100);
   assert.equal(config.tools.enabled, false);
-  assert.equal(config.capture.enabled, true);
-  assert.equal(config.capture.maxMessages, 1);
 });
 
 test('resolveConfig ignores wrong types instead of throwing', () => {
-  const config = resolveConfig(wrong({ enabled: 'yes', timeoutMs: 'soon', recall: { topK: 'many' }, capture: 7 }), {});
+  const config = resolveConfig(
+    wrong({ enabled: 'yes', timeoutMs: 'soon', recall: { topK: 'many' } }),
+    {},
+  );
   assert.equal(config.enabled, true);
   assert.equal(config.timeoutMs, 5000);
   assert.equal(config.recall.topK, 5);
-  assert.equal(config.capture.enabled, false);
 });
 
 test('checkReady reports the first missing piece', () => {
   const env = { HUAWEICLOUD_SDK_MEMORY_API_KEY: 'k' };
   assert.deepEqual(checkReady(resolveConfig({ spaceId: 'sp-1' }, env), env), { ok: true });
   assert.equal(checkReady(resolveConfig({ enabled: false, spaceId: 'sp-1' }, env), env).ok, false);
-  assert.match((checkReady(resolveConfig({}, env), env) as { reason: string }).reason, /AGENTARTS_MEMORY_SPACE_ID/);
-  assert.match((checkReady(resolveConfig({ spaceId: 'sp-1' }, {}), {}) as { reason: string }).reason, /HUAWEICLOUD_SDK_MEMORY_API_KEY/);
+  assert.match(
+    (checkReady(resolveConfig({}, env), env) as { reason: string }).reason,
+    /AGENTARTS_MEMORY_SPACE_ID/,
+  );
+  assert.match(
+    (checkReady(resolveConfig({ spaceId: 'sp-1' }, {}), {}) as { reason: string }).reason,
+    /HUAWEICLOUD_SDK_MEMORY_API_KEY/,
+  );
 });
 
 test('checkReady honours a renamed apiKeyEnv', () => {
@@ -229,24 +253,30 @@ test('checkReady honours a renamed apiKeyEnv', () => {
   assert.equal(checkReady(config, { HUAWEICLOUD_SDK_MEMORY_API_KEY: 'v' }).ok, false);
 });
 
-test('describeSwitches lists all four switches', () => {
+test('describeSwitches lists the switches', () => {
   const text = describeSwitches(resolveConfig({ recall: { enabled: false } }, {}));
   assert.match(text, /plugin on/);
   assert.match(text, /tools on/);
   assert.match(text, /recall off/);
-  assert.match(text, /capture off/);
+  assert.doesNotMatch(text, /capture/);
   assert.match(describeSwitches(resolveConfig({ recall: { mode: 'tool' } }, {})), /recall tool/);
   assert.match(describeSwitches(resolveConfig({ recall: { mode: 'off' } }, {})), /recall off/);
 });
 
 test('strategy types match the backend vocabulary', () => {
-  assert.deepEqual(STRATEGY_TYPES, ['semantic', 'episodic', 'user_preference', 'summary', 'procedural']);
+  assert.deepEqual(STRATEGY_TYPES, [
+    'semantic',
+    'episodic',
+    'user_preference',
+    'summary',
+    'procedural',
+  ]);
 });
 
 test('no absolute machine path is baked into the sources', async () => {
   // The resolver may legitimately *find* a path on this machine; what must not
   // ship is a personal absolute path written into the code.
-  const root = new URL('../../../../packages/agentarts-dsh/src/', import.meta.url);
+  const root = new URL('../../../../packages/dsh-agentarts-memory/src/', import.meta.url);
   const files: URL[] = [];
   const walk = async (directory: URL): Promise<void> => {
     for (const entry of await readdir(directory, { withFileTypes: true })) {

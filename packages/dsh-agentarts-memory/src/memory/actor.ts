@@ -5,7 +5,7 @@
  * A null result means a subagent's ancestry is broken: callers must fail closed
  * rather than silently using another user's or the shared default actor.
  *
- * @module agentarts-dsh/memory/actor
+ * @module dsh-agentarts-memory/memory/actor
  */
 
 import type { CordisContext } from '../types.js';
@@ -22,7 +22,9 @@ export function createActorResolver(ctx: CordisContext): ActorResolver {
   return (session: unknown): string | null | undefined => {
     const managed = typeof ctx.get === 'function' ? ctx.get('agentartsMemoryActor') : undefined;
     if (managed === undefined) return undefined;
-    const actorId = (managed as { forSession(session: unknown): string | null | undefined }).forSession(session);
+    const actorId = (
+      managed as { forSession(session: unknown): string | null | undefined }
+    ).forSession(session);
     if (actorId === null || actorId === undefined) return actorId;
     return typeof actorId === 'string' && actorId.trim() !== '' ? actorId.trim() : undefined;
   };
@@ -35,6 +37,9 @@ export function createActorResolver(ctx: CordisContext): ActorResolver {
  * @param config - resolved memory configuration
  * @returns the actor id, or null when the session has no usable actor
  */
-export function effectiveActorId(override: string | null | undefined, config: ResolvedMemoryConfig): string | null {
-  return override === null ? null : override ?? config.actorId;
+export function effectiveActorId(
+  override: string | null | undefined,
+  config: ResolvedMemoryConfig,
+): string | null {
+  return override === null ? null : (override ?? config.actorId);
 }

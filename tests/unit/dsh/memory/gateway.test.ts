@@ -15,10 +15,14 @@ import {
   normalizeHit,
   normalizeSearchResponse,
   resolveBaseUrl,
-} from '../../../../packages/agentarts-dsh/src/memory/gateway.js';
-import { resolveConfig } from '../../../../packages/agentarts-dsh/src/memory/memory-config.js';
+} from '../../../../packages/dsh-agentarts-memory/src/memory/gateway.js';
+import { resolveConfig } from '../../../../packages/dsh-agentarts-memory/src/memory/memory-config.js';
 
-const RECORD = { id: 'mem-1', content: '用户偏好 TypeScript 做新项目', strategy_type: 'user_preference' };
+const RECORD = {
+  id: 'mem-1',
+  content: '用户偏好 TypeScript 做新项目',
+  strategy_type: 'user_preference',
+};
 
 /** One request recorded by the stub server. */
 interface RecordedRequest {
@@ -34,7 +38,14 @@ interface RecordedRequest {
  *
  * @param options - status, body, delay and extra headers of every response
  */
-async function startStub(options: { status?: number; body?: unknown; delayMs?: number; headers?: Record<string, string> } = {}) {
+async function startStub(
+  options: {
+    status?: number;
+    body?: unknown;
+    delayMs?: number;
+    headers?: Record<string, string>;
+  } = {},
+) {
   const requests: RecordedRequest[] = [];
   const status = options.status ?? 200;
   const body = options.body ?? { records: [{ record: RECORD, score: 0.91 }] };
@@ -53,7 +64,10 @@ async function startStub(options: { status?: number; body?: unknown; delayMs?: n
         body: raw === '' ? undefined : JSON.parse(raw),
       });
       const send = () => {
-        response.writeHead(status, { 'content-type': 'application/json', ...(options.headers ?? {}) });
+        response.writeHead(status, {
+          'content-type': 'application/json',
+          ...(options.headers ?? {}),
+        });
         response.end(status === 204 ? undefined : JSON.stringify(body));
       };
       if (options.delayMs !== undefined) setTimeout(send, options.delayMs);
@@ -72,21 +86,37 @@ async function startStub(options: { status?: number; body?: unknown; delayMs?: n
 
 // Empty config env keeps a developer's exported AGENTARTS_MEMORY_* out of the
 // assertions; the gateway env below carries only the API key.
-const gatewayFor = (url: string, overrides: Record<string, unknown> = {}, env: Record<string, string> = { STUB_KEY: 'stub-key' }) =>
+const gatewayFor = (
+  url: string,
+  overrides: Record<string, unknown> = {},
+  env: Record<string, string> = { STUB_KEY: 'stub-key' },
+) =>
   new MemoryGateway(
     resolveConfig({ spaceId: 'space-1', apiKeyEnv: 'STUB_KEY', endpoint: url, ...overrides }, {}),
     env,
   );
 
 test('resolveBaseUrl prefers the config, then the environment, then the region default', () => {
-  assert.equal(resolveBaseUrl({ endpoint: 'https://a.example', region: 'r' }, {}), 'https://a.example');
   assert.equal(
-    resolveBaseUrl({ endpoint: '', region: 'r' }, { AGENTARTS_MEMORY_DATA_ENDPOINT: 'https://b.example/' }),
+    resolveBaseUrl({ endpoint: 'https://a.example', region: 'r' }, {}),
+    'https://a.example',
+  );
+  assert.equal(
+    resolveBaseUrl(
+      { endpoint: '', region: 'r' },
+      { AGENTARTS_MEMORY_DATA_ENDPOINT: 'https://b.example/' },
+    ),
     'https://b.example',
   );
-  assert.equal(resolveBaseUrl({ endpoint: '', region: 'cn-southwest-2' }, {}), 'https://memory.cn-southwest-2.huaweicloud-agentarts.com');
+  assert.equal(
+    resolveBaseUrl({ endpoint: '', region: 'cn-southwest-2' }, {}),
+    'https://memory.cn-southwest-2.huaweicloud-agentarts.com',
+  );
   // A bare host gains a scheme, like the SDK does.
-  assert.equal(resolveBaseUrl({ endpoint: 'memory.example.com', region: 'r' }, {}), 'https://memory.example.com');
+  assert.equal(
+    resolveBaseUrl({ endpoint: 'memory.example.com', region: 'r' }, {}),
+    'https://memory.example.com',
+  );
 });
 
 test('buildSearchBody matches the SDK filter shape', () => {
@@ -111,7 +141,13 @@ test('buildSearchBody matches the SDK filter shape', () => {
 });
 
 test('buildSearchBody omits empty optional fields', () => {
-  const body = buildSearchBody({ query: 'q', topK: 5, minScore: 0.4, actorId: '', assistantId: '' });
+  const body = buildSearchBody({
+    query: 'q',
+    topK: 5,
+    minScore: 0.4,
+    actorId: '',
+    assistantId: '',
+  });
   assert.ok(!('actor_id' in body));
   assert.ok(!('assistant_id' in body));
   assert.ok(!('strategy_type' in body));
@@ -135,7 +171,12 @@ test('normalizeHit also reads a flat record', () => {
 
 test('normalizeHit never throws on junk', () => {
   assert.deepEqual(normalizeHit(undefined), { id: '', content: '', score: 0, strategyType: '' });
-  assert.deepEqual(normalizeHit({ record: 'text' }), { id: '', content: '', score: 0, strategyType: '' });
+  assert.deepEqual(normalizeHit({ record: 'text' }), {
+    id: '',
+    content: '',
+    score: 0,
+    strategyType: '',
+  });
 });
 
 test('normalizeSearchResponse accepts records and results envelopes', () => {
@@ -144,7 +185,10 @@ test('normalizeSearchResponse accepts records and results envelopes', () => {
   assert.equal(normalizeSearchResponse({}).length, 0);
   assert.equal(normalizeSearchResponse(undefined).length, 0);
   // Entries without text are dropped rather than surfaced as empty memories.
-  assert.equal(normalizeSearchResponse({ results: [{ record: { id: 'x' }, score: 0.9 }] }).length, 0);
+  assert.equal(
+    normalizeSearchResponse({ results: [{ record: { id: 'x' }, score: 0.9 }] }).length,
+    0,
+  );
 });
 
 test('AGENTARTS_MEMORY_RERANK=0 turns reranking off in the search body', async () => {
@@ -220,10 +264,16 @@ test('pushMessages creates the session then posts parts-shaped messages', async 
     assert.equal(push.body.is_force_extract, true);
     assert.equal(push.body.idempotency_key, 'memory-session-1');
     assert.deepEqual(push.body.messages[0], {
-      role: 'user', parts: [{ type: 'text', text: 'hi' }], actor_id: 'dsh-user', assistant_id: 'dsh',
+      role: 'user',
+      parts: [{ type: 'text', text: 'hi' }],
+      actor_id: 'dsh-user',
+      assistant_id: 'dsh',
     });
     assert.deepEqual(push.body.messages[1], {
-      role: 'assistant', parts: [{ type: 'text', text: 'hello' }], actor_id: 'dsh-user', assistant_id: 'dsh',
+      role: 'assistant',
+      parts: [{ type: 'text', text: 'hello' }],
+      actor_id: 'dsh-user',
+      assistant_id: 'dsh',
     });
   } finally {
     await stub.close();
@@ -251,7 +301,10 @@ test('a configured prefix moves the cloud session into another namespace', async
     await gatewayFor(stub.url, { sessionIdPrefix: 'dsh-mem-' }).pushMessages('session-1', [
       { role: 'user', content: 'hi' },
     ]);
-    assert.equal(stub.requests[1]!.url, '/v1/core/spaces/space-1/sessions/dsh-mem-session-1/messages');
+    assert.equal(
+      stub.requests[1]!.url,
+      '/v1/core/spaces/space-1/sessions/dsh-mem-session-1/messages',
+    );
   } finally {
     await stub.close();
   }
@@ -263,7 +316,9 @@ test('long DSH session ids produce valid cloud ids for global and request actors
     const gateway = gatewayFor(stub.url);
     const sessionId = 'a'.repeat(64);
     await gateway.pushMessages(sessionId, [{ role: 'user', content: 'global actor' }]);
-    await gateway.pushMessages(sessionId, [{ role: 'user', content: 'request actor' }], { actorId: 'user-a' });
+    await gateway.pushMessages(sessionId, [{ role: 'user', content: 'request actor' }], {
+      actorId: 'user-a',
+    });
 
     const globalCreate = stub.requests[0]!;
     const globalPush = stub.requests[1]!;
@@ -305,7 +360,10 @@ test('pushMessages refuses a session the runtime session store owns', async () =
         return;
       }
       if (request.method === 'GET') {
-        send(200, { id: 'session-1', meta: { harness: { storage: 'messages/v1', format: 'dsh/v1' } } });
+        send(200, {
+          id: 'session-1',
+          meta: { harness: { storage: 'messages/v1', format: 'dsh/v1' } },
+        });
         return;
       }
       send(200, { messages: [{ id: 'a' }] });
@@ -333,24 +391,33 @@ test('pushMessages refuses a session the runtime session store owns', async () =
 });
 
 test('pushMessages tolerates an already-existing session and skips empty input', async () => {
-  const stub = await startStub({ status: 409, body: { error_code: 'CONFLICT', error_msg: 'session already exists' } });
+  const stub = await startStub({
+    status: 409,
+    body: { error_code: 'CONFLICT', error_msg: 'session already exists' },
+  });
   try {
     const gateway = gatewayFor(stub.url);
     assert.equal(await gateway.pushMessages('s', []), 0);
     // Create fails with a conflict; the message push then hits the same 409 body
     // shape and must surface as a GatewayError rather than hang or retry.
-    await assert.rejects(gateway.pushMessages('s', [{ role: 'user', content: 'x' }]), (error: unknown) => {
-      assert.ok(error instanceof GatewayError);
-      assert.equal(error.code, 'http');
-      return true;
-    });
+    await assert.rejects(
+      gateway.pushMessages('s', [{ role: 'user', content: 'x' }]),
+      (error: unknown) => {
+        assert.ok(error instanceof GatewayError);
+        assert.equal(error.code, 'http');
+        return true;
+      },
+    );
   } finally {
     await stub.close();
   }
 });
 
 test('an HTTP error surfaces the backend error_code', async () => {
-  const stub = await startStub({ status: 400, body: { error_code: 'AgentArts.01020001', error_msg: 'Invalid UUID string' } });
+  const stub = await startStub({
+    status: 400,
+    body: { error_code: 'AgentArts.01020001', error_msg: 'Invalid UUID string' },
+  });
   try {
     await assert.rejects(gatewayFor(stub.url).search('q'), (error: unknown) => {
       assert.ok(error instanceof GatewayError);
@@ -367,11 +434,14 @@ test('an HTTP error surfaces the backend error_code', async () => {
 test('a slow search hits the short recall deadline, not the write deadline', async () => {
   const stub = await startStub({ delayMs: 300 });
   try {
-    await assert.rejects(gatewayFor(stub.url, { recall: { timeoutMs: 100 } }).search('q'), (error: unknown) => {
-      assert.equal((error as GatewayError).code, 'timeout');
-      assert.match((error as Error).message, /exceeded 100ms/);
-      return true;
-    });
+    await assert.rejects(
+      gatewayFor(stub.url, { recall: { timeoutMs: 100 } }).search('q'),
+      (error: unknown) => {
+        assert.equal((error as GatewayError).code, 'timeout');
+        assert.match((error as Error).message, /exceeded 100ms/);
+        return true;
+      },
+    );
     // Same config, but a write uses timeoutMs (5000 by default) and completes.
     const accepted = await gatewayFor(stub.url, { recall: { timeoutMs: 100 } }).pushMessages(
       'session-1',
@@ -379,7 +449,9 @@ test('a slow search hits the short recall deadline, not the write deadline', asy
     );
     assert.equal(accepted, 1);
     // An explicit search can override the short recall deadline.
-    const hits = await gatewayFor(stub.url, { recall: { timeoutMs: 100 } }).search('q', { timeoutMs: 5000 });
+    const hits = await gatewayFor(stub.url, { recall: { timeoutMs: 100 } }).search('q', {
+      timeoutMs: 5000,
+    });
     assert.equal(hits.length, 1);
   } finally {
     await stub.close();
@@ -390,7 +462,9 @@ test('a caller abort wins over the deadline', async () => {
   const stub = await startStub({ delayMs: 300 });
   try {
     const controller = new AbortController();
-    const pending = gatewayFor(stub.url, { timeoutMs: 5000 }).search('q', { signal: controller.signal });
+    const pending = gatewayFor(stub.url, { timeoutMs: 5000 }).search('q', {
+      signal: controller.signal,
+    });
     controller.abort();
     await assert.rejects(pending, (error: unknown) => {
       assert.equal((error as GatewayError).code, 'aborted');
@@ -419,7 +493,9 @@ test('an empty API key is reported before any request', async () => {
 });
 
 test('an empty space id is reported separately from a missing key', async () => {
-  const gateway = new MemoryGateway(resolveConfig({ endpoint: 'http://127.0.0.1:1' }, {}), { STUB_KEY: 'k' });
+  const gateway = new MemoryGateway(resolveConfig({ endpoint: 'http://127.0.0.1:1' }, {}), {
+    STUB_KEY: 'k',
+  });
   await assert.rejects(gateway.search('q'), (error: unknown) => {
     assert.equal((error as GatewayError).code, 'unconfigured');
     assert.match((error as Error).message, /AGENTARTS_MEMORY_SPACE_ID/);
@@ -434,8 +510,12 @@ test('request actor overrides search and namespaces writes for the same local se
     await gateway.search('shared query', { actorId: 'user-a' });
     assert.equal(stub.requests[0]!.body.actor_id, 'user-a');
 
-    await gateway.pushMessages('same-local-session', [{ role: 'user', content: 'A' }], { actorId: 'user-a' });
-    await gateway.pushMessages('same-local-session', [{ role: 'user', content: 'B' }], { actorId: 'user-b' });
+    await gateway.pushMessages('same-local-session', [{ role: 'user', content: 'A' }], {
+      actorId: 'user-a',
+    });
+    await gateway.pushMessages('same-local-session', [{ role: 'user', content: 'B' }], {
+      actorId: 'user-b',
+    });
 
     const createA = stub.requests[1]!;
     const pushA = stub.requests[2]!;

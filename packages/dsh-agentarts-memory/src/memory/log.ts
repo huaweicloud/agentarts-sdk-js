@@ -5,7 +5,7 @@
  * hosting profile has no logger; the gateway errors they swallow are reported
  * once through this shim instead.
  *
- * @module agentarts-dsh/memory/log
+ * @module dsh-agentarts-memory/memory/log
  */
 
 import type { Logger } from '../types.js';
@@ -23,7 +23,9 @@ export interface MemoryLogger {
  */
 export function createLogger(ctx: unknown, name: string): MemoryLogger {
   const host =
-    ctx !== null && typeof ctx === 'object' ? ((ctx as { logger?: Logger }).logger as Logger | undefined) : undefined;
+    ctx !== null && typeof ctx === 'object'
+      ? ((ctx as { logger?: Logger }).logger as Logger | undefined)
+      : undefined;
   const prefix = `[${name}]`;
 
   const call = (level: 'info' | 'warn', message: string): void => {

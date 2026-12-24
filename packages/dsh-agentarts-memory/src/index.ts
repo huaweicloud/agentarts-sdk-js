@@ -1,43 +1,57 @@
 /**
- * @huaweicloud/agentarts-dsh — AgentArts session persistence plus long-term
- * memory for DeepSeek Harness, in one Cordis plugin.
+ * @huaweicloud/dsh-agentarts-memory — AgentArts session persistence, log-event
+ * memory extraction and long-term memory recall for DeepSeek Harness, in one
+ * Cordis plugin.
  *
- * Merged from two former plugins that can share one Space safely:
+ * One stream, three capabilities:
  *
- * - **Session persistence** (always mounted by this plugin): the DSH session
- *   event log is appended to AgentArts `/messages` under the bare DSH session
- *   id, with `skip_extract: true` rows and a `dsh/v1` codec marker, so the log
- *   survives restarts and can be forked. See `CODEC.md`.
- * - **Memory features** (switchable via `memory.*`): `huawei_memory_search` /
- *   `huawei_memory_save` tools, three recall modes and post-session capture.
- *   These write into their own cloud Session namespace
- *   (`<sessionIdPrefix><dsh session id>`, default `memory-`) with
- *   `is_force_extract: true` rows, so the two message streams never mix.
+ * - **Session persistence** (always mounted): the DSH session event log is
+ *   appended to AgentArts `/messages` under the bare DSH session id, with a
+ *   `dsh/v1` codec marker, so the log survives restarts and can be forked.
+ *   See `CODEC.md`.
+ * - **Memory extraction** (`extract.*`, default off): rides the same session
+ *   stream — eligible rows are written with `skip_extract: false` and the
+ *   platform extracts long-term memories from the session log itself. There
+ *   is deliberately no second reporting path and no separate extraction
+ *   session namespace: the conversation is uploaded once.
+ * - **Memory features** (`memory.*`, default on): `huawei_memory_search` /
+ *   `huawei_memory_save` tools, three recall modes. Only the save tool writes
+ *   (agent-curated facts, into its own `<sessionIdPrefix><dsh session id>`
+ *   namespace); recall searches the space's extracted memories.
  *
  * Deployment coordinates are shared: one Space, one endpoint, one API key (or
  * IAM), read from the environment first and the patch row second.
  *
- * @module @huaweicloud/agentarts-dsh
+ * @module @huaweicloud/dsh-agentarts-memory
  */
 
 import Schema from '@deepseek-ai/schemastery';
 
 import { createActorResolver, effectiveActorId } from './memory/actor.js';
-import { applyCapture } from './memory/capture.js';
 import { MemoryGateway } from './memory/gateway.js';
 import { createLogger } from './memory/log.js';
-import { checkReady, describeSwitches, resolveConfig, type RawMemoryConfig } from './memory/memory-config.js';
+import {
+  checkReady,
+  describeSwitches,
+  resolveConfig,
+  type RawMemoryConfig,
+} from './memory/memory-config.js';
 import { applyRecall } from './memory/recall.js';
 import { TOOLS_PROMPT, applyTools } from './memory/tools.js';
 import { DshSessionPersistence } from './persistence/session-persistence.js';
-import { SessionJournal } from './persistence/journal.js';
+import { SessionJournal, EXTRACT_EVENT_TYPES } from './persistence/journal.js';
 import { dshCodec } from './persistence/message-codec.js';
 import { AgentArtsMemoryClient, resolveMemoryEndpoint } from './shared/agentarts-memory-client.js';
 import { CredentialProvider, MEMORY_API_KEY_ENV } from './shared/credential-provider.js';
-import type { CommandDefinition, CommandRegistry, SystemPromptRegistry, ToolContext } from './types.js';
+import type {
+  CommandDefinition,
+  CommandRegistry,
+  SystemPromptRegistry,
+  ToolContext,
+} from './types.js';
 
 /** Cordis plugin name used by loader diagnostics. */
-export const name = 'agentarts-dsh';
+export const name = 'dsh-agentarts-memory';
 
 /** The tool registry is the one service the memory features cannot work without. */
 export const inject = ['tools'];
@@ -45,22 +59,104 @@ export const inject = ['tools'];
 /** System-prompt section order for the tool guidance (tool guidance lives at 100–199). */
 const PROMPT_ORDER = 106;
 
+/** Environment variable overriding `extract.enabled`. */
+const EXTRACT_ENABLED_ENV = 'DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED';
+/** Environment variable overriding `extract.types`. */
+const EXTRACT_TYPES_ENV = 'DSH_AGENTARTS_MEMORY_EXTRACT_TYPES';
+const EXTRACT_TYPES_HELP = `extract.types must be a subset of ${EXTRACT_EVENT_TYPES.join(', ')}`;
+
 /** Configuration accepted from the Cordis patch row. */
 export interface DshConfig {
   endpoint?: string;
   spaceId?: string;
   authType?: 'API_KEY' | 'IAM';
   apiKey?: string;
+  extract?: {
+    enabled?: boolean;
+    types?: string[];
+  };
   memory?: RawMemoryConfig;
+}
+
+/**
+ * Resolve the extraction options. The environment variables win with any
+ * non-blank value. The enabled switch accepts true, false, 1 and 0
+ * case-insensitively after trimming. The types list is comma-separated,
+ * trimmed and de-duplicated; unknown entries fail startup. Each plugin
+ * instance resolves and holds its own configuration.
+ *
+ * @param config - the row's `extract` object
+ * @param env - environment source
+ */
+export function extractOptions(
+  config: DshConfig['extract'] = {},
+  env: Record<string, string | undefined> = process.env,
+): { extractEnabled: boolean; extractTypes?: string[] } {
+  const enabledRaw = env[EXTRACT_ENABLED_ENV]?.trim();
+  let enabled: boolean;
+  if (enabledRaw) {
+    if (!/^(true|false|1|0)$/i.test(enabledRaw)) {
+      throw new Error(`${EXTRACT_ENABLED_ENV} must be true, false, 1 or 0`);
+    }
+    enabled = /^(true|1)$/i.test(enabledRaw);
+  } else {
+    enabled = config?.enabled === true;
+  }
+
+  const typesRaw = env[EXTRACT_TYPES_ENV];
+  let types: string[] | undefined;
+  if (typesRaw !== undefined && typesRaw.trim() !== '') {
+    const items = typesRaw.split(',').map((item) => {
+      const trimmed = item.trim();
+      if (!trimmed) {
+        throw new Error(
+          `${EXTRACT_TYPES_ENV} must be a comma-separated list of ${EXTRACT_EVENT_TYPES.join(', ')}`,
+        );
+      }
+      return trimmed;
+    });
+    if (items.some((type) => !(EXTRACT_EVENT_TYPES as readonly string[]).includes(type))) {
+      throw new Error(
+        `${EXTRACT_TYPES_ENV} must be a comma-separated list of ${EXTRACT_EVENT_TYPES.join(', ')}`,
+      );
+    }
+    types = [...new Set(items)];
+  } else if (config?.types !== undefined) {
+    const configured = config.types;
+    if (
+      !Array.isArray(configured) ||
+      configured.some((type) => !(EXTRACT_EVENT_TYPES as readonly string[]).includes(type))
+    ) {
+      throw new Error(EXTRACT_TYPES_HELP);
+    }
+    types = [...new Set(configured)];
+  }
+  return { extractEnabled: enabled, ...(types !== undefined && { extractTypes: types }) };
 }
 
 export const Config = Schema.object({
   endpoint: Schema.string().description('AgentArts Memory data-plane endpoint.'),
   spaceId: Schema.string(),
-  authType: Schema.union(['API_KEY', 'IAM']).default('API_KEY').description('AgentArts memory data-plane authentication.'),
-  apiKey: Schema.string().role('secret').description(`AgentArts memory API key; defaults to ${MEMORY_API_KEY_ENV}.`),
+  authType: Schema.union(['API_KEY', 'IAM'])
+    .default('API_KEY')
+    .description('AgentArts memory data-plane authentication.'),
+  apiKey: Schema.string()
+    .role('secret')
+    .description(`AgentArts memory API key; defaults to ${MEMORY_API_KEY_ENV}.`),
+  extract: Schema.object({
+    enabled: Schema.boolean()
+      .default(false)
+      .description(
+        'Allow the memory service to extract memories from newly written session-log rows.',
+      ),
+    types: Schema.any().description(
+      'Event types allowed to participate; defaults to all four; [] skips everything.',
+    ),
+  }).description('Session-log extraction toggle; the row rules live in EXTRACTION.md.'),
   memory: Schema.object({
-    enabled: Schema.boolean().default(true).description('Master switch of the memory features (session persistence keeps running).'),
+    enabled: Schema.boolean()
+      .default(true)
+      .description('Master switch of the memory features (session persistence keeps running).'),
     actorId: Schema.string(),
     assistantId: Schema.string(),
     sessionIdPrefix: Schema.string(),
@@ -77,7 +173,6 @@ export const Config = Schema.object({
       minQueryChars: Schema.number(),
     }),
     tools: Schema.object({ enabled: Schema.boolean() }),
-    capture: Schema.object({ enabled: Schema.boolean(), maxMessages: Schema.number() }),
   }).default({}),
 });
 
@@ -123,9 +218,12 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     allowLocalFallback: endpoint.protocol === 'http:',
   });
   const memory = new AgentArtsMemoryClient(endpoint, spaceId, credentialProvider);
-  await ctx.plugin(DshSessionPersistence, new SessionJournal(memory, dshCodec));
+  // Extraction rides the persistence stream: the same journal writes every
+  // row, dropping skip_extract only where this instance's whitelist allows.
+  const extract = extractOptions(config.extract);
+  await ctx.plugin(DshSessionPersistence, new SessionJournal(memory, dshCodec, extract));
 
-  // ---- Memory features: tools, recall, capture, status command ----
+  // ---- Memory features: tools, recall, status command ----
   const memoryRow = config.memory ?? {};
   applyMemoryFeatures(
     ctx,
@@ -137,24 +235,27 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
       endpoint: memoryRow.endpoint ?? config.endpoint,
     },
     process.env,
+    extract.extractEnabled,
   );
 }
 
 /**
- * Mount the memory features (tools, recall, capture, status command) on a
- * context. Exported for the integration tests, which drive it directly with a
- * resolved configuration the way the former standalone plugin did; the merged
- * `apply` passes the `memory` row merged with the shared coordinates.
+ * Mount the memory features (tools, recall, status command) on a context.
+ * Exported for the integration tests, which drive it directly with a resolved
+ * configuration the way the former standalone plugin did; the merged `apply`
+ * passes the `memory` row merged with the shared coordinates.
  *
  * @param ctx - Cordis plugin context
  * @param raw - raw (or already resolved) memory configuration
  * @param env - environment source
+ * @param extractEnabled - whether session-log extraction is on, for the status display
  * @internal
  */
 export function applyMemoryFeatures(
   ctx: ToolContext,
   raw: RawMemoryConfig,
   env: Record<string, string | undefined> = process.env,
+  extractEnabled = false,
 ): void {
   const memoryConfig = resolveConfig(raw, env);
   const log = createLogger(ctx, name);
@@ -182,7 +283,9 @@ export function applyMemoryFeatures(
     // Read the prompt registry without declaring a hard dependency on it, and
     // own the section with `ctx.effect` so unloading the plugin removes it.
     const systemPrompt =
-      typeof ctx.get === 'function' ? (ctx.get('systemPrompt') as SystemPromptRegistry | undefined) : undefined;
+      typeof ctx.get === 'function'
+        ? (ctx.get('systemPrompt') as SystemPromptRegistry | undefined)
+        : undefined;
     if (systemPrompt !== undefined && typeof systemPrompt.section === 'function') {
       ctx.effect(
         () =>
@@ -201,11 +304,7 @@ export function applyMemoryFeatures(
     applyRecall(ctx, gateway, memoryConfig, readiness, actorFor);
   }
 
-  if (memoryConfig.capture.enabled) {
-    applyCapture(ctx, gateway, memoryConfig, readiness, log, actorFor);
-  }
-
-  applyStatusCommand(ctx, memoryConfig, readiness, gateway, actorFor);
+  applyStatusCommand(ctx, memoryConfig, readiness, gateway, actorFor, extractEnabled);
 }
 
 /**
@@ -217,6 +316,7 @@ export function applyMemoryFeatures(
  * @param readiness - activation readiness
  * @param gateway - cloud gateway
  * @param actorFor - session actor resolver
+ * @param extractEnabled - whether session-log extraction is on
  */
 function applyStatusCommand(
   ctx: ToolContext,
@@ -224,11 +324,17 @@ function applyStatusCommand(
   readiness: { ok: boolean; reason?: string },
   gateway: MemoryGateway,
   actorFor: (session: unknown) => string | null | undefined,
+  extractEnabled: boolean,
 ): void {
-  const reflect = ctx.reflect !== undefined && typeof ctx.reflect.get === 'function' ? ctx.reflect : undefined;
+  const reflect =
+    ctx.reflect !== undefined && typeof ctx.reflect.get === 'function' ? ctx.reflect : undefined;
   const commands =
-    (reflect === undefined ? undefined : (reflect.get('commands') as CommandRegistry | undefined)) ??
-    (typeof ctx.get === 'function' ? (ctx.get('commands') as CommandRegistry | undefined) : undefined);
+    (reflect === undefined
+      ? undefined
+      : (reflect.get('commands') as CommandRegistry | undefined)) ??
+    (typeof ctx.get === 'function'
+      ? (ctx.get('commands') as CommandRegistry | undefined)
+      : undefined);
   if (commands === undefined || typeof commands.register !== 'function') return;
 
   const definition: CommandDefinition = {
@@ -238,11 +344,13 @@ function applyStatusCommand(
     input: { hint: 'help | search <query>' },
     async handler(invocation) {
       const raw = String((invocation as { rawInput?: unknown })?.rawInput ?? '').trim();
-      const actorOverride = actorFor((invocation as { agent?: { session?: unknown } })?.agent?.session);
+      const actorOverride = actorFor(
+        (invocation as { agent?: { session?: unknown } })?.agent?.session,
+      );
       const actorId = effectiveActorId(actorOverride, config);
 
       if (raw === 'help' || raw === 'capabilities') {
-        return { kind: 'success', text: describeCapabilities(config, readiness) };
+        return { kind: 'success', text: describeCapabilities(config, readiness, extractEnabled) };
       }
 
       if (raw.startsWith('search ')) {
@@ -250,7 +358,10 @@ function applyStatusCommand(
         if (query === '') return { kind: 'error', text: 'usage: /agentarts search <query>' };
         try {
           if (actorId === null) {
-            return { kind: 'error', text: 'memory actor is unavailable for this subagent session.' };
+            return {
+              kind: 'error',
+              text: 'memory actor is unavailable for this subagent session.',
+            };
           }
           const hits = await gateway.search(query, {
             topK: config.recall.topK,
@@ -273,20 +384,17 @@ function applyStatusCommand(
         `space: ${config.spaceId === '' ? '(not set)' : config.spaceId} · region: ${config.region} · actor: ${actorId ?? '(unavailable)'}`,
         `status: ${readiness.ok ? 'ready' : `inactive — ${readiness.reason ?? 'not configured'}`}`,
         `endpoint: ${gateway.baseUrl}`,
-        `session namespace: ${config.sessionIdPrefix}<dsh-session-id> (persistence uses the bare id)`,
+        `extraction: ${extractEnabled ? 'on (from the session log; no separate reporting)' : 'off (rows are written with skip_extract)'}`,
         'help: /agentarts help — what this plugin can and cannot do',
       ];
       return { kind: 'success', text: lines.join('\n') };
     },
   };
 
-  ctx.effect(
-    () => {
-      const dispose = commands.register(definition);
-      return typeof dispose === 'function' ? dispose : () => {};
-    },
-    `${name}: command`,
-  );
+  ctx.effect(() => {
+    const dispose = commands.register(definition);
+    return typeof dispose === 'function' ? dispose : () => {};
+  }, `${name}: command`);
 }
 
 /**
@@ -297,10 +405,14 @@ function applyStatusCommand(
  *
  * @param config - resolved memory configuration
  * @param readiness - activation readiness
+ * @param extractEnabled - whether session-log extraction is on
  */
-function describeCapabilities(config: ReturnType<typeof resolveConfig>, readiness: { ok: boolean; reason?: string }): string {
+function describeCapabilities(
+  config: ReturnType<typeof resolveConfig>,
+  readiness: { ok: boolean; reason?: string },
+  extractEnabled: boolean,
+): string {
   const tools = config.tools.enabled ? 'on' : 'off';
-  const capture = config.capture.enabled ? 'on' : 'off';
 
   const recallLines = {
     auto: [
@@ -312,27 +424,24 @@ function describeCapabilities(config: ReturnType<typeof resolveConfig>, readines
       'automatic',
       '  · recall is model-driven: nothing is injected; the agent is told the memory exists and decides when to call huawei_memory_search',
     ],
-    off: [
-      'automatic',
-      '  · recall is off: nothing is injected and the model gets no memory hint',
-    ],
+    off: ['automatic', '  · recall is off: nothing is injected and the model gets no memory hint'],
   }[config.recall.mode];
 
   return [
-    'agentarts-dsh — what this plugin can do',
-    '  · session persistence: DSH session events are appended to AgentArts messages under the bare session id (rows skip extraction)',
+    'dsh-agentarts-memory — what this plugin can do',
+    '  · session persistence: DSH session events are appended to AgentArts messages under the bare session id',
+    `  · memory extraction (${extractEnabled ? 'on' : 'off'}): rides the session log — eligible rows carry skip_extract=false,`,
+    '    and the platform extracts memories from that one stream; the conversation is never re-reported',
     ...recallLines,
-    '  · every cloud failure of the memory features degrades silently (recall skips, capture logs a warning); a conversation is never blocked',
-    `  · capture (${capture}): after a session ends, its dialogue turns are pushed for platform-side extraction`,
-    `  · the memory features live in their own cloud session namespace (${config.sessionIdPrefix}<dsh-session-id>),`,
-    '    separate from the persisted session log, so both share one Space without mixing message encodings',
+    '  · every cloud failure of the memory features degrades silently (recall skips, saves log a warning); a conversation is never blocked',
+    `  · huawei_memory_save writes agent-curated facts into its own namespace (${config.sessionIdPrefix}<dsh-session-id>)`,
     '',
     `agent tools (${tools})`,
     '  · huawei_memory_search(query, top_k?, strategy_type?) — semantic search over the space',
     '  · huawei_memory_save(content) — queue one durable fact as short-term memory for platform extraction',
     '',
     'you can do',
-    '  · /agentarts                 status: switches, space, region, actor, endpoint, readiness',
+    '  · /agentarts                 status: switches, space, region, actor, endpoint, extraction, readiness',
     '  · /agentarts search <query>  query cloud memory directly, without the model',
     '  · /agentarts help            this list',
     '',
@@ -342,6 +451,6 @@ function describeCapabilities(config: ReturnType<typeof resolveConfig>, readines
     '  · no delete tool (the API supports it, it is not exposed)',
     '  · not a live data source: it stores distilled facts, not current data',
     '',
-    `current: recall ${config.recall.mode} · tools ${tools} · capture ${capture} · status: ${readiness.ok ? 'ready' : `inactive — ${readiness.reason ?? 'not configured'}`}`,
+    `current: recall ${config.recall.mode} · tools ${tools} · extraction ${extractEnabled ? 'on' : 'off'} · status: ${readiness.ok ? 'ready' : `inactive — ${readiness.reason ?? 'not configured'}`}`,
   ].join('\n');
 }

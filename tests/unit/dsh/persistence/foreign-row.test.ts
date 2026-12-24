@@ -4,11 +4,11 @@ import assert from 'node:assert/strict';
 import {
   dshCodec,
   type DshEvent,
-} from '../../../../packages/agentarts-dsh/src/persistence/message-codec.js';
+} from '../../../../packages/dsh-agentarts-memory/src/persistence/message-codec.js';
 import {
   SessionJournal,
   type MemoryStore,
-} from '../../../../packages/agentarts-dsh/src/persistence/journal.js';
+} from '../../../../packages/dsh-agentarts-memory/src/persistence/journal.js';
 
 // A Message row that another writer appended to the same cloud Session must be
 // reported as a foreign row. The memory features push plain dialogue rows — no
@@ -57,7 +57,9 @@ test('the journal reports a foreign row instead of a lost skip_extract flag', as
     async getSession() {
       return {
         id: 'fixture-session',
-        meta: { harness: { format: 'dsh/v1', storage: 'messages/v1', header, initial_event_count: 0 } },
+        meta: {
+          harness: { format: 'dsh/v1', storage: 'messages/v1', header, initial_event_count: 0 },
+        },
       };
     },
     async listMessages() {
@@ -73,7 +75,9 @@ test('the journal still reads its own rows', async () => {
     async getSession() {
       return {
         id: 'fixture-session',
-        meta: { harness: { format: 'dsh/v1', storage: 'messages/v1', header, initial_event_count: 0 } },
+        meta: {
+          harness: { format: 'dsh/v1', storage: 'messages/v1', header, initial_event_count: 0 },
+        },
       };
     },
     async listMessages() {

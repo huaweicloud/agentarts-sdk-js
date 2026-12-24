@@ -8,7 +8,7 @@
  * `ToolDefinition`, and `defineTool` only compiles the compact spec into
  * exactly these JSON schemas.
  *
- * @module agentarts-dsh/memory/tools
+ * @module dsh-agentarts-memory/memory/tools
  */
 
 import { randomUUID } from 'node:crypto';
@@ -29,13 +29,10 @@ import type { ToolContext } from '../types.js';
  * @param register - performs the registration
  */
 function own(ctx: ToolContext, register: () => unknown): void {
-  ctx.effect(
-    () => {
-      const dispose = register();
-      return typeof dispose === 'function' ? (dispose as () => void) : () => {};
-    },
-    'agentarts memory registration',
-  );
+  ctx.effect(() => {
+    const dispose = register();
+    return typeof dispose === 'function' ? (dispose as () => void) : () => {};
+  }, 'agentarts memory registration');
 }
 
 /** Tool guidance appended to the system prompt when the tools are on. */
@@ -100,7 +97,8 @@ export function applyTools(
           },
           strategy_type: {
             type: 'string',
-            description: 'Optional memory type filter: semantic, episodic, user_preference, summary, procedural.',
+            description:
+              'Optional memory type filter: semantic, episodic, user_preference, summary, procedural.',
           },
         },
       },
@@ -140,7 +138,8 @@ export function applyTools(
         },
       },
       async execute(args: unknown, exec: unknown) {
-        const raw = args !== null && typeof args === 'object' ? (args as Record<string, unknown>) : {};
+        const raw =
+          args !== null && typeof args === 'object' ? (args as Record<string, unknown>) : {};
         const query = String(raw.query ?? '').trim();
         if (query === '') throw new Error('query must not be empty');
         const topK = Number.isInteger(raw.top_k) ? (raw.top_k as number) : undefined;
@@ -148,7 +147,8 @@ export function applyTools(
 
         try {
           const actorId = actorFor((exec as ToolExec | undefined)?.agent?.session);
-          if (actorId === null) throw new Error('Memory actor is unavailable for this subagent session');
+          if (actorId === null)
+            throw new Error('Memory actor is unavailable for this subagent session');
           // Explicit searches are allowed the operator timeout: the short recall
           // deadline exists to protect an automatic step, not a call the model
           // (or the operator) decided to make.
@@ -202,7 +202,11 @@ export function applyTools(
           },
         },
         render(_args: unknown, value: unknown) {
-          const result = (value ?? {}) as { session_id?: string; messages?: number; content?: string };
+          const result = (value ?? {}) as {
+            session_id?: string;
+            messages?: number;
+            content?: string;
+          };
           return [
             {
               type: 'text',
@@ -212,7 +216,8 @@ export function applyTools(
         },
       },
       async execute(args: unknown, exec: unknown) {
-        const raw = args !== null && typeof args === 'object' ? (args as Record<string, unknown>) : {};
+        const raw =
+          args !== null && typeof args === 'object' ? (args as Record<string, unknown>) : {};
         const content = String(raw.content ?? '').trim();
         if (content === '') throw new Error('content must not be empty');
 
@@ -223,14 +228,19 @@ export function applyTools(
 
         try {
           const actorId = actorFor((exec as ToolExec | undefined)?.agent?.session);
-          if (actorId === null) throw new Error('Memory actor is unavailable for this subagent session');
+          if (actorId === null)
+            throw new Error('Memory actor is unavailable for this subagent session');
           // Short-term memory is the session message stream; the platform turns it
           // into long-term records. The idempotency key is per call so repeated
           // saves in one session are all accepted.
-          const pushed = await gateway.pushMessages(String(sessionId), [{ role: 'user', content }], {
-            idempotencyKey: `save-${randomUUID()}`,
-            actorId,
-          });
+          const pushed = await gateway.pushMessages(
+            String(sessionId),
+            [{ role: 'user', content }],
+            {
+              idempotencyKey: `save-${randomUUID()}`,
+              actorId,
+            },
+          );
           return { session_id: String(sessionId), messages: pushed, content };
         } catch (error) {
           throw toolFailure(error);

@@ -1,16 +1,23 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { Context } from '@deepseek-ai/cordis';
-import { SESSION_FORMAT_VERSION, SessionLogOffset, type SessionEvent } from '@deepseek-ai/dsh-session';
-import { SessionHandleClosedError, SessionAlreadyOwnedError } from '@deepseek-ai/dsh-session-persistence';
+import {
+  SESSION_FORMAT_VERSION,
+  SessionLogOffset,
+  type SessionEvent,
+} from '@deepseek-ai/dsh-session';
+import {
+  SessionHandleClosedError,
+  SessionAlreadyOwnedError,
+} from '@deepseek-ai/dsh-session-persistence';
 
-import { dshCodec } from '../../../../packages/agentarts-dsh/src/persistence/message-codec.js';
-import { DshSessionPersistence } from '../../../../packages/agentarts-dsh/src/persistence/session-persistence.js';
+import { dshCodec } from '../../../../packages/dsh-agentarts-memory/src/persistence/message-codec.js';
+import { DshSessionPersistence } from '../../../../packages/dsh-agentarts-memory/src/persistence/session-persistence.js';
 import {
   SessionJournal,
   type MemoryStore,
-} from '../../../../packages/agentarts-dsh/src/persistence/journal.js';
-import { SessionStoreError } from '../../../../packages/agentarts-dsh/src/shared/session-store-error.js';
+} from '../../../../packages/dsh-agentarts-memory/src/persistence/journal.js';
+import { SessionStoreError } from '../../../../packages/dsh-agentarts-memory/src/shared/session-store-error.js';
 
 // Guards for the deferred seed write: the inherited history plus its marker is
 // split into 100-record message batches, and the whole split must be one durable
@@ -47,7 +54,12 @@ function deferred() {
 const unavailable = () => new SessionStoreError('unavailable', 'HTTP 503', { status: 503 });
 
 /** One fake Messages data plane: Session rows, message rows, per-call gates. */
-function memoryStore({ gates = [], failAt, deleteGate, deleteFailures = [] }: {
+function memoryStore({
+  gates = [],
+  failAt,
+  deleteGate,
+  deleteFailures = [],
+}: {
   gates?: Array<{ promise: Promise<void> }>;
   failAt?: number;
   deleteGate?: { promise: Promise<void> };
@@ -63,7 +75,10 @@ function memoryStore({ gates = [], failAt, deleteGate, deleteFailures = [] }: {
     deleteAttempts: 0,
     async createSession({ id: sessionId, meta }: { id: string; meta: unknown }) {
       if (sessions.has(sessionId)) {
-        throw new SessionStoreError('already_exists', 'Session exists', { status: 409, code: 'AgentArts.01020101' });
+        throw new SessionStoreError('already_exists', 'Session exists', {
+          status: 409,
+          code: 'AgentArts.01020101',
+        });
       }
       const session = { id: sessionId, meta };
       sessions.set(sessionId, session);
@@ -71,7 +86,11 @@ function memoryStore({ gates = [], failAt, deleteGate, deleteFailures = [] }: {
     },
     async getSession(sessionId: string) {
       const session = sessions.get(sessionId);
-      if (!session) throw new SessionStoreError('not_found', 'missing session', { status: 404, code: 'AgentArts.01020005' });
+      if (!session)
+        throw new SessionStoreError('not_found', 'missing session', {
+          status: 404,
+          code: 'AgentArts.01020005',
+        });
       return session;
     },
     async listMessages(sessionId: string, { offset = 0, limit = 100 } = {}) {
@@ -85,7 +104,9 @@ function memoryStore({ gates = [], failAt, deleteGate, deleteFailures = [] }: {
       if (failAt !== undefined && index + 1 === failAt) throw unavailable();
       const stored = rows.get(sessionId) ?? [];
       if (body.prev_seq !== stored.length) {
-        throw new SessionStoreError('conflict', 'position conflict', { code: 'SESSION_MESSAGE_POSITION_CONFLICT' });
+        throw new SessionStoreError('conflict', 'position conflict', {
+          code: 'SESSION_MESSAGE_POSITION_CONFLICT',
+        });
       }
       const appended = (body.messages as Array<Record<string, unknown>>).map((message, at) => ({
         ...message,
@@ -95,7 +116,10 @@ function memoryStore({ gates = [], failAt, deleteGate, deleteFailures = [] }: {
       return { count: appended.length, messages: appended };
     },
     async getMessage() {
-      throw new SessionStoreError('not_found', 'missing message', { status: 404, code: 'AgentArts.01020005' });
+      throw new SessionStoreError('not_found', 'missing message', {
+        status: 404,
+        code: 'AgentArts.01020005',
+      });
     },
     async deleteSession(sessionId: string) {
       store.deleteAttempts += 1;
@@ -127,14 +151,21 @@ test('a seed that spans several batches is durable as a whole', async (t) => {
   const store = memoryStore({ gates: [first, second] });
   const { persistence, dispose } = await mountPersistence(store);
   t.onTestFinished(dispose);
-  const handle = await persistence.create(header as never, { inheritedEventCount: SessionLogOffset(inherited) });
+  const handle = await persistence.create(header as never, {
+    inheritedEventCount: SessionLogOffset(inherited),
+  });
 
   const appending = handle.append(seededEvents() as never);
   appending.catch(() => {});
   try {
     const flushing = handle.flush();
     let flushed = false;
-    flushing.then(() => { flushed = true; }, () => {});
+    flushing.then(
+      () => {
+        flushed = true;
+      },
+      () => {},
+    );
 
     first.resolve();
     await settle();
@@ -145,7 +176,11 @@ test('a seed that spans several batches is durable as a whole', async (t) => {
     await appending;
     await flushing;
     assert.equal(store.rows.get(id)!.length, inherited + 1);
-    assert.deepEqual(await persistence.stat(id as never), { header, revision: String(inherited + 1), eventCount: inherited + 1 });
+    assert.deepEqual(await persistence.stat(id as never), {
+      header,
+      revision: String(inherited + 1),
+      eventCount: inherited + 1,
+    });
   } finally {
     // Never leave a gated batch behind: the disposal below would wait for it forever.
     first.resolve();
@@ -159,14 +194,21 @@ test('closing during a seed that spans several batches waits for every batch', a
   const store = memoryStore({ gates: [first, second] });
   const { persistence, dispose } = await mountPersistence(store);
   t.onTestFinished(dispose);
-  const handle = await persistence.create(header as never, { inheritedEventCount: SessionLogOffset(inherited) });
+  const handle = await persistence.create(header as never, {
+    inheritedEventCount: SessionLogOffset(inherited),
+  });
 
   const appending = handle.append(seededEvents() as never);
   appending.catch(() => {});
   try {
     const closing = handle.close();
     let closed = false;
-    closing.then(() => { closed = true; }, () => {});
+    closing.then(
+      () => {
+        closed = true;
+      },
+      () => {},
+    );
 
     first.resolve();
     await settle();
@@ -175,7 +217,11 @@ test('closing during a seed that spans several batches waits for every batch', a
     second.resolve();
     await appending;
     await closing;
-    assert.equal(store.rows.get(id)!.length, inherited + 1, 'a close mid-seed still lands the whole seed');
+    assert.equal(
+      store.rows.get(id)!.length,
+      inherited + 1,
+      'a close mid-seed still lands the whole seed',
+    );
   } finally {
     first.resolve();
     second.resolve();
@@ -186,26 +232,48 @@ test('a seed that fails in a later batch removes its Session and frees the id', 
   const store = memoryStore({ failAt: 2 });
   const { persistence, dispose } = await mountPersistence(store);
   t.onTestFinished(dispose);
-  const handle = await persistence.create(header as never, { inheritedEventCount: SessionLogOffset(inherited) });
+  const handle = await persistence.create(header as never, {
+    inheritedEventCount: SessionLogOffset(inherited),
+  });
 
   await assert.rejects(
     handle.append(seededEvents() as never),
     (error: unknown) => error instanceof SessionStoreError && error.kind === 'unavailable',
   );
-  assert.equal(store.sessions.has(id), false, 'a half-seeded Session must be removed so its id stays retryable');
-  assert.equal(await persistence.stat(id as never), undefined, 'a pending seed stays out of listings');
+  assert.equal(
+    store.sessions.has(id),
+    false,
+    'a half-seeded Session must be removed so its id stays retryable',
+  );
+  assert.equal(
+    await persistence.stat(id as never),
+    undefined,
+    'a pending seed stays out of listings',
+  );
 
-  const retried = await persistence.create(header as never, { inheritedEventCount: SessionLogOffset(inherited) });
+  const retried = await persistence.create(header as never, {
+    inheritedEventCount: SessionLogOffset(inherited),
+  });
   await retried.append(seededEvents() as never);
-  assert.deepEqual(await persistence.stat(id as never), { header, revision: String(inherited + 1), eventCount: inherited + 1 });
-  assert.deepEqual(store.calls, [0, 100, 0, 100], 'the retry writes the whole seed from the first batch again');
+  assert.deepEqual(await persistence.stat(id as never), {
+    header,
+    revision: String(inherited + 1),
+    eventCount: inherited + 1,
+  });
+  assert.deepEqual(
+    store.calls,
+    [0, 100, 0, 100],
+    'the retry writes the whole seed from the first batch again',
+  );
 });
 
 test('a failed seed closes its handle and leaves no half-seeded Session behind', async (t) => {
   const store = memoryStore({ failAt: 1 });
   const { persistence, dispose } = await mountPersistence(store);
   t.onTestFinished(dispose);
-  const handle = await persistence.create(header as never, { inheritedEventCount: SessionLogOffset(inherited) });
+  const handle = await persistence.create(header as never, {
+    inheritedEventCount: SessionLogOffset(inherited),
+  });
   await assert.rejects(
     handle.append(seededEvents() as never),
     (error: unknown) => error instanceof SessionStoreError && error.kind === 'unavailable',
@@ -223,11 +291,19 @@ test('a refused Session delete is reported instead of swallowed', async (t) => {
   const store = memoryStore({ failAt: 2, deleteFailures: [forbidden] });
   const { persistence, dispose } = await mountPersistence(store);
   t.onTestFinished(dispose);
-  const handle = await persistence.create(header as never, { inheritedEventCount: SessionLogOffset(inherited) });
+  const handle = await persistence.create(header as never, {
+    inheritedEventCount: SessionLogOffset(inherited),
+  });
 
-  const rejection = (await handle.append(seededEvents() as never).then(() => undefined, (error: unknown) => error)) as AggregateError;
+  const rejection = (await handle.append(seededEvents() as never).then(
+    () => undefined,
+    (error: unknown) => error,
+  )) as AggregateError;
   assert.ok(rejection instanceof AggregateError, 'the caller learns both failures');
-  assert.ok(rejection.errors[0] instanceof SessionStoreError && (rejection.errors[0] as SessionStoreError).kind === 'unavailable');
+  assert.ok(
+    rejection.errors[0] instanceof SessionStoreError &&
+      (rejection.errors[0] as SessionStoreError).kind === 'unavailable',
+  );
   assert.equal(rejection.errors[1], forbidden, 'the cleanup refusal keeps its own reason');
   assert.match(rejection.message, /fixture-session.*cleanup unconfirmed/);
   assert.equal(store.deleteAttempts, 1, 'a policy refusal is not retried');
@@ -245,13 +321,17 @@ test('a lost DELETE response cannot delete a replacement written by another inst
   store.deleteSession = async (key: string) => {
     await remove(key);
     if (store.deleteAttempts === 1) {
-      const next = await replacement.persistence.create(header as never, { inheritedEventCount: SessionLogOffset(inherited) });
+      const next = await replacement.persistence.create(header as never, {
+        inheritedEventCount: SessionLogOffset(inherited),
+      });
       await next.append(seededEvents() as never);
       await next.close();
       throw lost;
     }
   };
-  const handle = await original.persistence.create(header as never, { inheritedEventCount: SessionLogOffset(inherited) });
+  const handle = await original.persistence.create(header as never, {
+    inheritedEventCount: SessionLogOffset(inherited),
+  });
   await assert.rejects(
     handle.append(seededEvents() as never),
     (error: unknown) =>
@@ -266,17 +346,27 @@ test('a lost DELETE response cannot delete a replacement written by another inst
 
 for (const status of [403, 503]) {
   test(`parentSource retains both failures after a rejected DELETE (${status})`, async (t) => {
-    const refused = new SessionStoreError(status === 403 ? 'request_failed' : 'unavailable', 'DELETE failed', { status });
+    const refused = new SessionStoreError(
+      status === 403 ? 'request_failed' : 'unavailable',
+      'DELETE failed',
+      { status },
+    );
     const store = memoryStore({ failAt: 2, deleteFailures: [refused] });
     const { persistence, dispose } = await mountPersistence(store);
     t.onTestFinished(dispose);
-    const parent = await persistence.create({ ...header, id: 'parent', isSeeded: false } as never, {});
+    const parent = await persistence.create(
+      { ...header, id: 'parent', isSeeded: false } as never,
+      {},
+    );
     await parent.close();
     await assert.rejects(
-      persistence.create(header as never, {
-        inheritedEventCount: SessionLogOffset(inherited),
-        parentSource: { sessionId: 'parent', endSeq: 0, events: seededEvents() },
-      } as never),
+      persistence.create(
+        header as never,
+        {
+          inheritedEventCount: SessionLogOffset(inherited),
+          parentSource: { sessionId: 'parent', endSeq: 0, events: seededEvents() },
+        } as never,
+      ),
       (error: unknown) =>
         error instanceof AggregateError &&
         ((error as AggregateError).errors[0] as SessionStoreError).status === 503 &&
@@ -289,12 +379,17 @@ for (const status of [403, 503]) {
   });
 }
 
-for (const refused of [undefined, new SessionStoreError('request_failed', 'HTTP 403', { status: 403 })]) {
+for (const refused of [
+  undefined,
+  new SessionStoreError('request_failed', 'HTTP 403', { status: 403 }),
+]) {
   test(`cancelling a queued seed preserves the reason when cleanup ${refused ? 'fails' : 'succeeds'}`, async (t) => {
     const store = memoryStore({ deleteFailures: [refused] });
     const { persistence, dispose } = await mountPersistence(store);
     t.onTestFinished(dispose);
-    const handle = await persistence.create(header as never, { inheritedEventCount: SessionLogOffset(inherited) });
+    const handle = await persistence.create(header as never, {
+      inheritedEventCount: SessionLogOffset(inherited),
+    });
     const controller = new AbortController();
     const pending = handle.append(seededEvents() as never, { signal: controller.signal });
     const closing = handle.close();
@@ -317,13 +412,22 @@ test('close waits for the cleanup and keeps the write ownership until it ends', 
   const store = memoryStore({ failAt: 2, deleteGate });
   const { persistence, dispose } = await mountPersistence(store);
   t.onTestFinished(dispose);
-  const handle = await persistence.create(header as never, { inheritedEventCount: SessionLogOffset(inherited) });
+  const handle = await persistence.create(header as never, {
+    inheritedEventCount: SessionLogOffset(inherited),
+  });
 
   const appending = handle.append(seededEvents() as never);
   appending.catch(() => {});
   const closing = handle.close();
   let settled = false;
-  closing.then(() => { settled = true; }, () => { settled = true; });
+  closing.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
 
   try {
     await settle();
@@ -341,9 +445,15 @@ test('close waits for the cleanup and keeps the write ownership until it ends', 
       (error: unknown) => error instanceof SessionStoreError && error.kind === 'unavailable',
       'close preserves the original write failure',
     );
-    const retried = await persistence.create(header as never, { inheritedEventCount: SessionLogOffset(inherited) });
+    const retried = await persistence.create(header as never, {
+      inheritedEventCount: SessionLogOffset(inherited),
+    });
     await retried.append(seededEvents() as never);
-    assert.deepEqual(await persistence.stat(id as never), { header, revision: String(inherited + 1), eventCount: inherited + 1 });
+    assert.deepEqual(await persistence.stat(id as never), {
+      header,
+      revision: String(inherited + 1),
+      eventCount: inherited + 1,
+    });
   } finally {
     deleteGate.resolve();
   }

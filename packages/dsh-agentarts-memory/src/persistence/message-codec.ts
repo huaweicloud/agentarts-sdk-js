@@ -38,7 +38,7 @@ export interface DecodedEvent {
 /** The DSH message codec: DSH session events ↔ AgentArts message rows. */
 export interface DshCodec {
   format: string;
-  encodeMessage(event: DshEvent, offset: number): MessageRow;
+  encodeMessage(event: DshEvent, offset: number, extractAllowed?: boolean): MessageRow;
   decodeMessage(row: MessageRow & { seq: number }): DecodedEvent;
 }
 
@@ -53,7 +53,10 @@ function project(record: DshEvent['payload']): [MessagePart[] | undefined, strin
     case 'user/message':
       return [projectContent(record.data), 'dsh.user.content'];
     case 'assistant/message':
-      return [projectContent((record.data as { message?: { content?: unknown } }).message ?? {}), 'dsh.message.content'];
+      return [
+        projectContent((record.data as { message?: { content?: unknown } }).message ?? {}),
+        'dsh.message.content',
+      ];
     case 'tool/call': {
       const part = toolPart(
         (record.data as { callId?: unknown }).callId,
@@ -67,7 +70,12 @@ function project(record: DshEvent['payload']): [MessagePart[] | undefined, strin
       return [[part], 'dsh.tool.call'];
     }
     case 'tool/result':
-      return [resultParts((record.data as { message?: { content?: unknown; toolCallId?: string } }).message ?? {}), 'dsh.tool.result'];
+      return [
+        resultParts(
+          (record.data as { message?: { content?: unknown; toolCallId?: string } }).message ?? {},
+        ),
+        'dsh.tool.result',
+      ];
     default:
       return [undefined, ''];
   }
@@ -83,26 +91,42 @@ function roleFor(record: DshEvent['payload']): string {
 function dialogue(record: DshEvent['payload'], parts: MessagePart[] | undefined): boolean {
   return Boolean(
     parts?.some((part) => part.type === 'text' && part.text.trim()) &&
-      record.surfaceOp === 'append' &&
-      ((record.type === 'user/message' && (record.data as { source?: { kind?: string } }).source?.kind === 'user') ||
-        (record.type === 'assistant/message' && !(record.data as { interrupted?: boolean }).interrupted)),
+    record.surfaceOp === 'append' &&
+    ((record.type === 'user/message' &&
+      (record.data as { source?: { kind?: string } }).source?.kind === 'user') ||
+      (record.type === 'assistant/message' &&
+        !(record.data as { interrupted?: boolean }).interrupted)),
   );
 }
 
-function restore(record: DshEvent['payload'], { layout, parts }: { layout: string; parts: MessagePart[] }): void {
+function restore(
+  record: DshEvent['payload'],
+  { layout, parts }: { layout: string; parts: MessagePart[] },
+): void {
   switch (layout) {
     case 'dsh.user.content':
       restoreMessageContent(record.data, parts);
       return;
     case 'dsh.message.content':
-      restoreMessageContent((record.data as { message?: { content?: unknown } }).message ?? {}, parts);
+      restoreMessageContent(
+        (record.data as { message?: { content?: unknown } }).message ?? {},
+        parts,
+      );
       return;
     case 'dsh.tool.result':
-      restoreResult((record.data as { message?: { content?: unknown; toolCallId?: string } }).message ?? {}, parts);
+      restoreResult(
+        (record.data as { message?: { content?: unknown; toolCallId?: string } }).message ?? {},
+        parts,
+      );
       return;
     case 'dsh.tool.call': {
-      if (parts.length !== 1 || parts[0]?.type !== 'tool_call') throw new Error('Invalid DSH tool call layout');
-      const { id, name, arguments: args } = (parts[0] as { tool_call: { id: string; name: string; arguments: string } }).tool_call;
+      if (parts.length !== 1 || parts[0]?.type !== 'tool_call')
+        throw new Error('Invalid DSH tool call layout');
+      const {
+        id,
+        name,
+        arguments: args,
+      } = (parts[0] as { tool_call: { id: string; name: string; arguments: string } }).tool_call;
       Object.assign(record.data, { callId: id, name, arguments: args });
       return;
     }
@@ -111,7 +135,10 @@ function restore(record: DshEvent['payload'], { layout, parts }: { layout: strin
   }
 }
 
-function encodeMessage(event: DshEvent, offset: number): MessageRow {
+// `extractAllowed` marks an extract-enabled ordinary append: messageRow then
+// drops skip_extract only where the row fully qualifies. Every other caller —
+// seeds, fork copies, receipt re-encodes — keeps the default of true.
+function encodeMessage(event: DshEvent, offset: number, extractAllowed = false): MessageRow {
   const payload = JSON.parse(JSON.stringify(event.payload)) as DshEvent['payload'];
   const rest = structuredClone(payload);
   const [parts, layout] = project(rest);
@@ -123,6 +150,7 @@ function encodeMessage(event: DshEvent, offset: number): MessageRow {
     projection: parts && { parts, layout, rest },
     role: roleFor(payload),
     dialogue: dialogue(payload, parts),
+    extractAllowed,
   });
 }
 
@@ -130,7 +158,8 @@ function decodeMessage(row: MessageRow & { seq: number }): DecodedEvent {
   const { seq, type, payload, projection } = readMessageRow(row, FORMAT);
   if (projection) restore(payload as DshEvent['payload'], projection);
   const typed = payload as DshEvent['payload'];
-  if (typed.type !== type || typed.seq !== seq) throw new Error('Invalid runtime message payload identity');
+  if (typed.type !== type || typed.seq !== seq)
+    throw new Error('Invalid runtime message payload identity');
   return {
     id: 'dsh:' + seq,
     seq,

@@ -6,13 +6,18 @@ import {
   createRecallMessage,
   extractQuery,
   renderRecallBlock,
-} from '../../../../packages/agentarts-dsh/src/memory/recall.js';
+} from '../../../../packages/dsh-agentarts-memory/src/memory/recall.js';
 
 const LIMITS = { maxInjectTokens: 600, minScore: 0.35 };
 
 test('extractQuery joins text blocks and ignores non-text blocks', () => {
   const messages = [
-    { content: [{ type: 'text', text: '第一段' }, { type: 'image', url: 'x' }] },
+    {
+      content: [
+        { type: 'text', text: '第一段' },
+        { type: 'image', url: 'x' },
+      ],
+    },
     { content: [{ type: 'text', text: 'second   part' }] },
   ];
   assert.equal(extractQuery(messages), '第一段 second part');
@@ -38,13 +43,22 @@ test('renderRecallBlock drops hits under minScore and orders by score', () => {
   assert.match(lines[1]!, /0\.90.*user_preference.*high/);
   assert.match(lines[2]!, /0\.50.*episodic.*mid/);
   assert.equal(lines.length, 3, 'low-score hit must be dropped');
-  assert.deepEqual(included.map((hit) => hit.content), ['high', 'mid']);
+  assert.deepEqual(
+    included.map((hit) => hit.content),
+    ['high', 'mid'],
+  );
 });
 
 test('renderRecallBlock returns empty text when nothing qualifies', () => {
   assert.deepEqual(renderRecallBlock([], LIMITS), { block: '', included: [] });
-  assert.deepEqual(renderRecallBlock([{ content: 'x', score: 0.01 }], LIMITS), { block: '', included: [] });
-  assert.deepEqual(renderRecallBlock([{ content: '', score: 0.9 }], LIMITS), { block: '', included: [] });
+  assert.deepEqual(renderRecallBlock([{ content: 'x', score: 0.01 }], LIMITS), {
+    block: '',
+    included: [],
+  });
+  assert.deepEqual(renderRecallBlock([{ content: '', score: 0.9 }], LIMITS), {
+    block: '',
+    included: [],
+  });
 });
 
 test('renderRecallBlock respects the token budget', () => {

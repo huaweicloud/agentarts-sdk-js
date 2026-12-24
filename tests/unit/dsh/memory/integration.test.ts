@@ -7,11 +7,15 @@ import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 
-import { applyMemoryFeatures } from '../../../../packages/agentarts-dsh/src/index.js';
-import { resolveConfig } from '../../../../packages/agentarts-dsh/src/memory/memory-config.js';
-import type { ToolDefinition } from '../../../../packages/agentarts-dsh/src/types.js';
+import { applyMemoryFeatures } from '../../../../packages/dsh-agentarts-memory/src/index.js';
+import { resolveConfig } from '../../../../packages/dsh-agentarts-memory/src/memory/memory-config.js';
+import type { ToolDefinition } from '../../../../packages/dsh-agentarts-memory/src/types.js';
 
-const RECORD = { id: 'mem-1', content: '用户偏好 TypeScript 做新项目', strategy_type: 'user_preference' };
+const RECORD = {
+  id: 'mem-1',
+  content: '用户偏好 TypeScript 做新项目',
+  strategy_type: 'user_preference',
+};
 
 /** One request recorded by the stub server. */
 interface RecordedRequest {
@@ -26,7 +30,14 @@ interface RecordedRequest {
  *
  * @param options - status, canned body, optional delay of every response
  */
-async function startStub(options: { status?: number; body?: unknown; delayMs?: number; responseFor?: (body: unknown) => unknown } = {}) {
+async function startStub(
+  options: {
+    status?: number;
+    body?: unknown;
+    delayMs?: number;
+    responseFor?: (body: unknown) => unknown;
+  } = {},
+) {
   const requests: RecordedRequest[] = [];
   const status = options.status ?? 200;
   const body = options.body ?? { records: [{ record: RECORD, score: 0.91 }] };
@@ -64,7 +75,13 @@ async function startStub(options: { status?: number; body?: unknown; delayMs?: n
 
 /** Minimal Cordis-shaped context that records registrations. */
 function makeCtx() {
-  const log = { tools: [] as ToolDefinition[], listeners: [] as Array<{ name: string; handler: any }>, sections: [] as Array<{ name: string; order: number; text: string }>, commands: [] as Array<{ name: string; handler: any }>, effects: [] as Array<() => void> };
+  const log = {
+    tools: [] as ToolDefinition[],
+    listeners: [] as Array<{ name: string; handler: any }>,
+    sections: [] as Array<{ name: string; order: number; text: string }>,
+    commands: [] as Array<{ name: string; handler: any }>,
+    effects: [] as Array<() => void>,
+  };
   const actors = new WeakMap<object, string | null>();
   const ctx = {
     on(name: string, handler: any) {
@@ -77,15 +94,22 @@ function makeCtx() {
       return () => (typeof dispose === 'function' ? dispose() : undefined);
     },
     get(name: string) {
-      if (name === 'systemPrompt') return { section: (section: any) => (log.sections.push(section), () => {}) };
-      if (name === 'commands') return { register: (command: any) => (log.commands.push(command), () => {}) };
-      if (name === 'agentartsMemoryActor') return { forSession: (session: object) => actors.get(session) };
+      if (name === 'systemPrompt')
+        return { section: (section: any) => (log.sections.push(section), () => {}) };
+      if (name === 'commands')
+        return { register: (command: any) => (log.commands.push(command), () => {}) };
+      if (name === 'agentartsMemoryActor')
+        return { forSession: (session: object) => actors.get(session) };
       return undefined;
     },
     reflect: { get: () => undefined },
     tools: { register: (definition: ToolDefinition) => (log.tools.push(definition), () => {}) },
   };
-  return { ctx: ctx as unknown as import("../../../../packages/agentarts-dsh/src/types.js").ToolContext, log, actors };
+  return {
+    ctx: ctx as unknown as import('../../../../packages/dsh-agentarts-memory/src/types.js').ToolContext,
+    log,
+    actors,
+  };
 }
 
 const userMessage = (text: string) => ({ content: [{ type: 'text', text }] });
@@ -108,7 +132,13 @@ test('the master switch registers nothing at all', () => {
   const { ctx, log } = makeCtx();
   applyMemoryFeatures(ctx, CONFIGURED('http://127.0.0.1:1', { enabled: false }), {});
   assert.deepEqual(
-    { tools: log.tools.length, listeners: log.listeners.length, sections: log.sections.length, commands: log.commands.length, effects: log.effects.length },
+    {
+      tools: log.tools.length,
+      listeners: log.listeners.length,
+      sections: log.sections.length,
+      commands: log.commands.length,
+      effects: log.effects.length,
+    },
     { tools: 0, listeners: 0, sections: 0, commands: 0, effects: 0 },
   );
 });
@@ -119,7 +149,10 @@ test('an unconfigured plugin stays mounted but offers no tools', () => {
   assert.equal(log.tools.length, 0, 'no tool that cannot work');
   assert.equal(log.commands.length, 1, 'status command remains available');
   // The default recall mode is `tool`: no pre-step listener is registered.
-  assert.deepEqual(log.listeners.map((listener) => listener.name), []);
+  assert.deepEqual(
+    log.listeners.map((listener) => listener.name),
+    [],
+  );
   assert.equal(log.sections.length, 0, 'no tool guidance without a ready space');
 });
 
@@ -156,14 +189,19 @@ test('an environment-only deployment is ready and reaches the stub', async () =>
 
 test('recall.mode tool skips injection but tells the agent the memory exists', () => {
   const { ctx, log } = makeCtx();
-  applyMemoryFeatures(
-    ctx,
-    CONFIGURED('http://127.0.0.1:1', { recall: { mode: 'tool' } }),
-    { STUB_MEMORY_KEY: 'stub-key' },
-  );
+  applyMemoryFeatures(ctx, CONFIGURED('http://127.0.0.1:1', { recall: { mode: 'tool' } }), {
+    STUB_MEMORY_KEY: 'stub-key',
+  });
 
-  assert.deepEqual(log.listeners.map((listener) => listener.name), [], 'no pre-step listener in tool mode');
-  assert.deepEqual(log.tools.map((tool) => tool.name), ['huawei_memory_search', 'huawei_memory_save']);
+  assert.deepEqual(
+    log.listeners.map((listener) => listener.name),
+    [],
+    'no pre-step listener in tool mode',
+  );
+  assert.deepEqual(
+    log.tools.map((tool) => tool.name),
+    ['huawei_memory_search', 'huawei_memory_save'],
+  );
   assert.equal(log.sections.length, 1);
   assert.match(log.sections[0]!.text, /cross-session long-term memory/);
   assert.match(log.sections[0]!.text, /huawei_memory_search/);
@@ -171,11 +209,9 @@ test('recall.mode tool skips injection but tells the agent the memory exists', (
 
 test('recall.mode off injects nothing and adds no memory hint', () => {
   const { ctx, log } = makeCtx();
-  applyMemoryFeatures(
-    ctx,
-    CONFIGURED('http://127.0.0.1:1', { recall: { mode: 'off' } }),
-    { STUB_MEMORY_KEY: 'stub-key' },
-  );
+  applyMemoryFeatures(ctx, CONFIGURED('http://127.0.0.1:1', { recall: { mode: 'off' } }), {
+    STUB_MEMORY_KEY: 'stub-key',
+  });
 
   assert.equal(log.listeners.length, 0, 'no pre-step listener in off mode');
   assert.equal(log.sections.length, 1, 'tool guidance is still registered');
@@ -195,14 +231,17 @@ test('recall injects a memory returned by the stub data plane', async () => {
       { STUB_MEMORY_KEY: 'stub-key' },
     );
 
-    const preStep = log.listeners.find((listener) => listener.name === "agent/pre-step")!;
+    const preStep = log.listeners.find((listener) => listener.name === 'agent/pre-step')!;
     assert.ok(preStep, 'pre-step listener must be registered');
 
     const next = async () => ({ kind: 'enter', messages: 'NEXT' });
     // One agent object across both calls: the dedupe map is keyed by identity.
     const agent = { id: 'agent-1' };
 
-    const decision = await preStep.handler({ agent, messages: [userMessage('帮我写个 TypeScript 项目')] }, next);
+    const decision = await preStep.handler(
+      { agent, messages: [userMessage('帮我写个 TypeScript 项目')] },
+      next,
+    );
 
     assert.equal(decision.kind, 'enter');
     assert.equal(decision.messages.length, 2, 'injected message plus the original one');
@@ -223,7 +262,10 @@ test('recall injects a memory returned by the stub data plane', async () => {
     assert.equal(request!.body.min_score, 0.3);
 
     // The same memory must not be injected twice within one agent's lifetime.
-    const second = await preStep.handler({ agent, messages: [userMessage('再说一次 TypeScript 项目')] }, next);
+    const second = await preStep.handler(
+      { agent, messages: [userMessage('再说一次 TypeScript 项目')] },
+      next,
+    );
     assert.equal(second.messages, 'NEXT', 'no re-injection for an already-seen memory');
   } finally {
     await stub.close();
@@ -253,7 +295,7 @@ test('a hit dropped by the token budget is still eligible in a later step', asyn
       { STUB_MEMORY_KEY: 'stub-key' },
     );
 
-    const preStep = log.listeners.find((listener) => listener.name === "agent/pre-step")!;
+    const preStep = log.listeners.find((listener) => listener.name === 'agent/pre-step')!;
     const next = async () => ({ kind: 'enter', messages: 'NEXT' });
     const agent = { id: 'agent-budget' };
 
@@ -261,8 +303,15 @@ test('a hit dropped by the token budget is still eligible in a later step', asyn
     assert.match(first.messages[0].content[0].text, /long-0/);
     assert.doesNotMatch(first.messages[0].content[0].text, /long-1/);
 
-    const second = await preStep.handler({ agent, messages: [userMessage('second question')] }, next);
-    assert.match(second.messages[0].content[0].text, /long-1/, 'truncated hit must be injected once it fits');
+    const second = await preStep.handler(
+      { agent, messages: [userMessage('second question')] },
+      next,
+    );
+    assert.match(
+      second.messages[0].content[0].text,
+      /long-1/,
+      'truncated hit must be injected once it fits',
+    );
   } finally {
     await stub.close();
   }
@@ -279,23 +328,32 @@ test('unloading the plugin runs every disposer without throwing', () => {
 });
 
 test('recall degrades to next() when the data plane errors', async () => {
-  const stub = await startStub({ status: 500, body: { error_code: 'BOOM', error_msg: 'exploded' } });
+  const stub = await startStub({
+    status: 500,
+    body: { error_code: 'BOOM', error_msg: 'exploded' },
+  });
   try {
     const { ctx, log } = makeCtx();
     applyMemoryFeatures(
       ctx,
-      CONFIGURED(stub.url, { recall: { enabled: true, minQueryChars: 1 }, tools: { enabled: false } }),
+      CONFIGURED(stub.url, {
+        recall: { enabled: true, minQueryChars: 1 },
+        tools: { enabled: false },
+      }),
       { STUB_MEMORY_KEY: 'stub-key' },
     );
 
-    const preStep = log.listeners.find((listener) => listener.name === "agent/pre-step")!;
+    const preStep = log.listeners.find((listener) => listener.name === 'agent/pre-step')!;
     let nextCalls = 0;
     const next = async () => {
       nextCalls += 1;
       return { kind: 'enter', messages: 'NEXT' };
     };
 
-    const decision = await preStep.handler({ agent: {}, messages: [userMessage('anything at all')] }, next);
+    const decision = await preStep.handler(
+      { agent: {}, messages: [userMessage('anything at all')] },
+      next,
+    );
     assert.equal(nextCalls, 1);
     assert.equal(decision.messages, 'NEXT');
   } finally {
@@ -309,12 +367,18 @@ test('recall short-circuits a query below minQueryChars without calling the clou
     const { ctx, log } = makeCtx();
     applyMemoryFeatures(
       ctx,
-      CONFIGURED(stub.url, { recall: { enabled: true, minQueryChars: 50 }, tools: { enabled: false } }),
+      CONFIGURED(stub.url, {
+        recall: { enabled: true, minQueryChars: 50 },
+        tools: { enabled: false },
+      }),
       { STUB_MEMORY_KEY: 'stub-key' },
     );
 
-    const preStep = log.listeners.find((listener) => listener.name === "agent/pre-step")!;
-    await preStep.handler({ agent: {}, messages: [userMessage('short')] }, async () => ({ kind: 'enter', messages: 'NEXT' }));
+    const preStep = log.listeners.find((listener) => listener.name === 'agent/pre-step')!;
+    await preStep.handler({ agent: {}, messages: [userMessage('short')] }, async () => ({
+      kind: 'enter',
+      messages: 'NEXT',
+    }));
     assert.equal(stub.requests.length, 0);
   } finally {
     await stub.close();
@@ -331,7 +395,10 @@ test('the tools are registered and render hits', async () => {
       { STUB_MEMORY_KEY: 'stub-key' },
     );
 
-    assert.deepEqual(log.tools.map((tool) => tool.name), ['huawei_memory_search', 'huawei_memory_save']);
+    assert.deepEqual(
+      log.tools.map((tool) => tool.name),
+      ['huawei_memory_search', 'huawei_memory_save'],
+    );
 
     const search = log.tools.find((tool) => tool.name === 'huawei_memory_search')!;
     const value = (await search.execute({ query: 'typescript' }, undefined)) as any;
@@ -377,11 +444,16 @@ test('huawei_memory_save queues a short-term message instead of a long-term reco
     // The cloud Session is namespaced: the runtime session store owns the bare
     // DSH session id, the memory features own `<prefix><dsh session id>`.
     assert.equal(stub.requests[0]!.body.id, 'memory-session-42');
-    assert.equal(stub.requests[1]!.url, '/v1/core/spaces/space-1/sessions/memory-session-42/messages');
+    assert.equal(
+      stub.requests[1]!.url,
+      '/v1/core/spaces/space-1/sessions/memory-session-42/messages',
+    );
     assert.deepEqual(stub.requests[1]!.body.messages, [
       {
-        role: 'user', parts: [{ type: 'text', text: '用户偏好 TypeScript 做新项目' }],
-        actor_id: 'dsh-user', assistant_id: 'dsh',
+        role: 'user',
+        parts: [{ type: 'text', text: '用户偏好 TypeScript 做新项目' }],
+        actor_id: 'dsh-user',
+        assistant_id: 'dsh',
       },
     ]);
     assert.equal(stub.requests[1]!.body.is_force_extract, true);
@@ -418,16 +490,13 @@ test('the status command reports switches and endpoint', async () => {
   const stub = await startStub();
   try {
     const { ctx, log } = makeCtx();
-    applyMemoryFeatures(
-      ctx,
-      CONFIGURED(stub.url, { capture: { enabled: true } }),
-      { STUB_MEMORY_KEY: 'stub-key' },
-    );
+    applyMemoryFeatures(ctx, CONFIGURED(stub.url, {}), { STUB_MEMORY_KEY: 'stub-key' });
     const status = await log.commands[0]!.handler({ rawInput: '' });
     assert.equal(status.kind, 'success');
-    assert.match(status.text, /switches: plugin on · tools on · recall tool · capture on/);
+    assert.match(status.text, /switches: plugin on · tools on · recall tool/);
     assert.match(status.text, /status: ready/);
     assert.match(status.text, new RegExp(`endpoint: ${stub.url}`));
+    assert.match(status.text, /extraction: off/);
     assert.match(status.text, /agentarts help/);
   } finally {
     await stub.close();
@@ -436,11 +505,9 @@ test('the status command reports switches and endpoint', async () => {
 
 test('/agentarts help lists what the plugin does and what it does not', async () => {
   const { ctx, log } = makeCtx();
-  applyMemoryFeatures(
-    ctx,
-    CONFIGURED('http://127.0.0.1:1', { recall: { mode: 'tool' }, capture: { enabled: true } }),
-    { STUB_MEMORY_KEY: 'stub-key' },
-  );
+  applyMemoryFeatures(ctx, CONFIGURED('http://127.0.0.1:1', { recall: { mode: 'tool' } }), {
+    STUB_MEMORY_KEY: 'stub-key',
+  });
 
   const help = await log.commands[0]!.handler({ rawInput: 'help' });
   assert.equal(help.kind, 'success');
@@ -449,6 +516,7 @@ test('/agentarts help lists what the plugin does and what it does not', async ()
   assert.match(help.text, /agent tools \(on\)/);
   assert.match(help.text, /not provided/);
   assert.match(help.text, /recall tool/);
-  assert.match(help.text, /capture on/);
+  assert.match(help.text, /memory extraction \(off\)/);
+  assert.match(help.text, /never re-reported/);
   assert.match(help.text, /status: ready/);
 });

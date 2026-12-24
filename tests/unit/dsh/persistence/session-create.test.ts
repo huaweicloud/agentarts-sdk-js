@@ -1,12 +1,15 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
 
-import { dshCodec, type DshEvent } from '../../../../packages/agentarts-dsh/src/persistence/message-codec.js';
+import {
+  dshCodec,
+  type DshEvent,
+} from '../../../../packages/dsh-agentarts-memory/src/persistence/message-codec.js';
 import {
   SessionJournal,
   type MemoryStore,
-} from '../../../../packages/agentarts-dsh/src/persistence/journal.js';
-import { SessionStoreError } from '../../../../packages/agentarts-dsh/src/shared/session-store-error.js';
+} from '../../../../packages/dsh-agentarts-memory/src/persistence/journal.js';
+import { SessionStoreError } from '../../../../packages/dsh-agentarts-memory/src/shared/session-store-error.js';
 
 // Guards for the create() failure path: a Session whose seed never landed must
 // not stay initializing forever and block its id from being retried.
@@ -31,7 +34,10 @@ test('removes the Session when the seed cannot be committed', async () => {
       throw unavailable();
     },
     async getMessage() {
-      throw new SessionStoreError('not_found', 'missing message', { status: 404, code: 'AgentArts.01020005' });
+      throw new SessionStoreError('not_found', 'missing message', {
+        status: 404,
+        code: 'AgentArts.01020005',
+      });
     },
     async deleteSession(sessionId: string) {
       deleted.push(sessionId);
@@ -45,12 +51,19 @@ test('removes the Session when the seed cannot be committed', async () => {
     journal(store).create(id, 'dsh/v1', header, { records: [record] }),
     (error: unknown) => error === failure,
   );
-  assert.deepEqual(deleted, [id], 'the half-created Session must be deleted so the id stays retryable');
+  assert.deepEqual(
+    deleted,
+    [id],
+    'the half-created Session must be deleted so the id stays retryable',
+  );
 });
 
 test('keeps foreign Sessions when creation is rejected up front', async () => {
   const deleted: string[] = [];
-  const exists = new SessionStoreError('already_exists', 'Session exists', { status: 409, code: 'AgentArts.01020101' });
+  const exists = new SessionStoreError('already_exists', 'Session exists', {
+    status: 409,
+    code: 'AgentArts.01020101',
+  });
   const store = {
     async createSession() {
       throw exists;
@@ -63,7 +76,11 @@ test('keeps foreign Sessions when creation is rejected up front', async () => {
     journal(store).create(id, 'dsh/v1', header, { records: [record] }),
     (error: unknown) => error === exists,
   );
-  assert.deepEqual(deleted, [], 'an already-existing Session may belong to another owner and must not be deleted');
+  assert.deepEqual(
+    deleted,
+    [],
+    'an already-existing Session may belong to another owner and must not be deleted',
+  );
 });
 
 test('still reports the seed failure when cleanup itself fails', async () => {
@@ -75,7 +92,10 @@ test('still reports the seed failure when cleanup itself fails', async () => {
       throw unavailable();
     },
     async getMessage() {
-      throw new SessionStoreError('not_found', 'missing message', { status: 404, code: 'AgentArts.01020005' });
+      throw new SessionStoreError('not_found', 'missing message', {
+        status: 404,
+        code: 'AgentArts.01020005',
+      });
     },
     async deleteSession() {
       throw unavailable();
@@ -98,13 +118,19 @@ test('only a confirmed missing Session counts as a successful cleanup', async ()
   const failure = unavailable();
   for (const code of ['AgentArts.01020005', 'other-404']) {
     const missing = new SessionStoreError('not_found', 'missing', { status: 404, code });
-    const cleanup = journal({ async deleteSession() { throw missing; } }).removeSeed(id, failure);
+    const cleanup = journal({
+      async deleteSession() {
+        throw missing;
+      },
+    }).removeSeed(id, failure);
     if (code === 'AgentArts.01020005') await cleanup;
     else
-      await assert.rejects(cleanup, (error: unknown) =>
-        error instanceof AggregateError &&
-        (error as AggregateError).errors[0] === failure &&
-        (error as AggregateError).errors[1] === missing,
+      await assert.rejects(
+        cleanup,
+        (error: unknown) =>
+          error instanceof AggregateError &&
+          (error as AggregateError).errors[0] === failure &&
+          (error as AggregateError).errors[1] === missing,
       );
   }
 });

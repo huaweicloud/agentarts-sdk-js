@@ -5,8 +5,8 @@ import {
   dshCodec,
   type DshEvent,
   type DecodedEvent,
-} from '../../../../packages/agentarts-dsh/src/persistence/message-codec.js';
-import type { MessageRow } from '../../../../packages/agentarts-dsh/src/shared/message-parts.js';
+} from '../../../../packages/dsh-agentarts-memory/src/persistence/message-codec.js';
+import type { MessageRow } from '../../../../packages/dsh-agentarts-memory/src/shared/message-parts.js';
 
 // Guards for the encoding rules documented in CODEC.md. Every test pins the
 // wire shape of a Message row, so changes to the mapping surface here first.
@@ -15,18 +15,29 @@ const CHAR_LIMIT = 100000;
 const PART_LIMIT = 10;
 
 // Test fixtures build the payload shape directly; the codec only reads it.
-const event = (type: string, seq: number, data: unknown, extra: Record<string, unknown> = {}): DshEvent =>
+const event = (
+  type: string,
+  seq: number,
+  data: unknown,
+  extra: Record<string, unknown> = {},
+): DshEvent =>
   ({ type, payload: { type, seq, time: 2000, surfaceOp: 'append', ...extra, data } }) as DshEvent;
 const userEvent = (seq: number, content: unknown, source: unknown = { kind: 'user' }): DshEvent =>
   event('user/message', seq, { source, content });
-const assistantEvent = (seq: number, content: unknown, data: Record<string, unknown> = {}): DshEvent =>
-  event('assistant/message', seq, { message: { content }, ...data });
+const assistantEvent = (
+  seq: number,
+  content: unknown,
+  data: Record<string, unknown> = {},
+): DshEvent => event('assistant/message', seq, { message: { content }, ...data });
 const toolCallEvent = (seq: number, callId: string, name: string, args: unknown): DshEvent =>
   event('tool/call', seq, { callId, name, arguments: args });
 const toolResultEvent = (seq: number, toolCallId: string, text: string): DshEvent =>
   event('tool/result', seq, { message: { content: [{ type: 'text', text }], toolCallId } });
 
-function encoded(input: DshEvent, offset: number = input.payload.seq): { row: MessageRow; record: DshEvent } {
+function encoded(
+  input: DshEvent,
+  offset: number = input.payload.seq,
+): { row: MessageRow; record: DshEvent } {
   const record = structuredClone(input);
   const row = dshCodec.encodeMessage(record, offset);
   return { row, record };
@@ -58,12 +69,18 @@ test('round-trips every wire identity and restores the exact payload', () => {
 test('projected rows map content to native parts plus a trailing data part', () => {
   const { row, decoded } = roundTrip(userEvent(1, [{ type: 'text', text: '你好' }]));
   assert.equal(meta(row).encoding, 'projected');
-  assert.deepEqual(row.parts.map((part) => part.type), ['text', 'data']);
+  assert.deepEqual(
+    row.parts.map((part) => part.type),
+    ['text', 'data'],
+  );
   assert.equal((row.parts[0] as { text: string }).text, '你好');
   const data = JSON.parse((row.parts.at(-1) as { data: { content: string } }).data.content);
   assert.equal(data.layout, 'dsh.user.content');
   assert.equal(data.rest.data.content[0].type, 'text');
-  assert.ok(!('text' in data.rest.data.content[0]), 'projected text must not be duplicated in rest');
+  assert.ok(
+    !('text' in data.rest.data.content[0]),
+    'projected text must not be duplicated in rest',
+  );
   assert.deepEqual(decoded.payload.data.content, [{ type: 'text', text: '你好' }]);
 });
 
@@ -78,25 +95,39 @@ test('projects each content shape to its documented layout', () => {
     const { row, decoded } = roundTrip(input);
     assert.equal(meta(row).encoding, 'projected');
     assert.equal(row.role, role);
-    assert.equal(JSON.parse((row.parts.at(-1) as { data: { content: string } }).data.content).layout, layout);
+    assert.equal(
+      JSON.parse((row.parts.at(-1) as { data: { content: string } }).data.content).layout,
+      layout,
+    );
     assert.deepEqual(decoded.payload, input.payload, layout);
   }
 });
 
 test('maps tool-call and tool-result fields to native part fields', () => {
-  const { row } = roundTrip(assistantEvent(1, [
-    { type: 'text', text: '调用工具' },
-    { type: 'tool-call', id: 'c1', name: 'run', arguments: '{"x":1}' },
-    { type: 'tool-call', id: 'c2', name: 'run2', arguments: '{}' },
-  ]));
+  const { row } = roundTrip(
+    assistantEvent(1, [
+      { type: 'text', text: '调用工具' },
+      { type: 'tool-call', id: 'c1', name: 'run', arguments: '{"x":1}' },
+      { type: 'tool-call', id: 'c2', name: 'run2', arguments: '{}' },
+    ]),
+  );
   assert.deepEqual(row.parts.slice(0, 3), [
     { type: 'text', text: '调用工具' },
     { type: 'tool_call', tool_call: { id: 'c1', name: 'run', arguments: '{"x":1}' } },
     { type: 'tool_call', tool_call: { id: 'c2', name: 'run2', arguments: '{}' } },
   ]);
   const result = roundTrip(toolResultEvent(2, 'c1', '结果'));
-  assert.deepEqual(result.row.parts[0], { type: 'tool_result', tool_result: { tool_call_id: 'c1', content: '结果' } });
-  assert.ok(!('toolCallId' in JSON.parse((result.row.parts.at(-1) as { data: { content: string } }).data.content).rest.data.message));
+  assert.deepEqual(result.row.parts[0], {
+    type: 'tool_result',
+    tool_result: { tool_call_id: 'c1', content: '结果' },
+  });
+  assert.ok(
+    !(
+      'toolCallId' in
+      JSON.parse((result.row.parts.at(-1) as { data: { content: string } }).data.content).rest.data
+        .message
+    ),
+  );
 });
 
 test('raw rows carry the full payload and system events round-trip', () => {
@@ -107,7 +138,10 @@ test('raw rows carry the full payload and system events round-trip', () => {
   assert.equal(row.parts.length, 1);
   assert.equal(row.parts[0].type, 'data');
   assert.equal((row.parts[0] as { data: { kind: string } }).data.kind, 'custom');
-  assert.equal((row.parts[0] as { data: { content: string } }).data.content, JSON.stringify(seed.payload));
+  assert.equal(
+    (row.parts[0] as { data: { content: string } }).data.content,
+    JSON.stringify(seed.payload),
+  );
   assert.deepEqual(decoded.payload, seed.payload);
 });
 
@@ -118,10 +152,15 @@ test('falls back to raw when projection is impossible', () => {
     userEvent(3, [{ type: 'text', text: '含\0' }]),
     userEvent(4, [{ type: 'text', text: '孤立\uD800' }]),
     userEvent(5, []),
-    assistantEvent(6, [{ type: 'text', text: 'a' }, { type: 'unknown', x: 1 }]),
+    assistantEvent(6, [
+      { type: 'text', text: 'a' },
+      { type: 'unknown', x: 1 },
+    ]),
     assistantEvent(7, [{ type: 'tool-call', id: 'bad.id', name: 'run', arguments: '{}' }]),
     assistantEvent(8, [{ type: 'tool-call', id: 'c1', name: 'x'.repeat(65), arguments: '{}' }]),
-    assistantEvent(9, [{ type: 'tool-call', id: 'c1', name: 'run', arguments: 'a'.repeat(CHAR_LIMIT + 1) }]),
+    assistantEvent(9, [
+      { type: 'tool-call', id: 'c1', name: 'run', arguments: 'a'.repeat(CHAR_LIMIT + 1) },
+    ]),
     assistantEvent(10, [{ type: 'tool-call', id: 'c1', name: 'run', arguments: { a: 1 } }]),
     toolCallEvent(11, 'c1', 'run', 'y'.repeat(600000)),
     toolResultEvent(12, 'bad.id', 'done'),
@@ -140,7 +179,10 @@ test('dialogue visibility requires projected non-tool text under append', () => 
   assert.equal(meta(dialogue.row).visibility, 'dialogue');
   const runtime = [
     userEvent(2, [{ type: 'text', text: '你好' }], { kind: 'system' }),
-    { ...userEvent(3, [{ type: 'text', text: '你好' }]), payload: { ...userEvent(3, [{ type: 'text', text: '你好' }]).payload, surfaceOp: 'replace' } } as DshEvent,
+    {
+      ...userEvent(3, [{ type: 'text', text: '你好' }]),
+      payload: { ...userEvent(3, [{ type: 'text', text: '你好' }]).payload, surfaceOp: 'replace' },
+    } as DshEvent,
     assistantEvent(4, [{ type: 'text', text: '你好' }], { interrupted: true }),
     assistantEvent(5, [{ type: 'text', text: '   ' }]),
     toolResultEvent(6, 'c1', '结果'),
@@ -159,14 +201,20 @@ test('data parts chunk at the character limit without splitting surrogate pairs'
     if (part.type === 'data') {
       assert.ok(part.data.content.length <= CHAR_LIMIT);
       const last = part.data.content.at(-1)!;
-      assert.ok(last.codePointAt(0)! < 0x10000 || last.codePointAt(0)! >= 0x10000, 'chunk must end on a code point boundary');
+      assert.ok(
+        last.codePointAt(0)! < 0x10000 || last.codePointAt(0)! >= 0x10000,
+        'chunk must end on a code point boundary',
+      );
     }
   }
   assert.equal((decoded.payload.data.content as Array<{ text: string }>)[0].text, text);
 });
 
 test('projected rows stay within the part limit or fall back to raw', () => {
-  const manyTexts = Array.from({ length: PART_LIMIT }, (_, i) => ({ type: 'text', text: String(i) }));
+  const manyTexts = Array.from({ length: PART_LIMIT }, (_, i) => ({
+    type: 'text',
+    text: String(i),
+  }));
   const within = roundTrip(userEvent(1, manyTexts));
   assert.equal(meta(within.row).encoding, 'raw', 'ten parts plus a data part exceed the limit');
   const projected = roundTrip(userEvent(2, manyTexts.slice(0, 9)));
@@ -175,8 +223,13 @@ test('projected rows stay within the part limit or fall back to raw', () => {
 
 test('decode rejects invalid rows', () => {
   const { row } = encoded(userEvent(1, [{ type: 'text', text: '你好' }]));
-  const wire = (seq: number): MessageRow & { seq: number } => ({ ...row, seq }) as MessageRow & { seq: number };
-  const rejects = (label: string, mutate: (copy: MessageRow & { seq: number }) => void, message = /Invalid/) => {
+  const wire = (seq: number): MessageRow & { seq: number } =>
+    ({ ...row, seq }) as MessageRow & { seq: number };
+  const rejects = (
+    label: string,
+    mutate: (copy: MessageRow & { seq: number }) => void,
+    message = /Invalid/,
+  ) => {
     const copy = structuredClone(wire(2));
     mutate(copy);
     assert.throws(() => dshCodec.decodeMessage(copy), { message }, label);
@@ -196,11 +249,15 @@ test('decode rejects invalid rows', () => {
   rejects('projection on a raw row', (copy) => {
     copy.meta = JSON.stringify({ ...meta(copy), encoding: 'raw' });
   });
-  rejects('unknown layout', (copy) => {
-    const data = JSON.parse((copy.parts.at(-1) as { data: { content: string } }).data.content);
-    data.layout = 'dsh.unknown';
-    (copy.parts.at(-1) as { data: { content: string } }).data.content = JSON.stringify(data);
-  }, /Unsupported message layout/);
+  rejects(
+    'unknown layout',
+    (copy) => {
+      const data = JSON.parse((copy.parts.at(-1) as { data: { content: string } }).data.content);
+      data.layout = 'dsh.unknown';
+      (copy.parts.at(-1) as { data: { content: string } }).data.content = JSON.stringify(data);
+    },
+    /Unsupported message layout/,
+  );
   rejects('non-data part in the tail', (copy) => {
     copy.parts.push({ type: 'text', text: 'x' });
   });
@@ -208,12 +265,23 @@ test('decode rejects invalid rows', () => {
     (copy.parts.at(-1) as { data: { content: string } }).data.content = '{';
   });
   assert.throws(() => dshCodec.decodeMessage(wire(0)), { message: /Invalid/ }, 'zero seq');
-  assert.throws(() => dshCodec.decodeMessage({ ...wire(2), parts: 'nope' } as unknown as MessageRow & { seq: number }), { message: /Invalid/ }, 'parts not an array');
+  assert.throws(
+    () =>
+      dshCodec.decodeMessage({ ...wire(2), parts: 'nope' } as unknown as MessageRow & {
+        seq: number;
+      }),
+    { message: /Invalid/ },
+    'parts not an array',
+  );
 });
 
 test('encode rejects invalid offsets and oversized raw payloads', () => {
-  assert.throws(() => dshCodec.encodeMessage(userEvent(0, [{ type: 'text', text: 'x' }]), -1), { message: /Invalid message position/ });
-  assert.throws(() => dshCodec.encodeMessage(userEvent(0, [{ type: 'text', text: 'x' }]), 1.5), { message: /Invalid message position/ });
+  assert.throws(() => dshCodec.encodeMessage(userEvent(0, [{ type: 'text', text: 'x' }]), -1), {
+    message: /Invalid message position/,
+  });
+  assert.throws(() => dshCodec.encodeMessage(userEvent(0, [{ type: 'text', text: 'x' }]), 1.5), {
+    message: /Invalid message position/,
+  });
   assert.throws(
     () =>
       dshCodec.encodeMessage(

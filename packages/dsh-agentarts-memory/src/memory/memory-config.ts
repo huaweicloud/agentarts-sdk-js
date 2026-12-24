@@ -21,7 +21,7 @@
  * Every value is validated here, which keeps `apply()` total — a bad config
  * degrades to defaults plus a warning rather than a failed activation.
  *
- * @module agentarts-dsh/memory/memory-config
+ * @module dsh-agentarts-memory/memory/memory-config
  */
 
 /** How recall participates in a turn. */
@@ -44,12 +44,6 @@ export interface ToolsConfig {
   enabled: boolean;
 }
 
-/** Post-session capture switch. */
-export interface CaptureConfig {
-  enabled: boolean;
-  maxMessages: number;
-}
-
 /** The resolved memory-feature configuration produced by {@link resolveConfig}. */
 export interface ResolvedMemoryConfig {
   enabled: boolean;
@@ -64,7 +58,6 @@ export interface ResolvedMemoryConfig {
   rerank: boolean;
   recall: RecallConfig;
   tools: ToolsConfig;
-  capture: CaptureConfig;
 }
 
 /** Readiness of the memory features: a space id and an API key. */
@@ -150,7 +143,6 @@ export interface RawMemoryConfig {
     minQueryChars?: number;
   };
   tools?: { enabled?: boolean };
-  capture?: { enabled?: boolean; maxMessages?: number };
 }
 
 function asString(value: unknown, fallback = ''): string {
@@ -178,7 +170,10 @@ function asNumber(
  * @param env - environment source
  * @returns the region
  */
-export function resolveRegion(raw: RawMemoryConfig | undefined, env: Record<string, string | undefined>): string {
+export function resolveRegion(
+  raw: RawMemoryConfig | undefined,
+  env: Record<string, string | undefined>,
+): string {
   const r = raw ?? {};
   return (
     asString(env[ENV_REGION]) ||
@@ -206,12 +201,13 @@ export function resolveRerank(env: Record<string, string | undefined>, fallback 
  * Resolve the namespace prefix of the cloud Session ids the memory features
  * own.
  *
- * The prefix is what keeps the memory features and the session persistence
- * layer apart when both write to the same AgentArts Space: persistence owns
- * the bare DSH session id, the memory features own `<prefix><dsh session id>`.
- * An empty value falls back to the default, because an empty prefix would put
- * both back in one namespace — exactly the collision the prefix exists to
- * prevent.
+ * The prefix is what keeps the `huawei_memory_save` short-term memory writes
+ * apart from the session persistence layer when both write to the same
+ * AgentArts Space: persistence owns the bare DSH session id (and is the only
+ * stream conversation memory is extracted from), the save tool owns
+ * `<prefix><dsh session id>`. An empty value falls back to the default,
+ * because an empty prefix would put both back in one namespace — exactly the
+ * collision the prefix exists to prevent.
  *
  * @param raw - bundle patch config
  * @param env - environment source
@@ -222,7 +218,11 @@ export function resolveSessionIdPrefix(
   env: Record<string, string | undefined>,
 ): string {
   const row = raw ?? {};
-  return asString(env[ENV_SESSION_ID_PREFIX]) || asString(row.sessionIdPrefix) || DEFAULT_SESSION_ID_PREFIX;
+  return (
+    asString(env[ENV_SESSION_ID_PREFIX]) ||
+    asString(row.sessionIdPrefix) ||
+    DEFAULT_SESSION_ID_PREFIX
+  );
 }
 
 /**
@@ -280,7 +280,6 @@ export function resolveConfig(
   const r = raw ?? {};
   const recall = r.recall ?? {};
   const tools = r.tools ?? {};
-  const capture = r.capture ?? {};
 
   // `recall.mode` is the switch. With no mode set the default is `tool`: no
   // injection, and the model decides whether to search. The older boolean still
@@ -324,10 +323,6 @@ export function resolveConfig(
     tools: {
       enabled: asBool(tools.enabled, true),
     },
-    capture: {
-      enabled: asBool(capture.enabled, false),
-      maxMessages: Math.round(asNumber(capture.maxMessages, 40, { min: 1, max: 400 })),
-    },
   };
 }
 
@@ -338,8 +333,12 @@ export function resolveConfig(
  * @param config - resolved configuration
  * @param env - environment source
  */
-export function checkReady(config: ResolvedMemoryConfig, env: Record<string, string | undefined>): Readiness {
-  if (!config.enabled) return { ok: false, reason: 'memory features disabled (memory.enabled: false)' };
+export function checkReady(
+  config: ResolvedMemoryConfig,
+  env: Record<string, string | undefined>,
+): Readiness {
+  if (!config.enabled)
+    return { ok: false, reason: 'memory features disabled (memory.enabled: false)' };
   if (config.spaceId === '') {
     return { ok: false, reason: `space id is not set (export ${ENV_SPACE_ID})` };
   }
@@ -360,6 +359,5 @@ export function describeSwitches(config: ResolvedMemoryConfig): string {
     `plugin ${flag(config.enabled)}`,
     `tools ${flag(config.tools.enabled)}`,
     `recall ${config.recall.mode}`,
-    `capture ${flag(config.capture.enabled)}`,
   ].join(' · ');
 }

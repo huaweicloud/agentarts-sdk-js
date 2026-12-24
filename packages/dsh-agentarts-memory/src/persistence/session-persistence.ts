@@ -43,8 +43,10 @@ function persistenceError(id: string, error: unknown): unknown {
       (error as { code?: string }).code ?? 'SESSION_FORK_PREFIX_NOT_PERSISTED',
     );
   }
-  if ((error as { kind?: string })?.kind === 'already_exists') return new SessionAlreadyExistsError(SessionId(id));
-  if ((error as { kind?: string })?.kind === 'not_found') return new SessionPersistenceNotFoundError(SessionId(id));
+  if ((error as { kind?: string })?.kind === 'already_exists')
+    return new SessionAlreadyExistsError(SessionId(id));
+  if ((error as { kind?: string })?.kind === 'not_found')
+    return new SessionPersistenceNotFoundError(SessionId(id));
   return error;
 }
 
@@ -72,29 +74,40 @@ export class DshSessionPersistence extends SessionPersistence {
     ctx.on('session/event', (session: { id: string }, event: SessionEvent) => {
       const handle = this.writers.get(session.id);
       if (handle && !handle.closed) {
-        handle.append([event]).catch((error: unknown) =>
-          ctx.logger.error(`Session persistence failed for ${session.id}: ${error}`),
-        );
+        handle
+          .appendLive(event)
+          .catch((error: unknown) =>
+            ctx.logger.error(`Session persistence failed for ${session.id}: ${error}`),
+          );
       }
     });
-    ctx.on('session/flush', (session: { id: string }) => this.writers.get(session.id)?.waitForDurability());
+    ctx.on('session/flush', (session: { id: string }) =>
+      this.writers.get(session.id)?.waitForDurability(),
+    );
     ctx.on('session/disposed', (session: { id: string }) => {
       const handle = this.writers.get(session.id);
       if (handle) {
-        handle.close().catch((error: unknown) =>
-          ctx.logger.error(`Session close failed for ${session.id}: ${error}`),
-        );
+        handle
+          .close()
+          .catch((error: unknown) =>
+            ctx.logger.error(`Session close failed for ${session.id}: ${error}`),
+          );
       }
     });
     ctx.effect(() => async () => {
       this.disposing = true;
       const results = await Promise.allSettled([...this.handles].map((h) => h.close()));
-      const errors = results.filter((r) => r.status === 'rejected').map((r) => (r as PromiseRejectedResult).reason);
+      const errors = results
+        .filter((r) => r.status === 'rejected')
+        .map((r) => (r as PromiseRejectedResult).reason);
       if (errors.length) throw new AggregateError(errors, 'Session persistence disposal failed');
     });
   }
 
-  async create(header: SessionHeader, options: SessionPersistenceCreateOptions = {}): Promise<DshSessionHandle> {
+  async create(
+    header: SessionHeader,
+    options: SessionPersistenceCreateOptions = {},
+  ): Promise<DshSessionHandle> {
     options.signal?.throwIfAborted();
     const meta = materializeCreateHeader(header);
     assertVersion(meta);
@@ -106,10 +119,18 @@ export class DshSessionPersistence extends SessionPersistence {
       // DSH 0.2.3 moved session construction out of dsh-session and exports log validation there.
       // checkSessionLog is resolved at runtime: a static named import would make this module
       // fail to load on DSH 0.2.2, which does not export it yet.
-      const SessionCtor = (dshSessionExports as { Session?: { create(...args: unknown[]): unknown } }).Session;
+      const SessionCtor = (
+        dshSessionExports as { Session?: { create(...args: unknown[]): unknown } }
+      ).Session;
       const checkLog = (
         dshSessionExports as unknown as {
-          checkSessionLog?: (id: unknown, header: unknown, events: readonly unknown[], inherited: unknown, mode: string) => void;
+          checkSessionLog?: (
+            id: unknown,
+            header: unknown,
+            events: readonly unknown[],
+            inherited: unknown,
+            mode: string,
+          ) => void;
         }
       ).checkSessionLog;
       if (SessionCtor) SessionCtor.create(meta.id, events, meta, inherited);
@@ -119,7 +140,11 @@ export class DshSessionPersistence extends SessionPersistence {
     const seed: Record<string, unknown> = { inherited_event_count: inherited };
     if (deferredSeed) seed.initial_event_count = inherited + 1;
     if (parent) {
-      if (!Number.isSafeInteger(parent.endSeq) || parent.endSeq < 0 || parent.endSeq > events.length) {
+      if (
+        !Number.isSafeInteger(parent.endSeq) ||
+        parent.endSeq < 0 ||
+        parent.endSeq > events.length
+      ) {
         throw new RangeError('Invalid fork prefix');
       }
       Object.assign(seed, {
@@ -130,7 +155,14 @@ export class DshSessionPersistence extends SessionPersistence {
     }
     return this.openWriter(
       meta.id,
-      () => this.journal.create(meta.id, 'dsh/v1', meta as unknown as Record<string, unknown>, seed, options),
+      () =>
+        this.journal.create(
+          meta.id,
+          'dsh/v1',
+          meta as unknown as Record<string, unknown>,
+          seed,
+          options,
+        ),
       deferredSeed,
     );
   }
@@ -141,7 +173,7 @@ export class DshSessionPersistence extends SessionPersistence {
     options: { signal?: AbortSignal } = {},
   ): Promise<DshSessionHandle> {
     options.signal?.throwIfAborted();
-    if (access === 'write') return this.openWriter(id, () => this.journal.open(id));
+    if (access === 'write') return this.openWriter(id, () => this.journal.open(id, options.signal));
     const head = await this.journal.head(id, options.signal, { allowMissing: true });
     if (head === undefined) throw new SessionPersistenceNotFoundError(id);
     return this.track(id, head);
@@ -174,16 +206,27 @@ export class DshSessionPersistence extends SessionPersistence {
     if (runtime.format !== 'dsh/v1') throw new Error('Unsupported DSH session format');
     assertStoredId(id, runtime.header as unknown as SessionHeader);
     assertVersion(runtime.header as unknown as SessionHeader);
-    const handle = new DshSessionHandle(this.journal, id, head, runtime, writer, deferredSeed, (closed) => {
-      this.handles.delete(closed);
-      if (this.writers.get(id) === closed) this.writers.delete(id);
-    });
+    const handle = new DshSessionHandle(
+      this.journal,
+      id,
+      head,
+      runtime,
+      writer,
+      deferredSeed,
+      (closed) => {
+        this.handles.delete(closed);
+        if (this.writers.get(id) === closed) this.writers.delete(id);
+      },
+    );
     this.handles.add(handle);
     if (writer) this.writers.set(id, handle);
     return handle;
   }
 
-  async stat(id: SessionId, options: { signal?: AbortSignal } = {}): Promise<SessionPersistenceSnapshot | undefined> {
+  async stat(
+    id: SessionId,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<SessionPersistenceSnapshot | undefined> {
     options.signal?.throwIfAborted();
     try {
       const head = await this.journal.head(id, options.signal, { allowMissing: true });
@@ -203,7 +246,9 @@ export class DshSessionPersistence extends SessionPersistence {
     return this.openWriter(SessionId(target), () => this.journal.forkRuntimeSession(id, target));
   }
 
-  async list(options: { signal?: AbortSignal } = {}): Promise<readonly SessionPersistenceSnapshot[]> {
+  async list(
+    options: { signal?: AbortSignal } = {},
+  ): Promise<readonly SessionPersistenceSnapshot[]> {
     const entries: SessionPersistenceSnapshot[] = [];
     for await (const item of this.journal.listSessions({ signal: options.signal })) {
       const snapshot = await this.stat(SessionId(item.id), options);
@@ -213,9 +258,13 @@ export class DshSessionPersistence extends SessionPersistence {
   }
 
   async flush(): Promise<void> {
-    const writers = [...this.writers.values()].filter((handle) => handle !== null) as DshSessionHandle[];
+    const writers = [...this.writers.values()].filter(
+      (handle) => handle !== null,
+    ) as DshSessionHandle[];
     const results = await Promise.allSettled(writers.map((handle) => handle.waitForDurability()));
-    const errors = results.filter((r) => r.status === 'rejected').map((r) => (r as PromiseRejectedResult).reason);
+    const errors = results
+      .filter((r) => r.status === 'rejected')
+      .map((r) => (r as PromiseRejectedResult).reason);
     if (errors.length) throw new AggregateError(errors, 'DSH session flush failed');
   }
 }
@@ -292,15 +341,41 @@ class DshSessionHandle implements SessionHandle {
     } as SessionHandleReadResult;
   }
 
-  async append(events: readonly SessionEvent[], options: { signal?: AbortSignal } = {}): Promise<void> {
+  async append(
+    events: readonly SessionEvent[],
+    options: { signal?: AbortSignal } = {},
+  ): Promise<void> {
+    return this.#append(events, options, false);
+  }
+
+  /** One live event from the `session/event` listener; a synchronous failure latches the queue. */
+  async appendLive(event: SessionEvent): Promise<void> {
+    return this.#append([event], {}, true);
+  }
+
+  async #append(
+    events: readonly SessionEvent[],
+    options: { signal?: AbortSignal },
+    live: boolean,
+  ): Promise<void> {
     this.check('append', true);
     options.signal?.throwIfAborted();
-    const batch = validateStoredEvents(this.header, [...materializeAppendBatch(events)]);
-    if (!batch.length) return;
-    assertContiguous(this.id, batch, batch[0].seq);
-    if (!this.deferredSeed) {
+    let batch: SessionEvent[];
+    let pending: Promise<void> | undefined;
+    try {
+      batch = validateStoredEvents(this.header, [...materializeAppendBatch(events)]);
+      if (!batch.length) return;
+      assertContiguous(this.id, batch, batch[0].seq);
+      if (!this.deferredSeed)
+        pending = this.writer.append(records(batch), batch[0].seq, undefined, options.signal);
+    } catch (error) {
+      // Record synchronous listener failures before a same-turn flush can run.
+      if (live) this.writer.fail(error);
+      throw persistenceError(this.id, error);
+    }
+    if (pending) {
       try {
-        await this.writer.append(records(batch), batch[0].seq, undefined, options.signal);
+        await pending;
       } catch (error) {
         throw persistenceError(this.id, error);
       }
@@ -317,7 +392,11 @@ class DshSessionHandle implements SessionHandle {
     try {
       // The whole inherited history is one durable operation, so a flush taken
       // mid-seed waits for every batch instead of the first one that landed.
-      await this.writer.appendAll([...this.journal.batches(records(batch))], batch[0].seq, options.signal);
+      await this.writer.appendAll(
+        [...this.journal.batches(records(batch))],
+        batch[0].seq,
+        options.signal,
+      );
     } catch (error) {
       await this.retire(error);
       throw persistenceError(this.id, error);
