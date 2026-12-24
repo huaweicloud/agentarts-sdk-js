@@ -58,6 +58,18 @@ function serve(response: Response) {
     };
   };
 }
+function signedClient() {
+  vi.stubEnv('HUAWEICLOUD_SDK_AK', 'example-ak');
+  vi.stubEnv('HUAWEICLOUD_SDK_SK', 'example-sk');
+  vi.stubEnv('HUAWEICLOUD_SDK_PROJECT_ID', 'example-project');
+  vi.stubEnv('HUAWEICLOUD_SDK_IDP_ID', undefined);
+  return new RuntimeClient({
+    signMode: SignMode.V11_HMAC_SHA256,
+    dataEndpoint: base,
+    regionId: 'cn-southwest-2',
+  });
+}
+
 async function collect<T>(events: AsyncIterable<T>) {
   const all: T[] = [];
   for await (const event of events) all.push(event);
@@ -142,7 +154,7 @@ it('maps REST bodies, path segments, tenant, query and endpoint separately', asy
       'a2a-version': '1.0',
     },
   });
-  request = serve(Response.json(task));
+  request = serve(Response.json({ ...task, id: 'a/b?' }));
   await client.invokeA2a(
     ...args,
     { method: 'GetTask', params: { tenant: 'team', id: 'a/b?', historyLength: 0 } },
@@ -240,15 +252,7 @@ it('decodes AG-UI text, tools and completion over split UTF-8, CRLF and multilin
 });
 
 it('preserves terminal AG-UI error events and signs V11 without a bearer token', async () => {
-  vi.stubEnv('HUAWEICLOUD_SDK_AK', 'example-ak');
-  vi.stubEnv('HUAWEICLOUD_SDK_SK', 'example-sk');
-  vi.stubEnv('HUAWEICLOUD_SDK_PROJECT_ID', 'example-project');
-  vi.stubEnv('HUAWEICLOUD_SDK_IDP_ID', undefined);
-  const signed = new RuntimeClient({
-    signMode: SignMode.V11_HMAC_SHA256,
-    dataEndpoint: base,
-    regionId: 'cn-southwest-2',
-  });
+  const signed = signedClient();
   const event = { type: 'RUN_ERROR', message: 'failed' };
   const request = serve(sse(data(event)));
   expect(await collect(await signed.invokeAgui(...args, input))).toEqual([event]);
@@ -463,4 +467,163 @@ it('preserves A2A HTTP+JSON error details from an SSE error frame', async () => 
     message: 'gone',
     data: error.details,
   });
+});
+
+for (const binding of ['JSONRPC', 'HTTP+JSON'] as const) {
+  const wrap = (result: unknown) => (binding === 'JSONRPC' ? rpc(result) : result);
+  const subscribe = { method: 'SubscribeToTask', id: 0, params: { id: task.id } } as const;
+  const other = { ...task, id: 'other' };
+
+  it.each(['GetTask', 'CancelTask'] as const)(
+    binding + ' rejects a different task from %s even with a matching request ID',
+    async (method) => {
+      serve(Response.json(wrap(other)));
+      const params = { id: task.id };
+      const reply = client.invokeA2a(...args, { id: 0, method, params }, { binding });
+      params.id = other.id; // A later caller mutation must not change the expected response.
+      await expect(reply).rejects.toMatchObject({ name: 'RuntimeProtocolError' });
+    },
+  );
+
+  it(
+    binding + ' rejects a foreign terminal event before delivery and releases the reader',
+    async () => {
+      const update = (taskId: string, state: string) => ({
+        statusUpdate: { taskId, contextId: 'ctx', status: { state } },
+      });
+      const frames = [
+        { task },
+        update(other.id, 'TASK_STATE_COMPLETED'),
+        update(task.id, 'TASK_STATE_FAILED'),
+      ];
+      const cancel = vi.fn();
+      serve(
+        sse(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(
+                new TextEncoder().encode(frames.map((frame) => data(wrap(frame))).join('')),
+              );
+            },
+            cancel,
+          }),
+        ),
+      );
+      const stream = await client.invokeA2a(...args, subscribe, { binding });
+      expect((await stream.next()).value).toEqual({ task });
+      await expect(stream.next()).rejects.toMatchObject({ name: 'RuntimeProtocolError' });
+      expect(cancel).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    ['task', { task: other }],
+    ['message', { message: { ...send.params.message, taskId: other.id } }],
+    [
+      'artifact',
+      {
+        artifactUpdate: {
+          taskId: other.id,
+          contextId: 'ctx',
+          artifact: { artifactId: 'a', parts: [{ text: 'other' }] },
+        },
+      },
+    ],
+  ] as const)(binding + ' rejects a foreign %s on a task subscription', async (_, frame) => {
+    serve(sse(data(wrap(frame))));
+    const stream = await client.invokeA2a(...args, subscribe, { binding });
+    await expect(stream.next()).rejects.toMatchObject({ name: 'RuntimeProtocolError' });
+  });
+
+  const update = { taskId: task.id, contextId: task.contextId };
+  const badMessage = { ...send.params.message, parts: [null] };
+  const badArtifact = { artifactId: 'a', parts: 42 };
+  it.each([
+    ['artifact parts', { artifactUpdate: { ...update, artifact: badArtifact } }],
+    ['missing parts', { artifactUpdate: { ...update, artifact: { artifactId: 'a' } } }],
+    ['message part', { message: badMessage }],
+    [
+      'status message',
+      { statusUpdate: { ...update, status: { ...task.status, message: badMessage } } },
+    ],
+    ['task artifacts', { task: { ...task, artifacts: [badArtifact] } }],
+    ['task history', { task: { ...task, history: [badMessage] } }],
+  ] as const)(binding + ' rejects invalid %s before yielding a frame', async (_, frame) => {
+    serve(sse(data(wrap(frame))));
+    const events = await client.invokeA2a(
+      ...args,
+      { ...send, method: 'SendStreamingMessage' },
+      { binding },
+    );
+    await expect(events.next()).rejects.toMatchObject({ name: 'RuntimeProtocolError' });
+  });
+
+  it(binding + ' checks nested parts in non-streaming messages and task lists', async () => {
+    for (const part of [
+      null,
+      {},
+      { text: 3 },
+      { raw: false },
+      { url: 2 },
+      { data: null, text: 'both' },
+      { text: 'a', mediaType: 42 },
+    ]) {
+      serve(Response.json(wrap({ message: { ...send.params.message, parts: [part] } })));
+      await expect(client.invokeA2a(...args, send, { binding })).rejects.toMatchObject({
+        name: 'RuntimeProtocolError',
+      });
+    }
+    serve(
+      Response.json(
+        wrap({ tasks: [{ ...task, status: { ...task.status, message: badMessage } }] }),
+      ),
+    );
+    await expect(
+      client.invokeA2a(...args, { method: 'ListTasks', id: 0, params: {} }, { binding }),
+    ).rejects.toMatchObject({ name: 'RuntimeProtocolError' });
+  });
+
+  it(
+    binding + ' preserves valid structured, binary, URL and text parts in a subscription',
+    async () => {
+      const parts = [
+        { data: null },
+        { data: { k: [1] } },
+        { raw: 'AQI=', filename: 'x' },
+        { url: 'https://example.test/a' },
+        { text: 'ok' },
+      ];
+      const artifact = { artifactId: 'a', parts };
+      const frames = [
+        { artifactUpdate: { ...update, artifact } },
+        {
+          task: {
+            ...task,
+            history: [{ ...send.params.message, parts }],
+            artifacts: [artifact],
+            status: { state: 'TASK_STATE_COMPLETED' },
+          },
+        },
+      ];
+      serve(sse(frames.map((frame) => data(wrap(frame))).join('')));
+      expect(await collect(await client.invokeA2a(...args, subscribe, { binding }))).toEqual(
+        frames,
+      );
+    },
+  );
+}
+
+it('delivers AG-UI RUN_ERROR with an error extension without A2A unwrapping', async () => {
+  const event = { type: 'RUN_ERROR', message: 'bad', error: { message: 'wrapped' } };
+  serve(sse(data(started) + data(event)));
+  expect(await collect(await client.invokeAgui(...args, input))).toEqual([started, event]);
+});
+
+it('keeps the original cancellation target on the wire while V11 signing awaits credentials', async () => {
+  const request = serve(Response.json(rpc(task)));
+  const params = { id: task.id };
+  const result = signedClient().invokeA2a(...args, { id: 0, method: 'CancelTask', params });
+  params.id = 'other';
+  await expect(result).resolves.toEqual(task);
+  expect(request().body.params.id).toBe(task.id);
 });

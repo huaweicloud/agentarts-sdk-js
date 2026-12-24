@@ -37,6 +37,7 @@ export interface ProtocolRequest {
   stream?: boolean;
   rest?: boolean;
   rpcId?: A2aRequest['id'];
+  expectedTaskId?: string;
 }
 
 function segment(value: string): string {
@@ -67,20 +68,29 @@ export function a2aRequest(
   ) {
     throw new TypeError('Invalid A2A request');
   }
+  // An RPC id correlates envelopes, not the task inside a result or stream.
+  const targeted = method === 'GetTask' || method === 'CancelTask' || method === 'SubscribeToTask';
+  const expectedTaskId = targeted ? params.id : undefined;
+  if (targeted && (typeof expectedTaskId !== 'string' || !expectedTaskId)) {
+    throw new TypeError('Expected an A2A task ID');
+  }
   const stream = streamingOperations[method];
   if (binding === 'JSONRPC') {
     const id = request.id === undefined ? randomUUID() : request.id;
+    // V11 signing can yield before serialization. Keep the wire target and validation in sync.
+    const rpcParams = targeted ? { ...params, id: expectedTaskId } : params;
     return {
       method: 'POST',
       path: '/a2a',
       stream,
       rpcId: id,
-      body: { jsonrpc: '2.0', method, params, id },
+      expectedTaskId,
+      body: { jsonrpc: '2.0', method, params: rpcParams, id },
     };
   }
   if (binding !== 'HTTP+JSON') throw new TypeError('Unsupported A2A binding');
   const base = '/a2a/rest' + (params.tenant ? '/' + segment(params.tenant) : '');
-  const common = { rest: true, stream };
+  const common = { rest: true, stream, expectedTaskId };
   switch (request.method) {
     case 'SendMessage':
     case 'SendStreamingMessage':
@@ -121,7 +131,7 @@ function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function unwrap(value: unknown, id?: A2aRequest['id']): Record<string, unknown> {
+function unwrapA2a(value: unknown, id?: A2aRequest['id']): Record<string, unknown> {
   if (!object(value)) throw new RuntimeProtocolError('Expected a JSON object');
   if (object(value.error)) {
     const { message, code, data } = value.error;
@@ -140,7 +150,7 @@ function unwrap(value: unknown, id?: A2aRequest['id']): Record<string, unknown> 
 
 export function agentCard(result: RequestResult): A2aAgentCard {
   if (!result.streaming) {
-    const card = unwrap(result.data);
+    const card = unwrapA2a(result.data);
     if (
       typeof card.name === 'string' &&
       typeof card.version === 'string' &&
@@ -161,25 +171,63 @@ export function agentCard(result: RequestResult): A2aAgentCard {
   throw new RuntimeProtocolError('Invalid A2A Agent Card');
 }
 
+function isPart(value: unknown): boolean {
+  if (!object(value)) return false;
+  // A2A content is a oneof. The data arm can hold any JSON value, including null.
+  const arms = ['text', 'raw', 'url', 'data'].filter((key) => Object.hasOwn(value, key));
+  if (arms.length !== 1) return false;
+  const arm = arms[0]!;
+  return (
+    (arm === 'data' || typeof value[arm] === 'string') &&
+    (value.mediaType === undefined || typeof value.mediaType === 'string') &&
+    (value.filename === undefined || typeof value.filename === 'string') &&
+    (value.metadata === undefined || object(value.metadata))
+  );
+}
+
+function hasParts(value: Record<string, unknown>): boolean {
+  return Array.isArray(value.parts) && value.parts.length > 0 && value.parts.every(isPart);
+}
+
+function isMessage(value: unknown): boolean {
+  return (
+    object(value) &&
+    typeof value.messageId === 'string' &&
+    (value.role === 'ROLE_AGENT' || value.role === 'ROLE_USER') &&
+    (value.taskId === undefined || typeof value.taskId === 'string') &&
+    (value.contextId === undefined || typeof value.contextId === 'string') &&
+    hasParts(value)
+  );
+}
+
+function isArtifact(value: unknown): boolean {
+  return object(value) && typeof value.artifactId === 'string' && hasParts(value);
+}
+
+function isStatus(value: unknown): boolean {
+  return (
+    object(value) &&
+    typeof value.state === 'string' &&
+    (value.message === undefined || isMessage(value.message))
+  );
+}
+
 function isTask(value: unknown): value is A2aTask {
   return (
     object(value) &&
     typeof value.id === 'string' &&
     typeof value.contextId === 'string' &&
-    object(value.status) &&
-    typeof value.status.state === 'string'
+    isStatus(value.status) &&
+    (value.artifacts === undefined ||
+      (Array.isArray(value.artifacts) && value.artifacts.every(isArtifact))) &&
+    (value.history === undefined ||
+      (Array.isArray(value.history) && value.history.every(isMessage)))
   );
 }
 
 function isSendResult(value: Record<string, unknown>): value is A2aSendResult {
   if ('task' in value) return !('message' in value) && isTask(value.task);
-  const { message } = value;
-  return (
-    object(message) &&
-    typeof message.messageId === 'string' &&
-    (message.role === 'ROLE_AGENT' || message.role === 'ROLE_USER') &&
-    Array.isArray(message.parts)
-  );
+  return isMessage(value.message);
 }
 
 function isTaskList(value: unknown): value is A2aTaskList {
@@ -198,25 +246,26 @@ function isTaskList(value: unknown): value is A2aTaskList {
   );
 }
 
-function decodeUpdate(value: Record<string, unknown>): A2aStreamEvent {
+function checkTaskId(expected: string | undefined, actual: string | undefined): void {
+  if (expected !== undefined && actual !== expected) {
+    throw new RuntimeProtocolError('A2A response belongs to a different task');
+  }
+}
+
+function decodeUpdate(value: Record<string, unknown>, expectedTaskId?: string): A2aStreamEvent {
   const fields = ['task', 'message', 'statusUpdate', 'artifactUpdate'];
   if (fields.filter((key) => key in value).length !== 1) {
     throw new RuntimeProtocolError('Expected one A2A stream payload');
   }
-  if (isSendResult(value)) return value;
+  if (isSendResult(value)) {
+    checkTaskId(expectedTaskId, value.task ? value.task.id : value.message.taskId);
+    return value;
+  }
   const update = value.statusUpdate ?? value.artifactUpdate;
   if (object(update) && typeof update.taskId === 'string' && typeof update.contextId === 'string') {
-    if (
-      object(update.status) &&
-      typeof update.status.state === 'string' &&
-      value.statusUpdate === update
-    )
-      return value as A2aStreamEvent;
-    if (
-      object(update.artifact) &&
-      typeof update.artifact.artifactId === 'string' &&
-      value.artifactUpdate === update
-    )
+    checkTaskId(expectedTaskId, update.taskId);
+    if (value.statusUpdate === update && isStatus(update.status)) return value as A2aStreamEvent;
+    if (value.artifactUpdate === update && isArtifact(update.artifact))
       return value as A2aStreamEvent;
   }
   throw new RuntimeProtocolError('Invalid A2A stream event');
@@ -241,19 +290,30 @@ export function a2aResponse(
   request: ProtocolRequest,
   result: RequestResult,
 ): A2aResults[A2aRequest['method']] {
-  if (request.stream) return protocolStream(result, request.rpcId, decodeUpdate, complete);
+  if (request.stream) {
+    // A2A can reject a streaming operation with a JSON error before switching to SSE.
+    if (!result.streaming) unwrapA2a(result.data, request.rpcId);
+    return protocolStream(
+      result,
+      (value) => decodeUpdate(unwrapA2a(value, request.rpcId), request.expectedTaskId),
+      complete,
+    );
+  }
   if (result.streaming) {
     result.close();
     throw new RuntimeProtocolError('Expected A2A JSON response');
   }
-  const value = unwrap(result.data, request.rpcId);
+  const value = unwrapA2a(result.data, request.rpcId);
   switch (method) {
     case 'SendMessage':
       if (isSendResult(value)) return value;
       break;
     case 'GetTask':
     case 'CancelTask':
-      if (isTask(value)) return value;
+      if (isTask(value)) {
+        checkTaskId(request.expectedTaskId, value.id);
+        return value;
+      }
       break;
     case 'ListTasks':
       if (isTaskList(value)) return value;
@@ -269,7 +329,6 @@ export function aguiStream(
 ) {
   return protocolStream<AguiEvent>(
     result,
-    undefined,
     (value) => {
       const event = schema.safeParse(value);
       if (!event.success) throw new RuntimeProtocolError('Invalid AG-UI event');
@@ -288,8 +347,7 @@ export function aguiStream(
 
 function protocolStream<T>(
   result: RequestResult,
-  rpcId: A2aRequest['id'],
-  decode: (value: Record<string, unknown>) => T,
+  decode: (value: unknown) => T,
   terminal: (event: T) => boolean,
 ): AsyncGenerator<T> {
   if (
@@ -297,15 +355,13 @@ function protocolStream<T>(
     responseMediaType(result.headers['content-type']) !== 'text/event-stream'
   ) {
     result.close();
-    // JSON-RPC can reject a streaming operation before switching to SSE.
-    if (!result.streaming) unwrap(result.data, rpcId);
     throw new RuntimeProtocolError('Expected text/event-stream');
   }
   return consumeSse(result, async function* (signal) {
     let last: T | undefined;
     try {
       for await (const frame of readFrames(result, signal)) {
-        const event = decode(unwrap(frame.data, rpcId));
+        const event = decode(frame.data);
         if (terminal(event)) {
           last = event;
           break;
