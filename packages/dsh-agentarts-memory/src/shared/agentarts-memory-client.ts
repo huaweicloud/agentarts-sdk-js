@@ -342,7 +342,11 @@ export class AgentArtsMemoryClient {
       return service.response?.status === 204 ? undefined : result;
     } catch (error) {
       signal?.throwIfAborted();
-      if (!(error instanceof MemoryAPIException) || error.statusCode < 300) throw error;
+      if (
+        !(error instanceof MemoryAPIException) ||
+        (error.statusCode !== 0 && error.statusCode < 300)
+      )
+        throw error;
       throw requestError(error, service.response?.headers.get('Retry-After') ?? null);
     } finally {
       service.disposeAbortListener();

@@ -33,6 +33,8 @@
 #   memory.recall.mode        -> tool (default) | auto | off
 #
 # You can also flip the single row off in Plugins instead of editing this file.
+- id: session-persistence-jsonl
+  disabled: true
 - insert:
     - id: dsh-agentarts-memory
       name: '@huaweicloud/dsh-agentarts-memory'
