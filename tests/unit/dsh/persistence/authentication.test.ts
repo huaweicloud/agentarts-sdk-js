@@ -108,6 +108,13 @@ test('plugin defaults to Bearer and signs IAM requests with the metadata token',
   let journal: SessionJournal | undefined;
   let persistence: ((header: unknown) => Promise<{ session: { id: string } }>) | undefined;
   const context = {
+    effect(run: () => unknown) {
+      const dispose = run();
+      return typeof dispose === 'function' ? dispose : () => {};
+    },
+    // The memory features mount with the shared transport; a no-op tool
+    // registry keeps this test focused on the persistence auth flow.
+    tools: { register: () => () => {} },
     plugin(service: any, registeredJournal: SessionJournal) {
       journal = registeredJournal;
       persistence = service.prototype.create.bind({

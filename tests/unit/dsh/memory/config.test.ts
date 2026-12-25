@@ -38,7 +38,7 @@ test('resolveConfig fills every default', () => {
       timeoutMs: 1000,
       topK: 5,
       minScore: 0.35,
-      maxInjectTokens: 600,
+      tokenBudget: 600,
       cacheMs: 60000,
       minQueryChars: 8,
     },

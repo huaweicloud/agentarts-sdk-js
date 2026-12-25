@@ -96,7 +96,6 @@ function makeCtx() {
     tools: [] as ToolDefinition[],
     listeners: [] as Array<{ name: string; handler: any }>,
     sections: [] as Array<{ name: string; order: number; text: string }>,
-    commands: [] as Array<{ name: string; handler: any }>,
     effects: [] as Array<() => void>,
   };
   const actors = new WeakMap<object, string | null>();
@@ -113,8 +112,6 @@ function makeCtx() {
     get(name: string) {
       if (name === 'systemPrompt')
         return { section: (section: any) => (log.sections.push(section), () => {}) };
-      if (name === 'commands')
-        return { register: (command: any) => (log.commands.push(command), () => {}) };
       if (name === 'agentartsMemoryActor')
         return { forSession: (session: object) => actors.get(session) };
       return undefined;
@@ -153,10 +150,9 @@ test('the master switch registers nothing at all', () => {
       tools: log.tools.length,
       listeners: log.listeners.length,
       sections: log.sections.length,
-      commands: log.commands.length,
       effects: log.effects.length,
     },
-    { tools: 0, listeners: 0, sections: 0, commands: 0, effects: 0 },
+    { tools: 0, listeners: 0, sections: 0, effects: 0 },
   );
 });
 
@@ -164,7 +160,6 @@ test('an unconfigured plugin stays mounted but offers no tools', () => {
   const { ctx, log } = makeCtx();
   applyMemoryFeatures(ctx, CONFIGURED('http://127.0.0.1:1'), {});
   assert.equal(log.tools.length, 0, 'no tool that cannot work');
-  assert.equal(log.commands.length, 1, 'status command remains available');
   // The default recall mode is `tool`: no pre-step listener is registered.
   assert.deepEqual(
     log.listeners.map((listener) => listener.name),
@@ -190,10 +185,6 @@ test('an environment-only deployment is ready and reaches the stub', async () =>
         AGENTARTS_MEMORY_DATA_ENDPOINT: stub.url,
       },
     );
-
-    const status = await log.commands[0]!.handler({ rawInput: '' });
-    assert.match(status.text, /status: ready/);
-    assert.match(status.text, /space-from-env/);
 
     const search = log.tools.find((tool) => tool.name === 'huawei_memory_search');
     assert.ok(search, 'tools are registered when env supplies space + key');
@@ -304,7 +295,7 @@ test('a hit dropped by the token budget is still eligible in a later step', asyn
           mode: 'auto',
           minQueryChars: 1,
           minScore: 0,
-          maxInjectTokens: 600,
+          tokenBudget: 600,
           cacheMs: 0,
         },
         tools: { enabled: false },
@@ -483,37 +474,4 @@ test('an explicit tool search uses the operator timeout, not the recall deadline
   }
 });
 
-test('the status command reports switches and endpoint', async () => {
-  const stub = await startStub();
-  try {
-    const { ctx, log } = makeCtx();
-    applyMemoryFeatures(ctx, CONFIGURED(stub.url, {}), { STUB_MEMORY_KEY: 'stub-key' });
-    const status = await log.commands[0]!.handler({ rawInput: '' });
-    assert.equal(status.kind, 'success');
-    assert.match(status.text, /switches: plugin on · tools on · recall tool/);
-    assert.match(status.text, /status: ready/);
-    assert.match(status.text, new RegExp(`endpoint: ${stub.url}`));
-    assert.match(status.text, /extraction: off/);
-    assert.match(status.text, /agentarts help/);
-  } finally {
-    await stub.close();
-  }
-});
 
-test('/agentarts help lists what the plugin does and what it does not', async () => {
-  const { ctx, log } = makeCtx();
-  applyMemoryFeatures(ctx, CONFIGURED('http://127.0.0.1:1', { recall: { mode: 'tool' } }), {
-    STUB_MEMORY_KEY: 'stub-key',
-  });
-
-  const help = await log.commands[0]!.handler({ rawInput: 'help' });
-  assert.equal(help.kind, 'success');
-  assert.match(help.text, /what this plugin can do/);
-  assert.match(help.text, /huawei_memory_search/);
-  assert.match(help.text, /agent tools \(on\)/);
-  assert.match(help.text, /not provided/);
-  assert.match(help.text, /recall tool/);
-  assert.match(help.text, /memory extraction \(off\)/);
-  assert.match(help.text, /never re-reported/);
-  assert.match(help.text, /status: ready/);
-});

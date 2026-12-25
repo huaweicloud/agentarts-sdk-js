@@ -1,7 +1,8 @@
 # AgentArts DSH memory
 
-One DeepSeek Harness (DSH) Cordis plugin, three AgentArts capabilities on one
-stream:
+DeepSeek Harness (DSH) 的 AgentArts 记忆插件：会话事件持久化到云端，记忆直接从
+会话日志提取，检索结果按需注入对话。一条会话流、一套部署配置、一对平台身份
+（actor/assistant）：
 
 - **会话持久化（始终启用）**：把 DSH 会话事件日志实时写入 AgentArts 记忆库的
   `/messages`，支持跨进程恢复、fork 与列表。DSH 事件与 Messages 入参的编码映射见
@@ -13,10 +14,6 @@ stream:
   ——`huawei_memory_search` 检索工具、三种召回模式（auto / tool / off，默认 tool）。
   `huawei_memory_save` 当前为占位 no-op：写入记忆将改用专门的记忆写入接口，不再走
   会话消息流（add_messages）。
-
-本包由 `dsh-agentarts-session-persistence`（含抽取能力）与 `dsh-agentarts-memory`
-两个插件合并而来，部署坐标（Space、endpoint、API Key）与平台身份（actor/assistant）
-共享一份。
 
 ## 云端 Session：一条对话流
 
@@ -66,12 +63,10 @@ dsh --profile tui
 `spaceId` 优先读取非空环境变量，其次读取 Cordis 配置。`apiKey` 是秘密字段，显式非
 空值优先于环境变量，建议通过环境变量注入。
 
-**IAM 模式**只影响会话持久化：它从 [AgentArts 运行时 metadata
+**IAM 模式**：插件从 [AgentArts 运行时 metadata
 服务](https://support.huaweicloud.com/highcode-agentarts/agentarts_10_226.html) 获取
 临时 AK/SK 与 `SecurityToken`，进程内缓存并在到期前刷新，用 V11 签名调用数据面。
-记忆功能使用独立的 Bearer-only 客户端——IAM 模式下若未同时导出
-`HUAWEICLOUD_SDK_MEMORY_API_KEY`，记忆功能保持挂载但 inactive（工具/召回/save 不可用），
-会话持久化不受影响。
+会话持久化与记忆功能共用这一个传输与凭据链，IAM 下全部可用。
 
 ## 插件配置
 
@@ -96,7 +91,7 @@ dsh --profile tui
         timeoutMs: 1000           # 模型前的搜索截止时间
         topK: 5
         minScore: 0.35
-        maxInjectTokens: 600
+        tokenBudget: 600
         cacheMs: 60000
         minQueryChars: 8
       tools:
@@ -121,14 +116,6 @@ dsh --profile tui
 召回用独立的短截止时间（`recall.timeoutMs`，默认 1000ms，因为它挡在模型前面）；
 检索用 `timeoutMs`（5000ms）。开启提取后，工具参数与结果可能进入记忆，请先确认
 记忆库的敏感内容策略。
-
-会话内命令：
-
-```
-/agentarts                 # 开关状态、space、就绪度
-/agentarts help            # 能力与限制清单（按当前开关渲染）
-/agentarts search 数据库    # 绕过模型直接查询云端记忆
-```
 
 不提供的：召回记忆无引用回溯；无平台合并/去重的控制；无删除工具；不是实时数据源。
 
@@ -163,7 +150,8 @@ pnpm vitest run tests/unit/dsh
   （顶层 `actorId` / `assistantId` 配置，env 优先），与原生 toolkit 的归属模型一致。
 - **`huawei_memory_save` 是 no-op 占位**：记忆写入不再走会话消息流（add_messages），
   将基于专门的记忆写入接口（如 `createMemory`，带 `extraction_meta`）重新实现。
-- **记忆功能的数据面客户端是自包含的 fetch 实现**（`src/memory/gateway.ts`），
-  与持久化层包装 SDK 的客户端（`src/shared/agentarts-memory-client.ts`）刻意分开：
-  前者在模型前运行，需要短超时与错误降级语义；后者需要重试、幂等对账与 IAM 签名。
+- **一条传输贯穿两层**：会话持久化与记忆功能共用同一个数据面客户端
+  （`src/shared/agentarts-memory-client.ts`，包装 AgentArts SDK：IAM 签名、重试、
+  幂等对账）；记忆语义层（`src/memory/gateway.ts`）只贡献召回短超时、单次尝试
+  与 GatewayError 降级分类。
 - **线上格式是转写而非导入**：请求形状复制自 SDK 源码；后端变化时改一个文件。

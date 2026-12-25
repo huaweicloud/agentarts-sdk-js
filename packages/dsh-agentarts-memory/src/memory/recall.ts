@@ -101,7 +101,7 @@ export function extractQuery(messages: unknown): string {
  */
 export function renderRecallBlock(
   hits: unknown,
-  limits: { maxInjectTokens: number; minScore: number },
+  limits: { tokenBudget: number; minScore: number },
 ): RenderedRecall {
   const usable = (Array.isArray(hits) ? hits : [])
     .filter(
@@ -116,7 +116,7 @@ export function renderRecallBlock(
 
   if (usable.length === 0) return { block: '', included: [] };
 
-  const budgetChars = Math.max(120, Math.round(limits.maxInjectTokens * CHARS_PER_TOKEN));
+  const budgetChars = Math.max(120, Math.round(limits.tokenBudget * CHARS_PER_TOKEN));
   const header = `${RECALL_MARKER} Possibly relevant long-term memories recalled from Huawei Cloud (score in brackets). Use huawei_memory_search for more, and ignore anything unrelated to the current task.`;
   const lines: string[] = [];
   const included: MemoryHit[] = [];
@@ -219,7 +219,7 @@ export function applyRecall(
 
       const fresh = (hits ?? []).filter((hit) => seen === undefined || !seen.has(hit.content));
       const { block, included } = renderRecallBlock(fresh, {
-        maxInjectTokens: config.recall.maxInjectTokens,
+        tokenBudget: config.recall.tokenBudget,
         minScore: config.recall.minScore,
       });
       if (block === '') return next();

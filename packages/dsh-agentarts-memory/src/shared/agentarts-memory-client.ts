@@ -282,6 +282,28 @@ export class AgentArtsMemoryClient {
     return this.#request('POST', messagesPath(id), body, true);
   }
 
+  /**
+   * Semantic memory search over the space (data plane, single attempt).
+   *
+   * The memory features call this with their own deadline and degrade on
+   * failure, so no retry budget is spent here — unlike the journal's writes.
+   *
+   * @param body - search request body (`MemorySearchFilter` shape)
+   * @param signal - cancellation carrying the caller's deadline
+   */
+  searchMemories(body: RequestBody, signal?: AbortSignal): Promise<any> {
+    return this.#request('POST', '/memories/search', body, false, signal, 1);
+  }
+
+  /**
+   * Delete one memory record (data plane, single attempt, never retried).
+   *
+   * @param memoryId - cloud memory record id
+   */
+  deleteMemory(memoryId: string): Promise<void> {
+    return this.#request('DELETE', '/memories/' + pathSegment(memoryId));
+  }
+
   async #request(
     method: string,
     path: string,

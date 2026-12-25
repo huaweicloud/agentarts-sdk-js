@@ -8,7 +8,7 @@ import {
   renderRecallBlock,
 } from '../../../../packages/dsh-agentarts-memory/src/memory/recall.js';
 
-const LIMITS = { maxInjectTokens: 600, minScore: 0.35 };
+const LIMITS = { tokenBudget: 600, minScore: 0.35 };
 
 test('extractQuery joins text blocks and ignores non-text blocks', () => {
   const messages = [
@@ -66,7 +66,7 @@ test('renderRecallBlock respects the token budget', () => {
     content: `memory-${i}-` + 'x'.repeat(80),
     score: 0.9 - i * 0.01,
   }));
-  const budget = { maxInjectTokens: 100, minScore: 0 };
+  const budget = { tokenBudget: 100, minScore: 0 };
   const { block, included } = renderRecallBlock(hits, budget);
   assert.ok(block.length <= 100 * CHARS_PER_TOKEN, `block ${block.length} chars exceeds budget`);
   const kept = block.split('\n').length - 1;

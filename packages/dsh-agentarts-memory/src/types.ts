@@ -50,19 +50,6 @@ export interface SystemPromptRegistry {
   section(options: { name: string; order: number; text: string }): Dispose;
 }
 
-/** A `/command` registration. */
-export interface CommandDefinition {
-  name: string;
-  description: string;
-  input?: { hint?: string };
-  handler(invocation: unknown): Promise<{ kind: string; text: string }>;
-}
-
-/** The `commands` registry, read through `ctx.get` / `ctx.reflect.get`. */
-export interface CommandRegistry {
-  register(definition: CommandDefinition): Dispose;
-}
-
 /**
  * The Cordis context surface used by the memory features. The session
  * persistence sub-plugin only needs the base members; `tools` is declared as

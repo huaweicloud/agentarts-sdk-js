@@ -33,7 +33,7 @@ export interface RecallConfig {
   timeoutMs: number;
   topK: number;
   minScore: number;
-  maxInjectTokens: number;
+  tokenBudget: number;
   cacheMs: number;
   minQueryChars: number;
 }
@@ -117,7 +117,7 @@ export interface RawMemoryConfig {
     timeoutMs?: number;
     topK?: number;
     minScore?: number;
-    maxInjectTokens?: number;
+    tokenBudget?: number;
     cacheMs?: number;
     minQueryChars?: number;
   };
@@ -229,7 +229,7 @@ export function resolveConfig(
       timeoutMs: Math.round(asNumber(recall.timeoutMs, 1000, { min: 100, max: 120000 })),
       topK: Math.round(asNumber(recall.topK, 5, { min: 1, max: 50 })),
       minScore: asNumber(recall.minScore, 0.35, { min: 0, max: 1 }),
-      maxInjectTokens: Math.round(asNumber(recall.maxInjectTokens, 600, { min: 50, max: 8000 })),
+      tokenBudget: Math.round(asNumber(recall.tokenBudget, 600, { min: 50, max: 8000 })),
       cacheMs: asNumber(recall.cacheMs, 60000, { min: 0, max: 3600000 }),
       minQueryChars: Math.round(asNumber(recall.minQueryChars, 8, { min: 0, max: 2000 })),
     },
@@ -249,20 +249,23 @@ export function resolveConfig(
 export function checkReady(
   config: ResolvedMemoryConfig,
   env: Record<string, string | undefined>,
+  options: { sharedTransport?: boolean } = {},
 ): Readiness {
   if (!config.enabled)
     return { ok: false, reason: 'memory features disabled (memory.enabled: false)' };
   if (config.spaceId === '') {
     return { ok: false, reason: `space id is not set (export ${ENV_SPACE_ID})` };
   }
-  if ((env[config.apiKeyEnv] ?? '') === '') {
+  // The shared transport carries the journal's credentials (API key or IAM
+  // metadata signing), so the features need no separate key of their own.
+  if (!options.sharedTransport && (env[config.apiKeyEnv] ?? '') === '') {
     return { ok: false, reason: `environment variable ${config.apiKeyEnv} is empty` };
   }
   return { ok: true };
 }
 
 /**
- * One-line human readable summary of the switches, used by `/agentarts`.
+ * One-line human readable summary of the switches.
  *
  * @param config - resolved configuration
  */

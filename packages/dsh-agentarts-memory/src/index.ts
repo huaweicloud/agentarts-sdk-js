@@ -29,13 +29,12 @@
 
 import Schema from '@deepseek-ai/schemastery';
 
-import { createActorResolver, effectiveActorId } from './memory/actor.js';
+import { createActorResolver } from './memory/actor.js';
 import { MemoryGateway } from './memory/gateway.js';
 import { createLogger } from './memory/log.js';
 import {
   checkReady,
   DEFAULT_ACTOR_ID,
-  describeSwitches,
   resolveConfig,
   type RawMemoryConfig,
 } from './memory/memory-config.js';
@@ -46,12 +45,7 @@ import { SessionJournal, EXTRACT_EVENT_TYPES } from './persistence/journal.js';
 import { createDshCodec } from './persistence/message-codec.js';
 import { AgentArtsMemoryClient, resolveMemoryEndpoint } from './shared/agentarts-memory-client.js';
 import { CredentialProvider, MEMORY_API_KEY_ENV } from './shared/credential-provider.js';
-import type {
-  CommandDefinition,
-  CommandRegistry,
-  SystemPromptRegistry,
-  ToolContext,
-} from './types.js';
+import type { SystemPromptRegistry, ToolContext } from './types.js';
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'dsh-agentarts-memory';
@@ -178,7 +172,7 @@ export const Config = Schema.object({
       timeoutMs: Schema.number(),
       topK: Schema.number(),
       minScore: Schema.number(),
-      maxInjectTokens: Schema.number(),
+      tokenBudget: Schema.number(),
       cacheMs: Schema.number(),
       minQueryChars: Schema.number(),
     }),
@@ -245,7 +239,7 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
   const journal = new SessionJournal(memory, createDshCodec(identity), extract);
   await ctx.plugin(DshSessionPersistence, journal);
 
-  // ---- Memory features: tools, recall, status command ----
+  // ---- Memory features: tools, recall ----
   const memoryRow = config.memory ?? {};
   applyMemoryFeatures(
     ctx,
@@ -259,27 +253,30 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
       assistantId: memoryRow.assistantId ?? identity.assistantId,
     },
     process.env,
-    extract.extractEnabled,
+    // Both layers share the one transport: endpoint, credentials and IAM
+    // signing resolve once, for the journal and the memory features alike.
+    memory,
   );
 }
 
 /**
- * Mount the memory features (tools, recall, status command) on a context.
+ * Mount the memory features (tools, recall) on a context.
  * Exported for the integration tests, which drive it directly with a resolved
  * configuration the way the former standalone plugin did; the merged `apply`
- * passes the `memory` row merged with the shared coordinates.
+ * passes the `memory` row merged with the shared coordinates and the shared
+ * data-plane client.
  *
  * @param ctx - Cordis plugin context
  * @param raw - raw (or already resolved) memory configuration
  * @param env - environment source
- * @param extractEnabled - whether session-log extraction is on, for the status display
+ * @param client - the shared AgentArts data-plane client both layers use
  * @internal
  */
 export function applyMemoryFeatures(
   ctx: ToolContext,
   raw: RawMemoryConfig,
   env: Record<string, string | undefined> = process.env,
-  extractEnabled = false,
+  client?: AgentArtsMemoryClient,
 ): void {
   const memoryConfig = resolveConfig(raw, env);
   const log = createLogger(ctx, name);
@@ -290,7 +287,7 @@ export function applyMemoryFeatures(
     return;
   }
 
-  const readiness = checkReady(memoryConfig, env);
+  const readiness = checkReady(memoryConfig, env, { sharedTransport: client !== undefined });
   if (!readiness.ok) {
     // Unconfigured is a normal state for a freshly installed plugin: stay
     // mounted, register nothing that can fail, and say why in the log.
@@ -298,8 +295,27 @@ export function applyMemoryFeatures(
   }
 
   // The gateway keeps no sockets or timers between calls — every request owns
-  // its own AbortSignal — so there is nothing to dispose when the plugin unloads.
-  const gateway = new MemoryGateway(memoryConfig, env);
+  // its own AbortSignal — so there is nothing to dispose when the plugin
+  // unloads. A client built here (tests) speaks Bearer to the resolved
+  // endpoint; the shared one from `apply` carries the journal's credentials.
+  // Nothing is built while unconfigured: the missing-variable error would
+  // otherwise fail a mount that is supposed to stay up.
+  const transport =
+    client ??
+    (readiness.ok
+      ? new AgentArtsMemoryClient(
+          resolveMemoryEndpoint(
+            memoryConfig.endpoint || env.AGENTARTS_MEMORY_DATA_ENDPOINT?.trim() || undefined,
+          ),
+          memoryConfig.spaceId,
+          new CredentialProvider({
+            authType: 'API_KEY',
+            apiKey: env[memoryConfig.apiKeyEnv],
+            env,
+          }),
+        )
+      : undefined);
+  const gateway = new MemoryGateway(transport as AgentArtsMemoryClient, memoryConfig);
   const actorFor = createActorResolver(ctx);
 
   if (memoryConfig.tools.enabled && readiness.ok) {
@@ -327,154 +343,4 @@ export function applyMemoryFeatures(
   if (memoryConfig.recall.mode === 'auto') {
     applyRecall(ctx, gateway, memoryConfig, readiness, actorFor);
   }
-
-  applyStatusCommand(ctx, memoryConfig, readiness, gateway, actorFor, extractEnabled);
-}
-
-/**
- * The `/agentarts` slash command: switch status, and an ad-hoc search so the
- * cloud memory can be inspected without going through the model.
- *
- * @param ctx - Cordis plugin context
- * @param config - resolved memory configuration
- * @param readiness - activation readiness
- * @param gateway - cloud gateway
- * @param actorFor - session actor resolver
- * @param extractEnabled - whether session-log extraction is on
- */
-function applyStatusCommand(
-  ctx: ToolContext,
-  config: ReturnType<typeof resolveConfig>,
-  readiness: { ok: boolean; reason?: string },
-  gateway: MemoryGateway,
-  actorFor: (session: unknown) => string | null | undefined,
-  extractEnabled: boolean,
-): void {
-  const reflect =
-    ctx.reflect !== undefined && typeof ctx.reflect.get === 'function' ? ctx.reflect : undefined;
-  const commands =
-    (reflect === undefined
-      ? undefined
-      : (reflect.get('commands') as CommandRegistry | undefined)) ??
-    (typeof ctx.get === 'function'
-      ? (ctx.get('commands') as CommandRegistry | undefined)
-      : undefined);
-  if (commands === undefined || typeof commands.register !== 'function') return;
-
-  const definition: CommandDefinition = {
-    name: 'agentarts',
-    description:
-      'Show Huawei Cloud AgentArts memory status and capabilities, or "agentarts search <query>" to query it.',
-    input: { hint: 'help | search <query>' },
-    async handler(invocation) {
-      const raw = String((invocation as { rawInput?: unknown })?.rawInput ?? '').trim();
-      const actorOverride = actorFor(
-        (invocation as { agent?: { session?: unknown } })?.agent?.session,
-      );
-      const actorId = effectiveActorId(actorOverride, config);
-
-      if (raw === 'help' || raw === 'capabilities') {
-        return { kind: 'success', text: describeCapabilities(config, readiness, extractEnabled) };
-      }
-
-      if (raw.startsWith('search ')) {
-        const query = raw.slice('search '.length).trim();
-        if (query === '') return { kind: 'error', text: 'usage: /agentarts search <query>' };
-        try {
-          if (actorId === null) {
-            return {
-              kind: 'error',
-              text: 'memory actor is unavailable for this subagent session.',
-            };
-          }
-          const hits = await gateway.search(query, {
-            topK: config.recall.topK,
-            timeoutMs: config.timeoutMs,
-            // `actorId === null` returned above, so a null override cannot reach here.
-            actorId: actorOverride ?? undefined,
-          });
-          if (hits.length === 0) return { kind: 'success', text: 'no matching memory.' };
-          const lines = hits.map(
-            (hit) => `- [${hit.score.toFixed(2)}] (${hit.strategyType || 'memory'}) ${hit.content}`,
-          );
-          return { kind: 'success', text: lines.join('\n') };
-        } catch (error) {
-          return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
-        }
-      }
-
-      const lines = [
-        `switches: ${describeSwitches(config)}`,
-        `space: ${config.spaceId === '' ? '(not set)' : config.spaceId} · region: ${config.region} · actor: ${actorId ?? '(unavailable)'}`,
-        `status: ${readiness.ok ? 'ready' : `inactive — ${readiness.reason ?? 'not configured'}`}`,
-        `endpoint: ${gateway.baseUrl}`,
-        `extraction: ${extractEnabled ? 'on (from the session log; no separate reporting)' : 'off (rows are written with skip_extract)'}`,
-        'help: /agentarts help — what this plugin can and cannot do',
-      ];
-      return { kind: 'success', text: lines.join('\n') };
-    },
-  };
-
-  ctx.effect(() => {
-    const dispose = commands.register(definition);
-    return typeof dispose === 'function' ? dispose : () => {};
-  }, `${name}: command`);
-}
-
-/**
- * Capability matrix for `/agentarts help`: what runs automatically, what the
- * agent can call, what the operator can do, and what the plugin deliberately
- * does not do. Rendered from the current switches so it never claims a
- * capability that is turned off.
- *
- * @param config - resolved memory configuration
- * @param readiness - activation readiness
- * @param extractEnabled - whether session-log extraction is on
- */
-function describeCapabilities(
-  config: ReturnType<typeof resolveConfig>,
-  readiness: { ok: boolean; reason?: string },
-  extractEnabled: boolean,
-): string {
-  const tools = config.tools.enabled ? 'on' : 'off';
-
-  const recallLines = {
-    auto: [
-      'automatic',
-      "  · recall: before each turn's first step, search cloud memory with the user text and prepend the best hits with their scores",
-      '  · the same memory is not injected twice within one agent session; hits below minScore or over the token budget are dropped',
-    ],
-    tool: [
-      'automatic',
-      '  · recall is model-driven: nothing is injected; the agent is told the memory exists and decides when to call huawei_memory_search',
-    ],
-    off: ['automatic', '  · recall is off: nothing is injected and the model gets no memory hint'],
-  }[config.recall.mode];
-
-  return [
-    'dsh-agentarts-memory — what this plugin can do',
-    '  · session persistence: DSH session events are appended to AgentArts messages under the bare session id',
-    `  · memory extraction (${extractEnabled ? 'on' : 'off'}): rides the session log — eligible rows carry skip_extract=false,`,
-    '    and the platform extracts memories from that one stream; the conversation is never re-reported',
-    ...recallLines,
-    '  · every cloud failure of the memory features degrades silently (recall skips); a conversation is never blocked',
-    '  · huawei_memory_save is a no-op placeholder in this build — memory writing will return on a dedicated interface',
-    '',
-    `agent tools (${tools})`,
-    '  · huawei_memory_search(query, top_k?, strategy_type?) — semantic search over the space',
-    '  · huawei_memory_save(content) — no-op placeholder: acknowledges the fact, stores nothing',
-    '',
-    'you can do',
-    '  · /agentarts                 status: switches, space, region, actor, endpoint, extraction, readiness',
-    '  · /agentarts search <query>  query cloud memory directly, without the model',
-    '  · /agentarts help            this list',
-    '',
-    'not provided',
-    '  · no citation back to the source events behind a memory',
-    '  · no control over platform-side merge/dedup (that is the extraction strategy)',
-    '  · no delete tool (the API supports it, it is not exposed)',
-    '  · not a live data source: it stores distilled facts, not current data',
-    '',
-    `current: recall ${config.recall.mode} · tools ${tools} · extraction ${extractEnabled ? 'on' : 'off'} · status: ${readiness.ok ? 'ready' : `inactive — ${readiness.reason ?? 'not configured'}`}`,
-  ].join('\n');
 }

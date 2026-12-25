@@ -13,9 +13,13 @@ import {
   MemoryGateway,
   normalizeHit,
   normalizeSearchResponse,
-  resolveBaseUrl,
 } from '../../../../packages/dsh-agentarts-memory/src/memory/gateway.js';
 import { resolveConfig } from '../../../../packages/dsh-agentarts-memory/src/memory/memory-config.js';
+import {
+  AgentArtsMemoryClient,
+  resolveMemoryEndpoint,
+} from '../../../../packages/dsh-agentarts-memory/src/shared/agentarts-memory-client.js';
+import { CredentialProvider } from '../../../../packages/dsh-agentarts-memory/src/shared/credential-provider.js';
 
 const RECORD = {
   id: 'mem-1',
@@ -95,34 +99,19 @@ const gatewayFor = (
   url: string,
   overrides: Record<string, unknown> = {},
   env: Record<string, string> = { STUB_KEY: 'stub-key' },
-) =>
-  new MemoryGateway(
-    resolveConfig({ spaceId: 'space-1', apiKeyEnv: 'STUB_KEY', endpoint: url, ...overrides }, {}),
-    env,
+) => {
+  const config = resolveConfig(
+    { spaceId: 'space-1', apiKeyEnv: 'STUB_KEY', endpoint: url, ...overrides },
+    {},
   );
+  const client = new AgentArtsMemoryClient(
+    resolveMemoryEndpoint(url),
+    'space-1',
+    new CredentialProvider({ authType: 'API_KEY', apiKey: 'stub-key' }),
+  );
+  return new MemoryGateway(client, config);
+};
 
-test('resolveBaseUrl prefers the config, then the environment, then the region default', () => {
-  assert.equal(
-    resolveBaseUrl({ endpoint: 'https://a.example', region: 'r' }, {}),
-    'https://a.example',
-  );
-  assert.equal(
-    resolveBaseUrl(
-      { endpoint: '', region: 'r' },
-      { AGENTARTS_MEMORY_DATA_ENDPOINT: 'https://b.example/' },
-    ),
-    'https://b.example',
-  );
-  assert.equal(
-    resolveBaseUrl({ endpoint: '', region: 'cn-southwest-2' }, {}),
-    'https://memory.cn-southwest-2.huaweicloud-agentarts.com',
-  );
-  // A bare host gains a scheme, like the SDK does.
-  assert.equal(
-    resolveBaseUrl({ endpoint: 'memory.example.com', region: 'r' }, {}),
-    'https://memory.example.com',
-  );
-});
 
 test('buildSearchBody matches the SDK filter shape', () => {
   const body = buildSearchBody({
@@ -203,7 +192,14 @@ test('AGENTARTS_MEMORY_RERANK=0 turns reranking off in the search body', async (
       { spaceId: 'space-1', apiKeyEnv: 'STUB_KEY', endpoint: stub.url },
       { AGENTARTS_MEMORY_RERANK: '0' },
     );
-    const gateway = new MemoryGateway(config, { STUB_KEY: 'stub-key' });
+    const gateway = new MemoryGateway(
+      new AgentArtsMemoryClient(
+        resolveMemoryEndpoint(stub.url),
+        'space-1',
+        new CredentialProvider({ authType: 'API_KEY', apiKey: 'stub-key' }),
+      ),
+      config,
+    );
     await gateway.search('q');
     assert.equal(stub.requests[0]!.body.rerank, false);
   } finally {
@@ -290,7 +286,7 @@ test('a slow search hits the short recall deadline, and an explicit search can e
       gatewayFor(stub.url, { recall: { timeoutMs: 100 } }).search('q'),
       (error: unknown) => {
         assert.equal((error as GatewayError).code, 'timeout');
-        assert.match((error as Error).message, /exceeded 100ms/);
+        assert.match((error as Error).message, /deadline/);
         return true;
       },
     );
@@ -311,19 +307,28 @@ test('an unreachable host is a network error, not a crash', async () => {
   });
 });
 
-test('an empty API key is reported before any request', async () => {
-  const gateway = gatewayFor('http://127.0.0.1:1', {}, {});
-  await assert.rejects(gateway.search('q'), (error: unknown) => {
-    assert.equal((error as GatewayError).code, 'unconfigured');
-    assert.match((error as Error).message, /STUB_KEY/);
-    return true;
-  });
+test('a client without credentials fails at construction, not mid-call', () => {
+  assert.throws(
+    () =>
+      new CredentialProvider({
+        authType: 'API_KEY',
+        env: {},
+        allowLocalFallback: false,
+      }),
+    /HUAWEICLOUD_SDK_MEMORY_API_KEY/,
+  );
 });
 
-test('an empty space id is reported separately from a missing key', async () => {
-  const gateway = new MemoryGateway(resolveConfig({ endpoint: 'http://127.0.0.1:1' }, {}), {
-    STUB_KEY: 'k',
-  });
+test('an empty space id is reported before any request', async () => {
+  const client = new AgentArtsMemoryClient(
+    resolveMemoryEndpoint('http://127.0.0.1:1'),
+    'space-1',
+    new CredentialProvider({ authType: 'API_KEY', apiKey: 'k' }),
+  );
+  const gateway = new MemoryGateway(
+    client,
+    resolveConfig({ endpoint: 'http://127.0.0.1:1' }, {}),
+  );
   await assert.rejects(gateway.search('q'), (error: unknown) => {
     assert.equal((error as GatewayError).code, 'unconfigured');
     assert.match((error as Error).message, /AGENTARTS_MEMORY_SPACE_ID/);
