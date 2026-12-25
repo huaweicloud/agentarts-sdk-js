@@ -55,9 +55,26 @@ async function startStub(
         authorization: request.headers.authorization,
         body: requestBody,
       });
+      // The save tool appends to the conversation stream: the session head
+      // must look like the runtime session store's own stream, and the tail
+      // read reports the current message count.
+      const sessionHead = {
+        id: 'session-42',
+        meta: { harness: { storage: 'messages/v1', format: 'dsh/v1' } },
+      };
+      let answer: unknown = body;
+      if (request.method === 'GET' && request.url?.endsWith('/session-42')) answer = sessionHead;
+      else if (request.method === 'GET' && request.url?.includes('/session-42/messages'))
+        answer = { total: 0, items: [] };
+      else if (request.method === 'POST' && request.url?.endsWith('/session-42/messages'))
+        answer = { count: 1, messages: [{ id: 'row-9' }] };
       const send = () => {
         response.writeHead(status, { 'content-type': 'application/json' });
-        response.end(JSON.stringify(options.responseFor?.(requestBody) ?? body));
+        response.end(
+          JSON.stringify(
+            options.responseFor?.(requestBody) ?? answer,
+          ),
+        );
       };
       if (options.delayMs !== undefined) setTimeout(send, options.delayMs);
       else send();
@@ -415,7 +432,7 @@ test('the tools are registered and render hits', async () => {
   }
 });
 
-test('huawei_memory_save queues a short-term message instead of a long-term record', async () => {
+test('huawei_memory_save is a no-op placeholder that touches no cloud path', async () => {
   const stub = await startStub();
   try {
     const { ctx, log } = makeCtx();
@@ -426,39 +443,19 @@ test('huawei_memory_save queues a short-term message instead of a long-term reco
     );
 
     const save = log.tools.find((tool) => tool.name === 'huawei_memory_save')!;
-    await assert.rejects(save.execute({ content: 'x' }, undefined), /active session/);
-
     const value = (await save.execute(
       { content: '用户偏好 TypeScript 做新项目' },
       { agent: { session: { id: 'session-42' } } },
     )) as any;
     assert.deepEqual(value, {
-      session_id: 'session-42',
-      messages: 1,
+      saved: false,
       content: '用户偏好 TypeScript 做新项目',
+      note: 'memory writing is not enabled on this build; the fact was not stored',
     });
-
-    // Session create plus message push; the platform extracts long-term memory.
-    assert.equal(stub.requests.length, 2);
-    assert.equal(stub.requests[0]!.url, '/v1/core/spaces/space-1/sessions');
-    // The cloud Session is namespaced: the runtime session store owns the bare
-    // DSH session id, the memory features own `<prefix><dsh session id>`.
-    assert.equal(stub.requests[0]!.body.id, 'memory-session-42');
-    assert.equal(
-      stub.requests[1]!.url,
-      '/v1/core/spaces/space-1/sessions/memory-session-42/messages',
-    );
-    assert.deepEqual(stub.requests[1]!.body.messages, [
-      {
-        role: 'user',
-        parts: [{ type: 'text', text: '用户偏好 TypeScript 做新项目' }],
-        actor_id: 'dsh-user',
-        assistant_id: 'dsh',
-      },
-    ]);
-    assert.equal(stub.requests[1]!.body.is_force_extract, true);
-    assert.match(stub.requests[1]!.body.idempotency_key, /^save-/);
-    assert.ok(stub.requests.every((request) => !request.url!.endsWith('/memories')));
+    // A no-op must not reach the session stream, memories, or anything else.
+    assert.equal(stub.requests.length, 0);
+    const blocks = save.output!.render!({}, value);
+    assert.match(blocks[0]!.text, /not enabled on this build/);
   } finally {
     await stub.close();
   }

@@ -8,6 +8,7 @@ import {
   toolPart,
   type MessagePart,
   type MessageRow,
+  type SessionIdentity,
 } from '../shared/message-parts.js';
 
 /** The codec identifier of every row this codec writes. */
@@ -38,6 +39,8 @@ export interface DecodedEvent {
 /** The DSH message codec: DSH session events ↔ AgentArts message rows. */
 export interface DshCodec {
   format: string;
+  /** Platform identity stamped on created Sessions and every encoded row. */
+  identity?: SessionIdentity;
   encodeMessage(event: DshEvent, offset: number, extractAllowed?: boolean): MessageRow;
   decodeMessage(row: MessageRow & { seq: number }): DecodedEvent;
 }
@@ -138,20 +141,25 @@ function restore(
 // `extractAllowed` marks an extract-enabled ordinary append: messageRow then
 // drops skip_extract only where the row fully qualifies. Every other caller —
 // seeds, fork copies, receipt re-encodes — keeps the default of true.
-function encodeMessage(event: DshEvent, offset: number, extractAllowed = false): MessageRow {
-  const payload = JSON.parse(JSON.stringify(event.payload)) as DshEvent['payload'];
-  const rest = structuredClone(payload);
-  const [parts, layout] = project(rest);
-  return messageRow({
-    codec: FORMAT,
-    type: event.type,
-    offset,
-    payload,
-    projection: parts && { parts, layout, rest },
-    role: roleFor(payload),
-    dialogue: dialogue(payload, parts),
-    extractAllowed,
-  });
+function encodeMessageWith(
+  identity: SessionIdentity | undefined,
+): (event: DshEvent, offset: number, extractAllowed?: boolean) => MessageRow {
+  return (event: DshEvent, offset: number, extractAllowed = false): MessageRow => {
+    const payload = JSON.parse(JSON.stringify(event.payload)) as DshEvent['payload'];
+    const rest = structuredClone(payload);
+    const [parts, layout] = project(rest);
+    return messageRow({
+      codec: FORMAT,
+      type: event.type,
+      offset,
+      payload,
+      projection: parts && { parts, layout, rest },
+      role: roleFor(payload),
+      dialogue: dialogue(payload, parts),
+      extractAllowed,
+      identity,
+    });
+  };
 }
 
 function decodeMessage(row: MessageRow & { seq: number }): DecodedEvent {
@@ -169,4 +177,21 @@ function decodeMessage(row: MessageRow & { seq: number }): DecodedEvent {
   };
 }
 
-export const dshCodec: DshCodec = { format: FORMAT, encodeMessage, decodeMessage };
+/**
+ * Build a codec whose rows carry the platform identity, so the Sessions it
+ * reports are attributed on the platform side. The default instance writes
+ * the same rows as before the identity existed; decode never reads the fields.
+ *
+ * @param identity - actor/assistant stamped on every encoded row
+ */
+export function createDshCodec(identity?: SessionIdentity): DshCodec {
+  return {
+    format: FORMAT,
+    identity,
+    encodeMessage: encodeMessageWith(identity),
+    decodeMessage,
+  };
+}
+
+/** The identity-free codec: rows without `actor_id`/`assistant_id`. */
+export const dshCodec: DshCodec = createDshCodec();

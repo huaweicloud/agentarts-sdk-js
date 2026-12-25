@@ -2,6 +2,7 @@ import { test } from 'vitest';
 import assert from 'node:assert/strict';
 
 import {
+  createDshCodec,
   dshCodec,
   type DshEvent,
   type DecodedEvent,
@@ -289,5 +290,23 @@ test('encode rejects invalid offsets and oversized raw payloads', () => {
         0,
       ),
     { message: /part limit/ },
+  );
+});
+
+test('createDshCodec stamps the identity on rows and decode ignores it', () => {
+  const codec = createDshCodec({ actorId: 'user-7', assistantId: 'dsh' });
+  const input = userEvent(3, [{ type: 'text', text: 'hi' }]);
+  const row = codec.encodeMessage(input, 3);
+  // The identity rides on the row; the default codec writes none of it.
+  assert.equal(row.actor_id, 'user-7');
+  assert.equal(row.assistant_id, 'dsh');
+  const plain = dshCodec.encodeMessage(input, 3);
+  assert.ok(!('actor_id' in plain));
+  assert.ok(!('assistant_id' in plain));
+  // The identity fields are platform attribution, never part of the event
+  // payload: rows with or without them decode identically.
+  assert.deepEqual(
+    codec.decodeMessage({ ...row, seq: 4 }).payload,
+    dshCodec.decodeMessage({ ...plain, seq: 4 }).payload,
   );
 });

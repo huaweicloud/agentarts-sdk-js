@@ -39,6 +39,17 @@ export interface RowHarnessMeta {
   extract?: 'tool-call' | 'tool-result';
 }
 
+/**
+ * The platform identity a writer stamps on the Sessions it creates and on
+ * every message row it reports: `actor_id` and `assistant_id` on the wire.
+ * Empty fields are omitted; readers ignore the fields entirely — they are
+ * platform attribution, never part of the event payload.
+ */
+export interface SessionIdentity {
+  actorId?: string;
+  assistantId?: string;
+}
+
 /** One message row as accepted by the AgentArts data plane. */
 export interface MessageRow {
   id: string;
@@ -47,6 +58,9 @@ export interface MessageRow {
   meta: string;
   skip_extract: boolean;
   seq?: number;
+  /** Platform identity of the writer; present only when configured. */
+  actor_id?: string;
+  assistant_id?: string;
 }
 
 /** A message whose content blocks may be projected into native parts. */
@@ -251,6 +265,8 @@ export interface MessageRowOptions {
   dialogue: boolean;
   /** True only for an ordinary append the instance's whitelist selected. */
   extractAllowed?: boolean;
+  /** Platform identity stamped on the row, when the writer carries one. */
+  identity?: SessionIdentity;
 }
 
 /** The DSH event payload surface extraction decisions read. */
@@ -312,6 +328,7 @@ export function messageRow({
   role,
   dialogue,
   extractAllowed = false,
+  identity,
 }: MessageRowOptions): MessageRow {
   if (!Number.isSafeInteger(offset) || offset < 0)
     throw new Error('Invalid message position or codec');
@@ -356,6 +373,8 @@ export function messageRow({
       },
     }),
     skip_extract: !drops,
+    ...(identity?.actorId ? { actor_id: identity.actorId } : {}),
+    ...(identity?.assistantId ? { assistant_id: identity.assistantId } : {}),
   };
 }
 

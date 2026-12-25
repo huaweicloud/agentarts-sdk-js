@@ -14,13 +14,15 @@
  *   platform extracts long-term memories from the session log itself. There
  *   is deliberately no second reporting path and no separate extraction
  *   session namespace: the conversation is uploaded once.
- * - **Memory features** (`memory.*`, default on): `huawei_memory_search` /
- *   `huawei_memory_save` tools, three recall modes. Only the save tool writes
- *   (agent-curated facts, into its own `<sessionIdPrefix><dsh session id>`
- *   namespace); recall searches the space's extracted memories.
+ * - **Memory features** (`memory.*`, default on): the `huawei_memory_search`
+ *   tool and three recall modes. `huawei_memory_save` is a no-op placeholder:
+ *   memory writing will return on a dedicated memory interface, not the
+ *   session message stream; recall searches the space's extracted memories.
  *
- * Deployment coordinates are shared: one Space, one endpoint, one API key (or
- * IAM), read from the environment first and the patch row second.
+ * Deployment coordinates and platform identity are shared: one Space, one
+ * endpoint, one API key (or IAM), one actor/assistant pair — read from the
+ * environment first and the patch row second, and stamped on every Session
+ * creation and message row of both layers.
  *
  * @module @huaweicloud/dsh-agentarts-memory
  */
@@ -32,6 +34,7 @@ import { MemoryGateway } from './memory/gateway.js';
 import { createLogger } from './memory/log.js';
 import {
   checkReady,
+  DEFAULT_ACTOR_ID,
   describeSwitches,
   resolveConfig,
   type RawMemoryConfig,
@@ -40,7 +43,7 @@ import { applyRecall } from './memory/recall.js';
 import { TOOLS_PROMPT, applyTools } from './memory/tools.js';
 import { DshSessionPersistence } from './persistence/session-persistence.js';
 import { SessionJournal, EXTRACT_EVENT_TYPES } from './persistence/journal.js';
-import { dshCodec } from './persistence/message-codec.js';
+import { createDshCodec } from './persistence/message-codec.js';
 import { AgentArtsMemoryClient, resolveMemoryEndpoint } from './shared/agentarts-memory-client.js';
 import { CredentialProvider, MEMORY_API_KEY_ENV } from './shared/credential-provider.js';
 import type {
@@ -71,6 +74,10 @@ export interface DshConfig {
   spaceId?: string;
   authType?: 'API_KEY' | 'IAM';
   apiKey?: string;
+  /** Platform actor id stamped on the Sessions and rows of both layers. */
+  actorId?: string;
+  /** Platform assistant id stamped on the Sessions and rows of both layers. */
+  assistantId?: string;
   extract?: {
     enabled?: boolean;
     types?: string[];
@@ -143,6 +150,12 @@ export const Config = Schema.object({
   apiKey: Schema.string()
     .role('secret')
     .description(`AgentArts memory API key; defaults to ${MEMORY_API_KEY_ENV}.`),
+  actorId: Schema.string().description(
+    `Platform actor id stamped on Sessions and message rows; defaults to $AGENTARTS_MEMORY_USER_ID (${DEFAULT_ACTOR_ID}).`,
+  ),
+  assistantId: Schema.string().description(
+    'Platform assistant id stamped on Sessions and message rows of both layers (default dsh).',
+  ),
   extract: Schema.object({
     enabled: Schema.boolean()
       .default(false)
@@ -157,9 +170,6 @@ export const Config = Schema.object({
     enabled: Schema.boolean()
       .default(true)
       .description('Master switch of the memory features (session persistence keeps running).'),
-    actorId: Schema.string(),
-    assistantId: Schema.string(),
-    sessionIdPrefix: Schema.string(),
     timeoutMs: Schema.number(),
     rerank: Schema.boolean(),
     recall: Schema.object({
@@ -203,7 +213,7 @@ function toolSectionText(config: { recall: { mode: string } }): string {
  * @param config - the row's `config` from the bundle patch
  */
 export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<void> {
-  // ---- Shared deployment coordinates and the session persistence layer ----
+  // ---- Shared deployment coordinates, platform identity, session persistence ----
   const spaceId = process.env.AGENTARTS_MEMORY_SPACE_ID?.trim() || config.spaceId?.trim();
   if (!spaceId) throw new Error('Set AGENTARTS_MEMORY_SPACE_ID for the AgentArts memory space');
   const endpoint = resolveMemoryEndpoint(
@@ -218,10 +228,22 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     allowLocalFallback: endpoint.protocol === 'http:',
   });
   const memory = new AgentArtsMemoryClient(endpoint, spaceId, credentialProvider);
+  // The identity every Session creation and message row of both layers carries:
+  // env first (the same export the memory features read), then the top-level
+  // row, then the defaults. resolveConfig applies the same precedence to the
+  // memory row below, so both layers always agree on one identity.
+  const identity = {
+    actorId:
+      process.env.AGENTARTS_MEMORY_USER_ID?.trim() ||
+      config.actorId?.trim() ||
+      DEFAULT_ACTOR_ID,
+    assistantId: config.assistantId?.trim() || 'dsh',
+  };
   // Extraction rides the persistence stream: the same journal writes every
   // row, dropping skip_extract only where this instance's whitelist allows.
   const extract = extractOptions(config.extract);
-  await ctx.plugin(DshSessionPersistence, new SessionJournal(memory, dshCodec, extract));
+  const journal = new SessionJournal(memory, createDshCodec(identity), extract);
+  await ctx.plugin(DshSessionPersistence, journal);
 
   // ---- Memory features: tools, recall, status command ----
   const memoryRow = config.memory ?? {};
@@ -229,10 +251,12 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     ctx,
     {
       ...memoryRow,
-      // The shared coordinates act as the memory features' local fallback;
-      // the environment still wins whenever it is set.
+      // The shared coordinates and identity act as the memory features' local
+      // fallback; the environment still wins whenever it is set.
       spaceId: memoryRow.spaceId ?? config.spaceId,
       endpoint: memoryRow.endpoint ?? config.endpoint,
+      actorId: memoryRow.actorId ?? identity.actorId,
+      assistantId: memoryRow.assistantId ?? identity.assistantId,
     },
     process.env,
     extract.extractEnabled,
@@ -433,12 +457,12 @@ function describeCapabilities(
     `  · memory extraction (${extractEnabled ? 'on' : 'off'}): rides the session log — eligible rows carry skip_extract=false,`,
     '    and the platform extracts memories from that one stream; the conversation is never re-reported',
     ...recallLines,
-    '  · every cloud failure of the memory features degrades silently (recall skips, saves log a warning); a conversation is never blocked',
-    `  · huawei_memory_save writes agent-curated facts into its own namespace (${config.sessionIdPrefix}<dsh-session-id>)`,
+    '  · every cloud failure of the memory features degrades silently (recall skips); a conversation is never blocked',
+    '  · huawei_memory_save is a no-op placeholder in this build — memory writing will return on a dedicated interface',
     '',
     `agent tools (${tools})`,
     '  · huawei_memory_search(query, top_k?, strategy_type?) — semantic search over the space',
-    '  · huawei_memory_save(content) — queue one durable fact as short-term memory for platform extraction',
+    '  · huawei_memory_save(content) — no-op placeholder: acknowledges the fact, stores nothing',
     '',
     'you can do',
     '  · /agentarts                 status: switches, space, region, actor, endpoint, extraction, readiness',

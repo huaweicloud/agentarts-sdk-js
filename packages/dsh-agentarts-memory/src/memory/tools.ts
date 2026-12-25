@@ -11,8 +11,6 @@
  * @module dsh-agentarts-memory/memory/tools
  */
 
-import { randomUUID } from 'node:crypto';
-
 import { GatewayError, type MemoryGateway } from './gateway.js';
 import type { ResolvedMemoryConfig } from './memory-config.js';
 import type { ActorResolver } from './actor.js';
@@ -37,10 +35,10 @@ function own(ctx: ToolContext, register: () => unknown): void {
 
 /** Tool guidance appended to the system prompt when the tools are on. */
 export const TOOLS_PROMPT = [
-  'huawei_memory_search searches a shared cloud long-term memory (Huawei Cloud AgentArts) by meaning;',
-  'huawei_memory_save queues one durable fact as short-term memory so the platform can extract it into the long-term memory asynchronously.',
-  'Search before asking the user to repeat context. Save only durable facts the user would want remembered',
-  '(preferences, project decisions, corrections) — never one-off requests, secrets or credentials.',
+  'huawei_memory_search searches a shared cloud long-term memory (Huawei Cloud AgentArts) by meaning.',
+  'Search before asking the user to repeat context.',
+  'huawei_memory_save is currently a no-op placeholder: it acknowledges durable facts',
+  '(preferences, project decisions, corrections) but stores nothing until a dedicated memory-write interface lands.',
 ].join(' ');
 
 /**
@@ -178,7 +176,7 @@ export function applyTools(
     ctx.tools.register({
       name: 'huawei_memory_save',
       description:
-        'Queue one durable fact as short-term memory in this session. The memory platform extracts long-term memories from it according to the space strategies; extraction is asynchronous, so the fact may not be searchable immediately. Use for stable preferences, project decisions and corrections only.',
+        'Remember one durable fact (stable preferences, project decisions, corrections). Currently a no-op placeholder: writing memories is not enabled on this build — the tool accepts the fact, reports that saving is unavailable, and the model should keep relying on huawei_memory_search. A dedicated memory-write interface (not the session message stream) will replace the placeholder.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -194,57 +192,38 @@ export function applyTools(
         schema: {
           type: 'object',
           additionalProperties: false,
-          required: ['session_id', 'messages', 'content'],
+          required: ['saved', 'content', 'note'],
           properties: {
-            session_id: { type: 'string' },
-            messages: { type: 'integer' },
+            saved: { type: 'boolean' },
             content: { type: 'string' },
+            note: { type: 'string' },
           },
         },
         render(_args: unknown, value: unknown) {
-          const result = (value ?? {}) as {
-            session_id?: string;
-            messages?: number;
-            content?: string;
-          };
+          const result = (value ?? {}) as { saved?: boolean; content?: string };
           return [
             {
               type: 'text',
-              text: `Queued for memory extraction in session ${result.session_id ?? '(none)'} (${result.messages ?? 0} message(s)): ${result.content ?? ''}`,
+              text: result.saved
+                ? `Saved to memory: ${result.content ?? ''}`
+                : `Memory saving is not enabled on this build: ${result.content ?? ''}`,
             },
           ];
         },
       },
-      async execute(args: unknown, exec: unknown) {
+      async execute(args: unknown) {
         const raw =
           args !== null && typeof args === 'object' ? (args as Record<string, unknown>) : {};
         const content = String(raw.content ?? '').trim();
         if (content === '') throw new Error('content must not be empty');
-
-        const sessionId = (exec as ToolExec | undefined)?.agent?.session?.id;
-        if (sessionId === undefined || String(sessionId) === '') {
-          throw new Error('huawei_memory_save needs an active session');
-        }
-
-        try {
-          const actorId = actorFor((exec as ToolExec | undefined)?.agent?.session);
-          if (actorId === null)
-            throw new Error('Memory actor is unavailable for this subagent session');
-          // Short-term memory is the session message stream; the platform turns it
-          // into long-term records. The idempotency key is per call so repeated
-          // saves in one session are all accepted.
-          const pushed = await gateway.pushMessages(
-            String(sessionId),
-            [{ role: 'user', content }],
-            {
-              idempotencyKey: `save-${randomUUID()}`,
-              actorId,
-            },
-          );
-          return { session_id: String(sessionId), messages: pushed, content };
-        } catch (error) {
-          throw toolFailure(error);
-        }
+        // Noop by design: the former path pushed the fact through the session
+        // message stream (add_messages). Writing memories will return on a
+        // dedicated memory interface; until then the tool only acknowledges.
+        return {
+          saved: false,
+          content,
+          note: 'memory writing is not enabled on this build; the fact was not stored',
+        };
       },
     }),
   );

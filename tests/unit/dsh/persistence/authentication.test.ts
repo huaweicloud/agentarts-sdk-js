@@ -159,12 +159,14 @@ test('plugin defaults to Bearer and signs IAM requests with the metadata token',
     },
   };
   memory.intercept({ ...endpoint, headers: iamHeaders }).reply(200, { items: [] }, json);
+  // The session creation body carries the platform identity (actor/assistant)
+  // the plugin now stamps on both layers.
   memory
     .intercept({
       method: 'POST',
       path: '/v1/core/spaces/fixture-space/sessions',
       headers: iamHeaders,
-      body: JSON.stringify(session),
+      body: JSON.stringify({ ...session, actor_id: 'dsh-user', assistant_id: 'dsh' }),
     })
     .reply(201, session, json);
   process.env.AGENTARTS_MEMORY_DATA_ENDPOINT = origin;

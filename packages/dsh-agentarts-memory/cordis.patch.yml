@@ -10,9 +10,9 @@
 #                                       Bearer key of the memory features)
 #   AGENTARTS_MEMORY_DATA_ENDPOINT     (required; HTTPS origin)
 #   HUAWEICLOUD_SDK_REGION             (IAM auth region)
-#   AGENTARTS_MEMORY_USER_ID           (optional actor_id; must match the writer)
+#   AGENTARTS_MEMORY_USER_ID           (optional actor_id of both layers;
+#                                       must match the writer)
 #   AGENTARTS_MEMORY_RERANK            (optional; 1/true or 0/false)
-#   AGENTARTS_MEMORY_SESSION_ID_PREFIX (optional; default memory-)
 #
 # Extraction is configured by the extract.* keys below, or by the environment:
 #   DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED   (true/false/1/0; wins over the row)
@@ -29,7 +29,8 @@
 #
 #   memory.enabled: false     -> no memory tools, no recall
 #                                 (session persistence keeps running)
-#   memory.tools.enabled      -> huawei_memory_search / huawei_memory_save tools
+#   memory.tools.enabled      -> huawei_memory_search tool (huawei_memory_save
+#                                 is a no-op placeholder in this build)
 #   memory.recall.mode        -> tool (default) | auto | off
 #
 # You can also flip the single row off in Plugins instead of editing this file.
@@ -42,6 +43,8 @@
       name: '@huaweicloud/dsh-agentarts-memory'
       config:
         authType: API_KEY
+        actorId: ''                  # platform actor_id of both layers; fallback: $AGENTARTS_MEMORY_USER_ID
+        assistantId: dsh             # platform assistant_id of both layers
         extract:
           enabled: false               # false: every row keeps skip_extract
           # types:                     # unset: all four event types;
@@ -51,13 +54,6 @@
           #  - tool/result
         memory:
           enabled: true
-          actorId: ''                # fallback: $AGENTARTS_MEMORY_USER_ID (default dsh-user)
-          assistantId: dsh
-          # Namespace of the cloud Sessions the huawei_memory_save tool owns.
-          # Session persistence (and extraction) use the bare DSH session id;
-          # this prefix keeps the save tool's short-term memory writes apart.
-          # Never empty.
-          sessionIdPrefix: 'memory-'  # fallback: $AGENTARTS_MEMORY_SESSION_ID_PREFIX
           timeoutMs: 5000
           rerank: true               # fallback: $AGENTARTS_MEMORY_RERANK
           recall:

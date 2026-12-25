@@ -4,21 +4,17 @@ import { readdir, readFile } from 'node:fs/promises';
 
 import {
   checkReady,
-  cloudSessionId,
   describeSwitches,
-  DEFAULT_SESSION_ID_PREFIX,
   ENV_ENDPOINT,
   ENV_REGION,
   ENV_REGION_ALT,
   ENV_REGION_OS,
   ENV_RERANK,
-  ENV_SESSION_ID_PREFIX,
   ENV_SPACE_ID,
   ENV_USER_ID,
   resolveConfig,
   resolveRegion,
   resolveRerank,
-  resolveSessionIdPrefix,
   STRATEGY_TYPES,
   type RawMemoryConfig,
 } from '../../../../packages/dsh-agentarts-memory/src/memory/memory-config.js';
@@ -48,57 +44,7 @@ test('resolveConfig fills every default', () => {
     },
   );
   assert.equal(config.tools.enabled, true);
-  // The cloud Session namespace never defaults to the bare DSH session id:
-  // the runtime session store owns that one.
-  assert.equal(config.sessionIdPrefix, DEFAULT_SESSION_ID_PREFIX);
-  assert.notEqual(config.sessionIdPrefix, '');
-});
-
-test('the session namespace prefix keeps the runtime session store out', () => {
-  // The runtime store writes its Sessions under the bare DSH session id; the
-  // memory features must never address that one.
-  assert.equal(resolveSessionIdPrefix({}, {}), 'memory-');
-  assert.equal(resolveSessionIdPrefix({ sessionIdPrefix: 'dsh-mem-' }, {}), 'dsh-mem-');
-  assert.equal(resolveSessionIdPrefix({}, { [ENV_SESSION_ID_PREFIX]: 'env-' }), 'env-');
-  // The environment wins over the patch row.
-  assert.equal(
-    resolveSessionIdPrefix({ sessionIdPrefix: 'row-' }, { [ENV_SESSION_ID_PREFIX]: 'env-' }),
-    'env-',
-  );
-  // An empty prefix would put both streams in one namespace: fall back.
-  assert.equal(resolveSessionIdPrefix({ sessionIdPrefix: '' }, {}), 'memory-');
-  assert.equal(resolveSessionIdPrefix({ sessionIdPrefix: '   ' }, {}), 'memory-');
-  assert.equal(resolveSessionIdPrefix({}, { [ENV_SESSION_ID_PREFIX]: '' }), 'memory-');
-  // A wrong type is ignored rather than throwing.
-  assert.equal(resolveSessionIdPrefix(wrong({ sessionIdPrefix: 7 }), {}), 'memory-');
-});
-
-test('the cloud session id is the DSH session id under the namespace prefix', () => {
-  assert.equal(cloudSessionId('memory-', 'session-1'), 'memory-session-1');
-  assert.notEqual(cloudSessionId('memory-', 'session-1'), 'session-1');
-  // Letters, digits, "-", "_" and "." are the whole allowed alphabet.
-  assert.equal(cloudSessionId('mem_.-9', 'S-1'), 'mem_.-9S-1');
-});
-
-test('the complete cloud session id stays inside the AgentArts limits', () => {
-  const sessionId = 'a'.repeat(36);
-  // 28 + 36 = 64: the last legal prefix for a 36-character DSH session id.
-  assert.equal(cloudSessionId('p'.repeat(28), sessionId).length, 64);
-  assert.throws(() => cloudSessionId('p'.repeat(29), sessionId), {
-    message:
-      /is 65 characters; AgentArts allows at most 64\. .*at most 28 characters \(configured: 29\)/,
-  });
-  // A prefix that fits a short session id can still be too long for a longer one.
-  assert.throws(() => cloudSessionId('memory-', 'a'.repeat(58)), {
-    message: /is 65 characters.*at most 6 characters \(configured: 7\)/,
-  });
-  assert.throws(() => cloudSessionId('memory-', 'a'.repeat(70)), /alone exceeds 64 characters/);
-  assert.throws(() => cloudSessionId('memory/', sessionId), /characters outside \[A-Za-z0-9\._-\]/);
-  assert.throws(
-    () => cloudSessionId('memory-', 'session/1'),
-    /characters outside \[A-Za-z0-9\._-\]/,
-  );
-  assert.throws(() => cloudSessionId('', sessionId), /must not be empty/);
+  assert.equal(config.assistantId, 'dsh');
 });
 
 test('recall.mode selects the recall strategy and defaults to tool', () => {

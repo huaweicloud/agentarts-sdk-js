@@ -11,7 +11,6 @@ import {
   buildSearchBody,
   GatewayError,
   MemoryGateway,
-  actorSessionId,
   normalizeHit,
   normalizeSearchResponse,
   resolveBaseUrl,
@@ -36,7 +35,8 @@ interface RecordedRequest {
 /**
  * Start a stub server that records requests and answers with one canned body.
  *
- * @param options - status, body, delay and extra headers of every response
+ * @param options - status, body, delay, extra headers, and a per-request body
+ *   override keyed by the request url
  */
 async function startStub(
   options: {
@@ -44,6 +44,7 @@ async function startStub(
     body?: unknown;
     delayMs?: number;
     headers?: Record<string, string>;
+    responseFor?: (url: string | undefined) => unknown;
   } = {},
 ) {
   const requests: RecordedRequest[] = [];
@@ -68,7 +69,11 @@ async function startStub(
           'content-type': 'application/json',
           ...(options.headers ?? {}),
         });
-        response.end(status === 204 ? undefined : JSON.stringify(body));
+        response.end(
+          status === 204
+            ? undefined
+            : JSON.stringify(options.responseFor?.(request.url) ?? body),
+        );
       };
       if (options.delayMs !== undefined) setTimeout(send, options.delayMs);
       else send();
@@ -239,179 +244,8 @@ test('remove issues a DELETE on the record path', async () => {
   }
 });
 
-test('pushMessages creates the session then posts parts-shaped messages', async () => {
-  const stub = await startStub({ body: { messages: [{ id: 'a' }, { id: 'b' }] } });
-  try {
-    const accepted = await gatewayFor(stub.url).pushMessages('session-1', [
-      { role: 'user', content: 'hi' },
-      { role: 'assistant', content: 'hello' },
-    ]);
-    assert.equal(accepted, 2);
 
-    assert.equal(stub.requests.length, 2);
-    assert.equal(stub.requests[0]!.url, '/v1/core/spaces/space-1/sessions');
-    // The cloud Session lives in the memory features' namespace, never under
-    // the bare DSH session id the runtime session store owns.
-    assert.deepEqual(stub.requests[0]!.body, {
-      id: 'memory-session-1',
-      meta: { dsh_memory: { codec: 'dsh-memory/v1' } },
-      actor_id: 'dsh-user',
-      assistant_id: 'dsh',
-    });
 
-    const push = stub.requests[1]!;
-    assert.equal(push.url, '/v1/core/spaces/space-1/sessions/memory-session-1/messages');
-    assert.equal(push.body.is_force_extract, true);
-    assert.equal(push.body.idempotency_key, 'memory-session-1');
-    assert.deepEqual(push.body.messages[0], {
-      role: 'user',
-      parts: [{ type: 'text', text: 'hi' }],
-      actor_id: 'dsh-user',
-      assistant_id: 'dsh',
-    });
-    assert.deepEqual(push.body.messages[1], {
-      role: 'assistant',
-      parts: [{ type: 'text', text: 'hello' }],
-      actor_id: 'dsh-user',
-      assistant_id: 'dsh',
-    });
-  } finally {
-    await stub.close();
-  }
-});
-
-test('the cloud session id never collides with the runtime session store', async () => {
-  const stub = await startStub({ body: { messages: [{ id: 'a' }] } });
-  try {
-    const gateway = gatewayFor(stub.url);
-    await gateway.pushMessages('session-1', [{ role: 'user', content: 'hi' }]);
-    const paths = stub.requests.map((request) => request.url);
-    // The runtime session store writes its Session under the bare DSH session
-    // id; the memory features must never address that Session.
-    assert.ok(!paths.includes('/v1/core/spaces/space-1/sessions/session-1/messages'));
-    assert.ok(paths.includes('/v1/core/spaces/space-1/sessions/memory-session-1/messages'));
-  } finally {
-    await stub.close();
-  }
-});
-
-test('a configured prefix moves the cloud session into another namespace', async () => {
-  const stub = await startStub({ body: { messages: [{ id: 'a' }] } });
-  try {
-    await gatewayFor(stub.url, { sessionIdPrefix: 'dsh-mem-' }).pushMessages('session-1', [
-      { role: 'user', content: 'hi' },
-    ]);
-    assert.equal(
-      stub.requests[1]!.url,
-      '/v1/core/spaces/space-1/sessions/dsh-mem-session-1/messages',
-    );
-  } finally {
-    await stub.close();
-  }
-});
-
-test('long DSH session ids produce valid cloud ids for global and request actors', async () => {
-  const stub = await startStub({ body: { messages: [{ id: 'a' }] } });
-  try {
-    const gateway = gatewayFor(stub.url);
-    const sessionId = 'a'.repeat(64);
-    await gateway.pushMessages(sessionId, [{ role: 'user', content: 'global actor' }]);
-    await gateway.pushMessages(sessionId, [{ role: 'user', content: 'request actor' }], {
-      actorId: 'user-a',
-    });
-
-    const globalCreate = stub.requests[0]!;
-    const globalPush = stub.requests[1]!;
-    const requestCreate = stub.requests[2]!;
-    const requestPush = stub.requests[3]!;
-    const globalId = actorSessionId('space-1', `memory-${sessionId}`, 'dsh-user');
-    const requestId = actorSessionId('space-1', `memory-${sessionId}`, 'user-a');
-    assert.equal(globalCreate.body.id, globalId);
-    assert.equal(requestCreate.body.id, requestId);
-    assert.equal(globalCreate.body.actor_id, 'dsh-user');
-    assert.equal(requestCreate.body.actor_id, 'user-a');
-    assert.equal(globalId.length, 64);
-    assert.equal(requestId.length, 64);
-    assert.notEqual(globalId, requestId);
-    assert.ok(globalPush.url!.endsWith(`/${globalId}/messages`));
-    assert.ok(requestPush.url!.endsWith(`/${requestId}/messages`));
-  } finally {
-    await stub.close();
-  }
-});
-
-test('pushMessages refuses a session the runtime session store owns', async () => {
-  // The runtime store stamps `meta.harness` on the Sessions it owns; appending
-  // to one would mix two message encodings in a single stream.
-  const requests: Array<{ method: string | undefined; url: string | undefined }> = [];
-  const server = createServer((request, response) => {
-    let raw = '';
-    request.on('data', (chunk) => {
-      raw += chunk;
-    });
-    request.on('end', () => {
-      requests.push({ method: request.method, url: request.url });
-      const send = (status: number, body: unknown) => {
-        response.writeHead(status, { 'content-type': 'application/json' });
-        response.end(JSON.stringify(body));
-      };
-      if (request.method === 'POST' && request.url === '/v1/core/spaces/space-1/sessions') {
-        send(409, { error_code: 'CONFLICT', error_msg: 'session already exists' });
-        return;
-      }
-      if (request.method === 'GET') {
-        send(200, {
-          id: 'session-1',
-          meta: { harness: { storage: 'messages/v1', format: 'dsh/v1' } },
-        });
-        return;
-      }
-      send(200, { messages: [{ id: 'a' }] });
-    });
-  });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address() as { port: number };
-  const url = `http://127.0.0.1:${port}`;
-  try {
-    await assert.rejects(
-      gatewayFor(url).pushMessages('session-1', [{ role: 'user', content: 'hi' }]),
-      (error: unknown) => {
-        assert.ok(error instanceof GatewayError);
-        assert.equal(error.code, 'conflict');
-        assert.match(error.message, /runtime session store/);
-        assert.match(error.message, /sessionIdPrefix/);
-        return true;
-      },
-    );
-    // The refusal must happen before a single message row is written.
-    assert.ok(!requests.some((request) => request.url?.endsWith('/messages')));
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  }
-});
-
-test('pushMessages tolerates an already-existing session and skips empty input', async () => {
-  const stub = await startStub({
-    status: 409,
-    body: { error_code: 'CONFLICT', error_msg: 'session already exists' },
-  });
-  try {
-    const gateway = gatewayFor(stub.url);
-    assert.equal(await gateway.pushMessages('s', []), 0);
-    // Create fails with a conflict; the message push then hits the same 409 body
-    // shape and must surface as a GatewayError rather than hang or retry.
-    await assert.rejects(
-      gateway.pushMessages('s', [{ role: 'user', content: 'x' }]),
-      (error: unknown) => {
-        assert.ok(error instanceof GatewayError);
-        assert.equal(error.code, 'http');
-        return true;
-      },
-    );
-  } finally {
-    await stub.close();
-  }
-});
 
 test('an HTTP error surfaces the backend error_code', async () => {
   const stub = await startStub({
@@ -431,32 +265,6 @@ test('an HTTP error surfaces the backend error_code', async () => {
   }
 });
 
-test('a slow search hits the short recall deadline, not the write deadline', async () => {
-  const stub = await startStub({ delayMs: 300 });
-  try {
-    await assert.rejects(
-      gatewayFor(stub.url, { recall: { timeoutMs: 100 } }).search('q'),
-      (error: unknown) => {
-        assert.equal((error as GatewayError).code, 'timeout');
-        assert.match((error as Error).message, /exceeded 100ms/);
-        return true;
-      },
-    );
-    // Same config, but a write uses timeoutMs (5000 by default) and completes.
-    const accepted = await gatewayFor(stub.url, { recall: { timeoutMs: 100 } }).pushMessages(
-      'session-1',
-      [{ role: 'user', content: 'x' }],
-    );
-    assert.equal(accepted, 1);
-    // An explicit search can override the short recall deadline.
-    const hits = await gatewayFor(stub.url, { recall: { timeoutMs: 100 } }).search('q', {
-      timeoutMs: 5000,
-    });
-    assert.equal(hits.length, 1);
-  } finally {
-    await stub.close();
-  }
-});
 
 test('a caller abort wins over the deadline', async () => {
   const stub = await startStub({ delayMs: 300 });
@@ -470,6 +278,26 @@ test('a caller abort wins over the deadline', async () => {
       assert.equal((error as GatewayError).code, 'aborted');
       return true;
     });
+  } finally {
+    await stub.close();
+  }
+});
+
+test('a slow search hits the short recall deadline, and an explicit search can extend it', async () => {
+  const stub = await startStub({ delayMs: 300 });
+  try {
+    await assert.rejects(
+      gatewayFor(stub.url, { recall: { timeoutMs: 100 } }).search('q'),
+      (error: unknown) => {
+        assert.equal((error as GatewayError).code, 'timeout');
+        assert.match((error as Error).message, /exceeded 100ms/);
+        return true;
+      },
+    );
+    const hits = await gatewayFor(stub.url, { recall: { timeoutMs: 100 } }).search('q', {
+      timeoutMs: 5000,
+    });
+    assert.equal(hits.length, 1);
   } finally {
     await stub.close();
   }
@@ -503,37 +331,3 @@ test('an empty space id is reported separately from a missing key', async () => 
   });
 });
 
-test('request actor overrides search and namespaces writes for the same local session', async () => {
-  const stub = await startStub();
-  try {
-    const gateway = gatewayFor(stub.url);
-    await gateway.search('shared query', { actorId: 'user-a' });
-    assert.equal(stub.requests[0]!.body.actor_id, 'user-a');
-
-    await gateway.pushMessages('same-local-session', [{ role: 'user', content: 'A' }], {
-      actorId: 'user-a',
-    });
-    await gateway.pushMessages('same-local-session', [{ role: 'user', content: 'B' }], {
-      actorId: 'user-b',
-    });
-
-    const createA = stub.requests[1]!;
-    const pushA = stub.requests[2]!;
-    const createB = stub.requests[3]!;
-    const pushB = stub.requests[4]!;
-    assert.equal(createA.body.actor_id, 'user-a');
-    assert.equal(createB.body.actor_id, 'user-b');
-    assert.equal(createA.body.id, actorSessionId('space-1', 'memory-same-local-session', 'user-a'));
-    assert.equal(createB.body.id, actorSessionId('space-1', 'memory-same-local-session', 'user-b'));
-    assert.notEqual(createA.body.id, createB.body.id);
-    assert.notEqual(pushA.url, pushB.url);
-    assert.ok(pushA.url!.endsWith(`/${createA.body.id}/messages`));
-    assert.ok(pushB.url!.endsWith(`/${createB.body.id}/messages`));
-    assert.equal(pushA.body.messages[0].actor_id, 'user-a');
-    assert.equal(pushB.body.messages[0].actor_id, 'user-b');
-    assert.equal(pushA.body.messages[0].assistant_id, 'dsh');
-    assert.equal(pushB.body.messages[0].assistant_id, 'dsh');
-  } finally {
-    await stub.close();
-  }
-});

@@ -10,32 +10,31 @@ stream:
   `skip_extract: false`，平台直接从会话日志提取长期记忆。**没有第二条上报路径，没有
   独立的提取会话命名空间，对话只上传一次**（设计详见 [EXTRACTION.md](EXTRACTION.md)）。
 - **长期记忆（`memory.*`，可开关）**：华为云 AgentArts Memory 的共享跨会话长期记忆
-  ——`huawei_memory_search` / `huawei_memory_save` 两个工具、三种召回模式
-  （auto / tool / off，默认 tool）。只有 save 工具写入（agent 主动保存的事实，行带
-  `is_force_extract: true`）。
+  ——`huawei_memory_search` 检索工具、三种召回模式（auto / tool / off，默认 tool）。
+  `huawei_memory_save` 当前为占位 no-op：写入记忆将改用专门的记忆写入接口，不再走
+  会话消息流（add_messages）。
 
 本包由 `dsh-agentarts-session-persistence`（含抽取能力）与 `dsh-agentarts-memory`
-两个插件合并而来，部署坐标（Space、endpoint、API Key）共享一份。
+两个插件合并而来，部署坐标（Space、endpoint、API Key）与平台身份（actor/assistant）
+共享一份。
 
-## 云端 Session 命名空间：一条对话流 + 一个保存工具命名空间
+## 云端 Session：一条对话流
 
 会话持久化与记忆提取**共用**裸 DSH session id 这一个流：持久化写日志，抽取以
-`skip_extract` 标记随行生效，不存在对话的第二份拷贝。唯一分开的是
-`huawei_memory_save` 工具的短期记忆写入（agent 主动保存的事实，不是对话回放）：
+`skip_extract` 标记随行生效，不存在对话的第二份拷贝。Session 创建与每条消息行都带
+平台身份（`actor_id` / `assistant_id`），平台侧按此归属提取的记忆：
 
-| | 会话持久化 + 记忆提取 | huawei_memory_save |
-| --- | --- | --- |
-| Session id | `<dsh session id>`（原样） | `<sessionIdPrefix><dsh session id>`（默认 `memory-`） |
-| Message 行 id | `hmsg-<offset>` | 由服务端分配 |
-| 行元数据 | `meta.harness`（`codec: dsh/v1`） | 无 |
-| 提取标记 | `skip_extract`（按行判定，见 EXTRACTION.md） | `is_force_extract: true` |
-
-混写同一个 Session 会在读取时报 `Invalid runtime message identity`，写入时报
-`SESSION_MESSAGE_POSITION_CONFLICT`。保存工具写入前会检查目标 Session 的归属标记，
-发现是持久化层的 Session 会显式拒绝而不是悄悄损坏日志。
+| | 会话持久化 + 记忆提取 |
+| --- | --- |
+| Session id | `<dsh session id>`（原样） |
+| Message 行 id | `hmsg-<offset>` |
+| 行元数据 | `meta.harness`（`codec: dsh/v1`） |
+| 提取标记 | `skip_extract`（按行判定，见 EXTRACTION.md） |
+| 身份标记 | `actor_id` / `assistant_id`（创建 Session 与每行） |
 
 > 合并前的 `capture`（会话结束后重推对话供提取）已移除：它正是抽取开关要消除的
-> 重复上报路径。
+> 重复上报路径。`huawei_memory_save` 曾走的独立 `memory-` 前缀命名空间也已移除：
+> 记忆写入将基于专门的接口重新实现。
 
 ## 安装与启动
 
@@ -58,9 +57,8 @@ dsh --profile tui
 | `AGENTARTS_MEMORY_DATA_ENDPOINT` | ✅ | 数据面地址（HTTPS origin 或域名） | — |
 | `HUAWEICLOUD_SDK_MEMORY_API_KEY` | ✅（API_KEY 认证） | 数据面 API Key（Bearer）；也是记忆功能的 Bearer key | — |
 | `HUAWEICLOUD_SDK_REGION` |  | IAM 认证区域；也读 `HUAWEICLOUD_REGION`、`OS_REGION_NAME` | `cn-southwest-2` |
-| `AGENTARTS_MEMORY_USER_ID` | ⚠️ | 记忆功能的 `actor_id`；**必须与写入方的 actor id 一致**，否则召回静默返回空 | `dsh-user` |
+| `AGENTARTS_MEMORY_USER_ID` | ⚠️ | 平台身份 `actor_id`：持久化建 Session、每条消息行与记忆检索共用；**必须与写入方的 actor id 一致**，否则召回静默返回空 | `dsh-user` |
 | `AGENTARTS_MEMORY_RERANK` |  | 记忆搜索重排：`1`/`true` 开，`0`/`false` 关 | 开 |
-| `AGENTARTS_MEMORY_SESSION_ID_PREFIX` |  | save 工具云端 Session id 的命名空间前缀，永不为空 | `memory-` |
 | `DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED` |  | 记忆提取总开关，非空时优先于 Cordis：true/false/1/0 | 未设置（用 Cordis `extract.enabled`） |
 | `DSH_AGENTARTS_MEMORY_EXTRACT_TYPES` |  | 参与提取的事件类型白名单，英文逗号分隔、去空格、去重；空白视为未设置；空项（如尾随逗号）或未知类型在初始化时报错 | 未设置（四种全选） |
 
@@ -84,14 +82,13 @@ dsh --profile tui
   name: '@huaweicloud/dsh-agentarts-memory'
   config:
     authType: API_KEY
+    actorId: ''                   # 平台身份 actor_id; fallback: $AGENTARTS_MEMORY_USER_ID
+    assistantId: dsh              # 平台身份 assistant_id，两层共用
     extract:
       enabled: false             # 记忆提取总开关（默认关闭）
       # types:                   # 未设置：四种事件全选；[]：全部跳过
     memory:
       enabled: true               # 总开关：false 时只有会话持久化
-      actorId: ''                 # fallback: $AGENTARTS_MEMORY_USER_ID
-      assistantId: dsh
-      sessionIdPrefix: 'memory-'  # fallback: $AGENTARTS_MEMORY_SESSION_ID_PREFIX
       timeoutMs: 5000
       rerank: true                # fallback: $AGENTARTS_MEMORY_RERANK
       recall:
@@ -106,6 +103,9 @@ dsh --profile tui
         enabled: true
 ```
 
+`actorId` / `assistantId` 是**平台身份**，提到顶层与 `spaceId`、`endpoint` 同级：
+持久化层创建 Session、上报每条消息行，以及记忆检索，都用这同一对身份。
+
 最简单的开关是 **Plugins** 列表里该行的 toggle——卸载插件而不改配置。
 
 ## 记忆功能能做什么 / 不能做什么
@@ -114,13 +114,13 @@ dsh --profile tui
 | --- | --- | --- |
 | 记忆提取 | `extract.enabled` / `extract.types` | 开启后合格的新增行写 `skip_extract: false`，平台从会话日志提取；关闭时全部行保持 `true`。判定规则见 [EXTRACTION.md](EXTRACTION.md) |
 | 记忆功能整体 | `memory.enabled` | `false` 时什么都不注册，只有会话持久化（含提取开关） |
-| 工具 | `memory.tools.enabled` | `huawei_memory_search` 和 `huawei_memory_save`（把事实排入短期记忆，平台异步提取长期记忆） |
+| 工具 | `memory.tools.enabled` | `huawei_memory_search`（语义检索）。`huawei_memory_save` 当前为 no-op 占位：不写任何云路径，仅确认收到；记忆写入将改用专门接口 |
 | 召回 | `memory.recall.mode` | 默认 `tool`：不注入，告知模型记忆存在，由它决定何时搜索。`auto`：每轮第一步前搜索并前置注入最佳命中。`off`：无召回、无提示 |
 
-召回是尽力而为：所有失败路径静默放行（召回跳过、save 只记 warning），云服务
-故障永远不会打断对话。召回用独立的短截止时间（`recall.timeoutMs`，默认 1000ms，
-因为它挡在模型前面）；写入用 `timeoutMs`（5000ms）。开启提取后，工具参数与结果
-可能进入记忆，请先确认记忆库的敏感内容策略。
+召回是尽力而为：所有失败路径静默放行（召回跳过），云服务故障永远不会打断对话。
+召回用独立的短截止时间（`recall.timeoutMs`，默认 1000ms，因为它挡在模型前面）；
+检索用 `timeoutMs`（5000ms）。开启提取后，工具参数与结果可能进入记忆，请先确认
+记忆库的敏感内容策略。
 
 会话内命令：
 
@@ -159,6 +159,10 @@ pnpm vitest run tests/unit/dsh
 - **提取随日志，不再单独上报**：原 `capture` 路径（会话结束后重推对话）已移除，
   抽取完全由 `skip_extract` 行标记驱动；工具调用与结果通过带标记的提取文本段
   进入记忆，shell 输出等非文本内容不进入提取副本。
+- **平台身份贯穿两层**：Session 创建与每条消息行都带 `actor_id` / `assistant_id`
+  （顶层 `actorId` / `assistantId` 配置，env 优先），与原生 toolkit 的归属模型一致。
+- **`huawei_memory_save` 是 no-op 占位**：记忆写入不再走会话消息流（add_messages），
+  将基于专门的记忆写入接口（如 `createMemory`，带 `extraction_meta`）重新实现。
 - **记忆功能的数据面客户端是自包含的 fetch 实现**（`src/memory/gateway.ts`），
   与持久化层包装 SDK 的客户端（`src/shared/agentarts-memory-client.ts`）刻意分开：
   前者在模型前运行，需要短超时与错误降级语义；后者需要重试、幂等对账与 IAM 签名。

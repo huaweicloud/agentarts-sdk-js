@@ -233,7 +233,16 @@ export class SessionJournal {
     // Validate every seed record before creating a Session or committing a prefix.
     const batches = [...this.batches(records)];
     signal?.throwIfAborted();
-    const session = await this.#store.createSession({ id, meta });
+    const session = await this.#store.createSession({
+      id,
+      meta,
+      ...(this.#codec.identity?.actorId
+        ? { actor_id: this.#codec.identity.actorId }
+        : {}),
+      ...(this.#codec.identity?.assistantId
+        ? { assistant_id: this.#codec.identity.assistantId }
+        : {}),
+    });
     if (session?.id !== id) throw new Error('AgentArts returned a different session ID');
     const head: SessionHead = { ...session, next_seq: 0, revision: '0' };
     const queue = new AppendQueue(this, id, head);

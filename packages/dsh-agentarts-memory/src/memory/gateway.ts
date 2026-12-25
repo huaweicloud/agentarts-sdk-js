@@ -12,9 +12,6 @@
  * | --- | --- |
  * | search | `POST /v1/core/spaces/{space_id}/memories/search` |
  * | remove | `DELETE /v1/core/spaces/{space_id}/memories/{memory_id}` |
- * | session | `POST /v1/core/spaces/{space_id}/sessions` |
- * | session read | `GET /v1/core/spaces/{space_id}/sessions/{session_id}` |
- * | messages | `POST /v1/core/spaces/{space_id}/sessions/{session_id}/messages` |
  *
  * Auth is `Authorization: Bearer <api key>`; the data plane does no request
  * signing. Failures become {@link GatewayError} so callers can degrade instead
@@ -22,10 +19,6 @@
  *
  * @module dsh-agentarts-memory/memory/gateway
  */
-
-import { createHash } from 'node:crypto';
-
-import { cloudSessionId, CLOUD_SESSION_ID_MAX_LENGTH } from './memory-config.js';
 
 /** One normalized memory search hit. */
 export interface MemoryHit {
@@ -61,33 +54,6 @@ export interface SearchOptions {
   timeoutMs?: number;
 }
 
-/** Options of {@link MemoryGateway.pushMessages}. */
-export interface PushMessagesOptions {
-  idempotencyKey?: string;
-  actorId?: string;
-}
-
-/** A plain dialogue turn pushed for platform-side extraction. */
-export interface PushMessage {
-  role: string;
-  content: string;
-}
-
-/**
- * Add a request-scoped actor namespace on top of the memory features' cloud
- * Session namespace. Writes without an override keep the standard prefixed id.
- *
- * @param spaceId - memory space id
- * @param sessionId - plugin-namespaced cloud session id
- * @param actorId - request-scoped actor id
- * @returns stable 64-character cloud session id
- */
-export function actorSessionId(spaceId: string, sessionId: string, actorId: string): string {
-  return createHash('sha256')
-    .update(JSON.stringify([spaceId, sessionId, actorId]))
-    .digest('hex');
-}
-
 /** Failure of one gateway call. `code` is stable and safe to branch on. */
 export class GatewayError extends Error {
   /** Stable error code: `unconfigured` | `timeout` | `aborted` | `http` | `network` | `conflict`. */
@@ -98,43 +64,6 @@ export class GatewayError extends Error {
     this.name = 'GatewayError';
     this.code = code;
   }
-}
-
-/**
- * `meta` key the AgentArts runtime session store stamps on the Sessions it
- * owns. A Session carrying it belongs to the session persistence layer, not to
- * the memory features.
- */
-const RUNTIME_SESSION_META = 'harness';
-
-/** `meta` key the memory features stamp on the Sessions they own. */
-const MEMORY_SESSION_META = 'dsh_memory';
-
-/** Codec identifier of the message rows the memory features write. */
-const MEMORY_CODEC = 'dsh-memory/v1';
-
-/**
- * Read the `meta` object of a cloud Session, whether the backend returns it as
- * an object or as a JSON string.
- *
- * @param session - cloud Session payload
- */
-function sessionMeta(session: unknown): Record<string, unknown> | undefined {
-  const meta =
-    session !== null && typeof session === 'object'
-      ? (session as { meta?: unknown }).meta
-      : undefined;
-  if (typeof meta === 'string') {
-    try {
-      const parsed = JSON.parse(meta);
-      return parsed !== null && typeof parsed === 'object'
-        ? (parsed as Record<string, unknown>)
-        : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-  return meta !== null && typeof meta === 'object' ? (meta as Record<string, unknown>) : undefined;
 }
 
 /**
@@ -270,7 +199,6 @@ export interface GatewayConfig {
   endpoint: string;
   actorId: string;
   assistantId: string;
-  sessionIdPrefix: string;
   timeoutMs: number;
   rerank: boolean;
   recall: { timeoutMs: number; topK: number; minScore: number };
@@ -422,140 +350,6 @@ export class MemoryGateway {
       {
         label: 'memory delete',
       },
-    );
-  }
-
-  /**
-   * Push conversation messages so the platform extracts long-term memories.
-   *
-   * The cloud Session id starts with the memory features' namespace
-   * (`<sessionIdPrefix><dsh session id>`), keeping it separate from the runtime
-   * session store. A request-scoped actor adds a stable hash namespace on top,
-   * so reused local ids can never append another actor's messages after a
-   * conflict.
-   *
-   * @param sessionId - DSH session id; the cloud id is derived from it
-   * @param messages - plain text turns
-   * @param options - per-batch key and session actor
-   * @returns number of messages accepted
-   */
-  async pushMessages(
-    sessionId: string,
-    messages: PushMessage[],
-    options: PushMessagesOptions = {},
-  ): Promise<number> {
-    const dshId = String(sessionId ?? '').trim();
-    if (dshId === '') throw new GatewayError('http', 'session id must not be empty');
-    if (!Array.isArray(messages) || messages.length === 0) return 0;
-
-    const space = this.#spacePath();
-    const baseId = `${this.#config.sessionIdPrefix}${dshId}`;
-    const actorId = options.actorId ?? this.#config.actorId;
-    let cloudId: string;
-    if (options.actorId === undefined && baseId.length <= CLOUD_SESSION_ID_MAX_LENGTH) {
-      // Preserve the main branch's readable IDs whenever they fit. This path
-      // also keeps the existing character validation for the complete id.
-      cloudId = cloudSessionId(this.#config.sessionIdPrefix, dshId);
-    } else {
-      // Validate the operator-controlled prefix, then hash the unbounded local
-      // id. The final 64-char id is valid regardless of the DSH id's length.
-      cloudSessionId(this.#config.sessionIdPrefix, '');
-      cloudId = actorSessionId(String(this.#config.spaceId ?? '').trim(), baseId, actorId);
-    }
-
-    await this.#ensureSession(space, cloudId, actorId);
-
-    const batch = await this.request(
-      'POST',
-      `${space}/sessions/${encodeURIComponent(cloudId)}/messages`,
-      {
-        body: {
-          // `parts`, not `content`: the SDK's TextMessage.toDict shape.
-          messages: messages.map((message) => ({
-            role: message.role === 'assistant' ? 'assistant' : 'user',
-            parts: [{ type: 'text', text: message.content }],
-            ...(actorId === '' ? {} : { actor_id: actorId }),
-            ...(this.#config.assistantId === '' ? {} : { assistant_id: this.#config.assistantId }),
-          })),
-          is_force_extract: true,
-          idempotency_key: options.idempotencyKey ?? cloudId,
-        },
-        label: 'memory message push',
-      },
-    );
-
-    return Array.isArray((batch as { messages?: unknown })?.messages)
-      ? (batch as { messages: unknown[] }).messages.length
-      : messages.length;
-  }
-
-  /**
-   * Make sure the cloud Session exists and belongs to the memory features.
-   *
-   * A Session that already exists is the normal case after the first write, so
-   * the conflict is tolerated — but only after its owner was checked. The
-   * runtime session store stamps `meta.harness` on the Sessions it owns;
-   * appending to such a Session would interleave two message encodings in one
-   * stream, so the write is refused with an explicit error instead of quietly
-   * corrupting the other layer's log.
-   *
-   * @param space - the space path prefix
-   * @param id - cloud Session id
-   * @param actorId - actor override for a request-scoped Session
-   * @returns the cloud Session payload
-   */
-  async #ensureSession(
-    space: string,
-    id: string,
-    actorId: string = this.#config.actorId,
-  ): Promise<unknown> {
-    const body: Record<string, unknown> = {
-      id,
-      meta: { [MEMORY_SESSION_META]: { codec: MEMORY_CODEC } },
-    };
-    if (actorId !== '') body.actor_id = actorId;
-    if (this.#config.assistantId !== '') body.assistant_id = this.#config.assistantId;
-
-    try {
-      const created = await this.request('POST', `${space}/sessions`, {
-        body,
-        label: 'memory session create',
-      });
-      this.#assertOwner(created, id);
-      return created;
-    } catch (error) {
-      // A session that already exists is the normal case after the first
-      // capture; only a genuine failure is worth reporting.
-      const message = error instanceof Error ? error.message : String(error);
-      if (
-        (error as { code?: string })?.code !== 'http' ||
-        !/exist|conflict|duplicate|409/i.test(message)
-      )
-        throw error;
-    }
-
-    // The Session already exists: read it back to find out who owns it.
-    const session = await this.request('GET', `${space}/sessions/${encodeURIComponent(id)}`, {
-      label: 'memory session read',
-    });
-    this.#assertOwner(session, id);
-    return session;
-  }
-
-  /**
-   * Refuse to write into a Session the runtime session store owns.
-   *
-   * @param session - cloud Session payload
-   * @param id - cloud Session id
-   */
-  #assertOwner(session: unknown, id: string): void {
-    const meta = sessionMeta(session);
-    if (meta === undefined || meta[RUNTIME_SESSION_META] === undefined) return;
-    throw new GatewayError(
-      'conflict',
-      `cloud session "${id}" belongs to the AgentArts runtime session store ` +
-        '(session persistence); the memory features write to their own session namespace — ' +
-        'set a different sessionIdPrefix',
     );
   }
 }
