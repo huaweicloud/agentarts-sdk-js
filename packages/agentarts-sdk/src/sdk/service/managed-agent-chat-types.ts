@@ -26,6 +26,17 @@ export type ManagedAgentResumeChatRequest = {
 
 export type ManagedAgentChatRequest = ManagedAgentStartChatRequest | ManagedAgentResumeChatRequest;
 
+export interface ManagedAgentPlaygroundPlugin {
+  /** Direct HTTPS object URL without a signature or credentials. */
+  obs_url: string;
+  /** Actual plugin package name. */
+  name: string;
+  id?: string;
+  description?: string;
+  /** Optional open string retained for clients that specify a plugin category. */
+  type?: string;
+}
+
 export interface ManagedAgentPlaygroundSkill {
   obs: {
     /** Time-limited HTTPS download URL for the skill archive. */
@@ -65,6 +76,7 @@ export interface ManagedAgentPlaygroundRequest {
   system_prompt?: string;
   allowed_tools?: string[];
   skills?: ManagedAgentPlaygroundSkill[];
+  plugins?: ManagedAgentPlaygroundPlugin[];
   model_config?: ManagedAgentPlaygroundModelConfig;
   tools?: {
     mcp_config?: ManagedAgentPlaygroundMcpConfig[];

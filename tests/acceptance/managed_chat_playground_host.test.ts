@@ -438,3 +438,50 @@ it('releases expired approvals from plain Playground streams and refuses late an
     await host.close();
   }
 });
+
+it('applies host limits before launch and streams reasoning for an unsigned plugin', async () => {
+  const plugin = {
+    name: '@team/review',
+    obs_url: 'https://bucket.example/plugin.zip?versionId=v1',
+  };
+  const limits = { maxPlugins: 1 };
+  let calls = 0;
+  const host = await serve({
+    playgroundLimits: limits,
+    async *startPlayground(body, ctx) {
+      calls++;
+      expect(body.plugins).toEqual([plugin]);
+      const turn = { session_id: ctx.sessionId, request_id: ctx.requestId };
+      yield {
+        id: ctx.requestId,
+        event: 'chat.reasoning',
+        data: { ...turn, content: 'Checking files' },
+      };
+      yield { id: ctx.requestId, event: 'chat.final', data: { ...turn, content: 'Done' } };
+    },
+  });
+  try {
+    limits.maxPlugins = 2;
+    for (const plugins of [
+      [plugin, plugin],
+      [{ ...plugin, obs_url: plugin.obs_url + '&Signature=secret' }],
+    ]) {
+      const rejected = await host.post('playground', {
+        query: 'test',
+        plugins,
+        playgroundLimits: { maxPlugins: 50 },
+      });
+      expect(rejected.status).toBe(400);
+      expect(await rejected.text()).not.toContain('secret');
+    }
+    expect(calls).toBe(0);
+    const response = await host.post('playground', { query: 'test', plugins: [plugin] });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toMatch(
+      /event: chat\.reasoning[\s\S]*Checking files[\s\S]*event: chat\.final/,
+    );
+    expect(calls).toBe(1);
+  } finally {
+    await host.close();
+  }
+});

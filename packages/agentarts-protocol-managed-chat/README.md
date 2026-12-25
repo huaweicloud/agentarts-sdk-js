@@ -77,3 +77,29 @@ $answer = @{ request_id = '<ç¬¬ä¸€æ¡ SSE è¿”å›çš„ request_id>'; source = 'perm
 (Invoke-WebRequest "$uri/completions" -Method Post -Headers $headers -ContentType 'application/json' -Body $answer).Content
 (Invoke-WebRequest "$uri/history?page_idx=1" -Headers $headers).Content
 ```
+
+## Playground ×ÊÔ´ÏŞÖÆ
+
+ËŞÖ÷¿ÉÔÚ×¢²áÊ±´«Èë `playgroundLimits`¡£ÒÔÏÂÊ¾Àı½«¼¼ÄÜºÍ²å¼şÉÏÏŞ·Ö±ğµ÷µ½ 100£¬ÆäËû×Ö¶ÎÑØÓÃÄ¬ÈÏÖµ¡£
+
+```ts
+import { createPlaygroundRequestParser, mountManagedChatHttp } from '@huaweicloud/agentarts-protocol-managed-chat';
+
+const playgroundLimits = { maxSkills: 100, maxPlugins: 100 };
+mountManagedChatHttp(app, { ...callbacks, playgroundLimits });
+
+// ÆäËû´«ÊäĞ­ÒéÔÚÆô¶¯Ê±´´½¨Í¬ÅäÖÃµÄ½âÎöÆ÷£¬Öğ´ÎĞ£ÑéÇëÇó¡£
+const parse = createPlaygroundRequestParser(playgroundLimits);
+const body = parse({ query: '¼ì²é´úÂë', plugins: [] });
+```
+
+| ÅäÖÃ | ¶ÔÓ¦Êı×é | Ä¬ÈÏÉÏÏŞ |
+| --- | --- | ---: |
+| `maxPlugins` | `plugins` | 10 |
+| `maxSkills` | `skills` | 50 |
+| `maxMcpServers` | `tools.mcp_config` | 50 |
+| `maxAllowedTools` | `allowed_tools` | 100 |
+
+ÉÏÏŞ±ØĞëÊÇ·Ç¸º°²È«ÕûÊı£¬0 Ö»ÔÊĞíÊ¡ÂÔ»ò´«¿ÕÊı×é¡£ËŞÖ÷¸ºÔğ¶ÁÈ¡²¿Êğ»·¾³±äÁ¿²¢×ª»»ÎªÊı×Ö¡£Ã¿¸öÊµÀıÔÚ×¢²áÊ±¹Ì¶¨ÅäÖÃ£¬ÇëÇóÌå²»ÄÜ¸²¸ÇÉÏÏŞ¡£Ö±½ÓÊ¹ÓÃ `parsePlaygroundRequest(body)` Ê±²ÉÓÃÄ¬ÈÏÉÏÏŞ¡£ÆÕÍ¨¶Ô»°½Ó¿ÚµÄÏŞÖÆ±£³Ö²»±ä¡£
+
+²å¼şÖ»½ÓÊÜ²»´øÇ©ÃûºÍÆ¾¾İµÄ HTTPS ¶ÔÏóÖ±Á´¡£¼¼ÄÜÈÔÖ§³ÖÔ¤Ç©ÃûµØÖ·¡£Íø¹ØÓ¦ÔÚ×ª·¢Ç°Ğ£Ñé×ÊÔ´È¨ÏŞ£¬²¢Í¬²½µ÷Õû×ÔÉíµÄÊıÁ¿ÏŞÖÆ¡£

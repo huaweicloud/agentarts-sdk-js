@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  createPlaygroundRequestParser,
   parseChatRequest,
   parseInterruptRequest,
   parsePageIndex,
@@ -28,6 +29,83 @@ describe('Playground request validation', () => {
   const obs = { obs_url: 'https://obs.example.test/skill.zip?Signature=example', name: 'review' };
   const mcp = { id, name: 'tools-1', endpoint: 'https://example.test/mcp' };
   const tool = { name: 'browser_1', endpoint: 'https://example.test/browser' };
+
+  const plugin = { name: 'code-linter', obs_url: 'https://bucket.example/code.zip?versionId=1' };
+
+  it('accepts optional plugin metadata and enforces the default 0..10 range', () => {
+    for (const plugins of [
+      [],
+      [plugin],
+      Array(10).fill({
+        ...plugin,
+        id: 'x'.repeat(128),
+        name: 'p'.repeat(128),
+        description: 'd'.repeat(4096),
+        type: 'custom',
+      }),
+    ]) {
+      const body = { query: 'test', plugins };
+      expect(parsePlaygroundRequest(body)).toEqual(body);
+    }
+    expect(() =>
+      parsePlaygroundRequest({ query: 'test', plugins: Array(11).fill(plugin) }),
+    ).toThrow();
+  });
+
+  it.each([
+    { name: undefined },
+    { name: '' },
+    { name: 'x'.repeat(129) },
+    { id: '' },
+    { id: 'x'.repeat(129) },
+    { description: 'x'.repeat(4097) },
+    { obs_url: undefined },
+    { obs_url: 'http://bucket.example/p.zip' },
+    { obs_url: 'https://user:secret@bucket.example/p.zip' },
+    { obs_url: 'https://bucket.example/p.zip?' + 'x'.repeat(16384) },
+    ...[
+      'Signature',
+      'AccessKeyId',
+      'X-Obs-Security-Token',
+      'X-Amz-Credential',
+      '%73ignature',
+      'token',
+      'Expires',
+    ].map((key) => ({ obs_url: plugin.obs_url + '&' + key + '=secret' })),
+  ])('rejects invalid plugin configuration %#', (fields) => {
+    expect(() =>
+      parsePlaygroundRequest({ query: 'test', plugins: [{ ...plugin, ...fields }] }),
+    ).toThrow(/plugins/);
+  });
+
+  it('configures each array independently without changing other parsers or chat requests', () => {
+    const parse = createPlaygroundRequestParser({
+      maxSkills: 100,
+      maxPlugins: 100,
+      maxMcpServers: 0,
+      maxAllowedTools: 1,
+    });
+    const body = {
+      query: 'test',
+      skills: Array(100).fill({ obs }),
+      plugins: Array(100).fill(plugin),
+      tools: { mcp_config: [] },
+      allowed_tools: ['*'],
+    };
+    expect(parse(body)).toEqual(body);
+    expect(() => parse({ ...body, plugins: Array(101).fill(plugin) })).toThrow(/plugins/);
+    expect(() => parse({ ...body, skills: Array(101).fill({ obs }) })).toThrow(/skills/);
+    expect(() => parse({ ...body, tools: { mcp_config: [mcp] } })).toThrow(/mcp_config/);
+    expect(() => parse({ ...body, allowed_tools: ['a', 'b'] })).toThrow(/allowed_tools/);
+    expect(() => parsePlaygroundRequest(body)).toThrow();
+    expect(() =>
+      parseChatRequest({ query: 'test', skills: Array.from({ length: 51 }, (_, n) => String(n)) }),
+    ).toThrow();
+  });
+
+  it.each([-1, 1.5, Infinity, NaN])('rejects invalid host limit %s at startup', (maxPlugins) => {
+    expect(() => createPlaygroundRequestParser({ maxPlugins })).toThrow();
+  });
 
   it('preserves inline configuration, signed URLs and open MCP protocol details', () => {
     const body = {
