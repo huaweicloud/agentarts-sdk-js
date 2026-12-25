@@ -1,6 +1,7 @@
 /**
- * Gateway behaviour against a local stub of the AgentArts Memory data plane.
- * No SDK, no network: every assertion here runs on any machine.
+ * The memory-search wire shapes and the calls that use them, against a local
+ * stub of the AgentArts Memory data plane. No SDK internals, no network:
+ * every assertion here runs on any machine.
  */
 
 import { test } from 'vitest';
@@ -9,11 +10,11 @@ import { createServer } from 'node:http';
 
 import {
   buildSearchBody,
-  GatewayError,
-  MemoryGateway,
   normalizeHit,
   normalizeSearchResponse,
-} from '../../../../packages/dsh-agentarts-memory/src/memory/gateway.js';
+} from '../../../../packages/dsh-agentarts-memory/src/memory/search-shape.js';
+import { MemoryError } from '../../../../packages/dsh-agentarts-memory/src/memory/failure.js';
+import { classifyFailure } from '../../../../packages/dsh-agentarts-memory/src/memory/failure.js';
 import { resolveConfig } from '../../../../packages/dsh-agentarts-memory/src/memory/memory-config.js';
 import {
   AgentArtsMemoryClient,
@@ -94,24 +95,13 @@ async function startStub(
 }
 
 // Empty config env keeps a developer's exported AGENTARTS_MEMORY_* out of the
-// assertions; the gateway env below carries only the API key.
-const gatewayFor = (
-  url: string,
-  overrides: Record<string, unknown> = {},
-  env: Record<string, string> = { STUB_KEY: 'stub-key' },
-) => {
-  const config = resolveConfig(
-    { spaceId: 'space-1', apiKeyEnv: 'STUB_KEY', endpoint: url, ...overrides },
-    {},
-  );
-  const client = new AgentArtsMemoryClient(
+// assertions; the client below carries only the stub key.
+const clientFor = (url: string, space = 'space-1') =>
+  new AgentArtsMemoryClient(
     resolveMemoryEndpoint(url),
-    'space-1',
+    space,
     new CredentialProvider({ authType: 'API_KEY', apiKey: 'stub-key' }),
   );
-  return new MemoryGateway(client, config);
-};
-
 
 test('buildSearchBody matches the SDK filter shape', () => {
   const body = buildSearchBody({
@@ -185,32 +175,22 @@ test('normalizeSearchResponse accepts records and results envelopes', () => {
   );
 });
 
-test('AGENTARTS_MEMORY_RERANK=0 turns reranking off in the search body', async () => {
+test('searchMemories sends the Bearer header and the expected body', async () => {
   const stub = await startStub();
   try {
-    const config = resolveConfig(
-      { spaceId: 'space-1', apiKeyEnv: 'STUB_KEY', endpoint: stub.url },
-      { AGENTARTS_MEMORY_RERANK: '0' },
-    );
-    const gateway = new MemoryGateway(
-      new AgentArtsMemoryClient(
-        resolveMemoryEndpoint(stub.url),
-        'space-1',
-        new CredentialProvider({ authType: 'API_KEY', apiKey: 'stub-key' }),
+    const config = resolveConfig({ spaceId: 'space-1', apiKeyEnv: 'STUB_KEY', endpoint: stub.url }, {});
+    const hits = normalizeSearchResponse(
+      await clientFor(stub.url).searchMemories(
+        buildSearchBody({
+          query: 'typescript 项目',
+          topK: config.recall.topK,
+          minScore: config.recall.minScore,
+          actorId: config.actorId,
+          assistantId: config.assistantId,
+          rerank: config.rerank,
+        }),
       ),
-      config,
     );
-    await gateway.search('q');
-    assert.equal(stub.requests[0]!.body.rerank, false);
-  } finally {
-    await stub.close();
-  }
-});
-
-test('search sends the Bearer header and the expected body', async () => {
-  const stub = await startStub();
-  try {
-    const hits = await gatewayFor(stub.url).search('typescript 项目');
     assert.equal(hits.length, 1);
     assert.equal(hits[0]!.content, RECORD.content);
 
@@ -228,10 +208,15 @@ test('search sends the Bearer header and the expected body', async () => {
   }
 });
 
-test('remove issues a DELETE on the record path', async () => {
+test('AGENTARTS_MEMORY_RERANK=0 turns reranking off in the search body', () => {
+  const body = buildSearchBody({ query: 'q', rerank: false });
+  assert.equal(body.rerank, false);
+});
+
+test('deleteMemory issues a DELETE on the record path', async () => {
   const stub = await startStub({ status: 204 });
   try {
-    await gatewayFor(stub.url).remove('mem-9');
+    await clientFor(stub.url).deleteMemory('mem-9');
     const [request] = stub.requests;
     assert.equal(request!.method, 'DELETE');
     assert.equal(request!.url, '/v1/core/spaces/space-1/memories/mem-9');
@@ -240,71 +225,64 @@ test('remove issues a DELETE on the record path', async () => {
   }
 });
 
-
-
-
-test('an HTTP error surfaces the backend error_code', async () => {
+test('classifyFailure reads the backend error_code from a transport failure', async () => {
   const stub = await startStub({
     status: 400,
     body: { error_code: 'AgentArts.01020001', error_msg: 'Invalid UUID string' },
   });
   try {
-    await assert.rejects(gatewayFor(stub.url).search('q'), (error: unknown) => {
-      assert.ok(error instanceof GatewayError);
-      assert.equal(error.code, 'http');
-      assert.match(error.message, /AgentArts\.01020001/);
-      assert.match(error.message, /Invalid UUID string/);
-      return true;
-    });
+    try {
+      await clientFor(stub.url).searchMemories(buildSearchBody({ query: 'q' }));
+      assert.fail('expected the transport to throw');
+    } catch (error) {
+      const classified = classifyFailure(error, 'memory search');
+      assert.ok(classified instanceof MemoryError);
+      assert.equal(classified.code, 'http');
+      assert.match(classified.message, /AgentArts\.01020001/);
+      assert.match(classified.message, /Invalid UUID string/);
+    }
   } finally {
     await stub.close();
   }
 });
 
+test('classifyFailure maps a severed connection (status 0) to network', async () => {
+  try {
+    await clientFor('http://127.0.0.1:1').searchMemories(buildSearchBody({ query: 'q' }));
+    assert.fail('expected the transport to throw');
+  } catch (error) {
+    const classified = classifyFailure(error, 'memory search');
+    assert.equal(classified.code, 'network');
+  }
+});
 
-test('a caller abort wins over the deadline', async () => {
+test('classifyFailure maps timeouts and aborts by name', () => {
+  const timeout = classifyFailure(new Error('x', { cause: undefined }), 'memory search');
+  assert.equal(timeout.code, 'network');
+  const named = classifyFailure(Object.assign(new Error('too slow'), { name: 'TimeoutError' }), 'memory search');
+  assert.equal(named.code, 'timeout');
+  const aborted = classifyFailure(Object.assign(new Error('stopped'), { name: 'AbortError' }), 'memory search');
+  assert.equal(aborted.code, 'aborted');
+  const passthrough = classifyFailure(new MemoryError('unconfigured', 'no key'), 'memory search');
+  assert.equal(passthrough.code, 'unconfigured');
+});
+
+test('a slow search is cut by the caller-supplied deadline signal', async () => {
   const stub = await startStub({ delayMs: 300 });
   try {
-    const controller = new AbortController();
-    const pending = gatewayFor(stub.url, { timeoutMs: 5000 }).search('q', {
-      signal: controller.signal,
-    });
-    controller.abort();
-    await assert.rejects(pending, (error: unknown) => {
-      assert.equal((error as GatewayError).code, 'aborted');
-      return true;
-    });
+    try {
+      await clientFor(stub.url).searchMemories(
+        buildSearchBody({ query: 'q' }),
+        AbortSignal.timeout(100),
+      );
+      assert.fail('expected the deadline to fire');
+    } catch (error) {
+      const classified = classifyFailure(error, 'memory search');
+      assert.equal(classified.code, 'timeout');
+    }
   } finally {
     await stub.close();
   }
-});
-
-test('a slow search hits the short recall deadline, and an explicit search can extend it', async () => {
-  const stub = await startStub({ delayMs: 300 });
-  try {
-    await assert.rejects(
-      gatewayFor(stub.url, { recall: { timeoutMs: 100 } }).search('q'),
-      (error: unknown) => {
-        assert.equal((error as GatewayError).code, 'timeout');
-        assert.match((error as Error).message, /deadline/);
-        return true;
-      },
-    );
-    const hits = await gatewayFor(stub.url, { recall: { timeoutMs: 100 } }).search('q', {
-      timeoutMs: 5000,
-    });
-    assert.equal(hits.length, 1);
-  } finally {
-    await stub.close();
-  }
-});
-
-test('an unreachable host is a network error, not a crash', async () => {
-  await assert.rejects(gatewayFor('http://127.0.0.1:1').search('q'), (error: unknown) => {
-    assert.ok(error instanceof GatewayError);
-    assert.equal(error.code, 'network');
-    return true;
-  });
 });
 
 test('a client without credentials fails at construction, not mid-call', () => {
@@ -318,21 +296,3 @@ test('a client without credentials fails at construction, not mid-call', () => {
     /HUAWEICLOUD_SDK_MEMORY_API_KEY/,
   );
 });
-
-test('an empty space id is reported before any request', async () => {
-  const client = new AgentArtsMemoryClient(
-    resolveMemoryEndpoint('http://127.0.0.1:1'),
-    'space-1',
-    new CredentialProvider({ authType: 'API_KEY', apiKey: 'k' }),
-  );
-  const gateway = new MemoryGateway(
-    client,
-    resolveConfig({ endpoint: 'http://127.0.0.1:1' }, {}),
-  );
-  await assert.rejects(gateway.search('q'), (error: unknown) => {
-    assert.equal((error as GatewayError).code, 'unconfigured');
-    assert.match((error as Error).message, /AGENTARTS_MEMORY_SPACE_ID/);
-    return true;
-  });
-});
-

@@ -30,7 +30,6 @@
 import Schema from '@deepseek-ai/schemastery';
 
 import { createActorResolver } from './memory/actor.js';
-import { MemoryGateway } from './memory/gateway.js';
 import { createLogger } from './memory/log.js';
 import {
   checkReady,
@@ -294,12 +293,12 @@ export function applyMemoryFeatures(
     log.info(`memory features inactive — ${readiness.reason}`);
   }
 
-  // The gateway keeps no sockets or timers between calls — every request owns
-  // its own AbortSignal — so there is nothing to dispose when the plugin
-  // unloads. A client built here (tests) speaks Bearer to the resolved
-  // endpoint; the shared one from `apply` carries the journal's credentials.
-  // Nothing is built while unconfigured: the missing-variable error would
-  // otherwise fail a mount that is supposed to stay up.
+  // A client built here (tests) speaks Bearer to the resolved endpoint; the
+  // shared one from `apply` carries the journal's credentials. Nothing is
+  // built while unconfigured: the missing-variable error would otherwise fail
+  // a mount that is supposed to stay up. The tools and the recall listener
+  // each call the client directly with their own deadline policy — there is
+  // no intermediate gateway layer.
   const transport =
     client ??
     (readiness.ok
@@ -315,11 +314,10 @@ export function applyMemoryFeatures(
           }),
         )
       : undefined);
-  const gateway = new MemoryGateway(transport as AgentArtsMemoryClient, memoryConfig);
   const actorFor = createActorResolver(ctx);
 
   if (memoryConfig.tools.enabled && readiness.ok) {
-    applyTools(ctx, gateway, memoryConfig, actorFor);
+    applyTools(ctx, transport as AgentArtsMemoryClient, memoryConfig, actorFor);
     // Read the prompt registry without declaring a hard dependency on it, and
     // own the section with `ctx.effect` so unloading the plugin removes it.
     const systemPrompt =
@@ -341,6 +339,6 @@ export function applyMemoryFeatures(
 
   // `tool` and `off` modes register no pre-step listener at all.
   if (memoryConfig.recall.mode === 'auto') {
-    applyRecall(ctx, gateway, memoryConfig, readiness, actorFor);
+    applyRecall(ctx, transport as AgentArtsMemoryClient, memoryConfig, readiness, actorFor);
   }
 }

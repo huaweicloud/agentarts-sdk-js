@@ -214,7 +214,7 @@ export function resolveConfig(
     spaceId: asString(env[ENV_SPACE_ID]) || asString(r.spaceId),
     apiKeyEnv: asString(r.apiKeyEnv) || DEFAULT_API_KEY_ENV,
     region: resolveRegion(r, env),
-    // Empty: gateway falls back to $AGENTARTS_MEMORY_DATA_ENDPOINT (already
+    // Empty: callers fall back to $AGENTARTS_MEMORY_DATA_ENDPOINT (already
     // folded in here) and finally the region default.
     endpoint: asString(env[ENV_ENDPOINT]) || asString(r.endpoint),
     actorId: asString(env[ENV_USER_ID]) || asString(r.actorId) || DEFAULT_ACTOR_ID,

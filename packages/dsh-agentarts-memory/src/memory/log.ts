@@ -1,9 +1,9 @@
 /**
  * A tiny logger that prefers the host's logger and stays quiet otherwise.
  *
- * Best-effort features (recall, capture) must not print to stdout when the
- * hosting profile has no logger; the gateway errors they swallow are reported
- * once through this shim instead.
+ * Best-effort features (recall) must not print to stdout when the
+ * hosting profile has no logger; the memory-call errors they swallow are
+ * reported once through this shim instead.
  *
  * @module dsh-agentarts-memory/memory/log
  */

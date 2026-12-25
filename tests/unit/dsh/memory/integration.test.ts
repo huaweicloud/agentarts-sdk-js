@@ -328,8 +328,7 @@ test('a hit dropped by the token budget is still eligible in a later step', asyn
 test('unloading the plugin runs every disposer without throwing', () => {
   const { ctx, log } = makeCtx();
   applyMemoryFeatures(ctx, CONFIGURED('http://127.0.0.1:1'), { STUB_MEMORY_KEY: 'stub-key' });
-  // The old code registered a disposer that called gateway.close(), which
-  // does not exist; invoking it threw and broke unwinding.
+  // A regression guard: every registered disposer must be callable.
   for (const dispose of log.effects) {
     assert.doesNotThrow(() => dispose());
   }

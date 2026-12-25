@@ -21,8 +21,10 @@
 import { randomUUID } from 'node:crypto';
 
 import { effectiveActorId, type ActorResolver } from './actor.js';
-import type { MemoryHit, MemoryGateway } from './gateway.js';
 import type { Readiness, ResolvedMemoryConfig } from './memory-config.js';
+import type { MemoryHit } from './search-shape.js';
+import { buildSearchBody, normalizeSearchResponse } from './search-shape.js';
+import type { AgentArtsMemoryClient } from '../shared/agentarts-memory-client.js';
 import type { CordisContext } from '../types.js';
 
 /** Rough characters-per-token ratio used for the injection budget (conservative). */
@@ -164,14 +166,14 @@ export function createRecallMessage(text: string): RecallMessage {
  * Register the `agent/pre-step` waterfall.
  *
  * @param ctx - Cordis plugin context
- * @param gateway - cloud gateway
+ * @param client - the shared AgentArts data-plane client
  * @param config - resolved configuration
  * @param readiness - result of `checkReady` at activation
  * @param actorFor - exact-session actor resolver
  */
 export function applyRecall(
   ctx: CordisContext,
-  gateway: MemoryGateway,
+  client: AgentArtsMemoryClient,
   config: ResolvedMemoryConfig,
   readiness: Readiness,
   actorFor: ActorResolver = () => undefined,
@@ -190,11 +192,20 @@ export function applyRecall(
     const cached = cache.get(key);
     if (cached !== undefined && now - cached.at < config.recall.cacheMs) return cached.hits;
 
-    const hits = await gateway.search(query, {
+    // Recall owns its deadline explicitly: the search sits in front of the
+    // model, so it gets the short `recall.timeoutMs`, not the operator
+    // timeout, and one HTTP attempt — a retry would only extend the wait.
+    const body = buildSearchBody({
+      query,
       topK: config.recall.topK,
       minScore: config.recall.minScore,
       actorId,
+      assistantId: config.assistantId,
+      rerank: config.rerank,
     });
+    const timeout = AbortSignal.timeout(config.recall.timeoutMs);
+    const payload = await client.searchMemories(body, timeout);
+    const hits = normalizeSearchResponse(payload);
     if (cache.size > 200) cache.clear();
     cache.set(key, { at: now, hits });
     return hits;

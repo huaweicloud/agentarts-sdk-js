@@ -1,6 +1,8 @@
 /**
  * The two explicit memory tools. Both are thin: argument coercion and rendering
- * here, all protocol work in {@link MemoryGateway}.
+ * here, the search call goes straight to the shared data-plane client with
+ * this layer's own deadline policy (the operator timeout — the model decided
+ * to search, unlike the automatic recall step).
  *
  * Tool definitions are hand-written JSON Schema rather than `defineTool(...)`
  * from `@deepseek-ai/dsh-tools`, keeping the memory features free of any
@@ -11,9 +13,11 @@
  * @module dsh-agentarts-memory/memory/tools
  */
 
-import { GatewayError, type MemoryGateway } from './gateway.js';
+import { MemoryError } from './failure.js';
 import type { ResolvedMemoryConfig } from './memory-config.js';
 import type { ActorResolver } from './actor.js';
+import { buildSearchBody, normalizeSearchResponse } from './search-shape.js';
+import type { AgentArtsMemoryClient } from '../shared/agentarts-memory-client.js';
 import type { ToolContext } from '../types.js';
 
 /**
@@ -42,12 +46,12 @@ export const TOOLS_PROMPT = [
 ].join(' ');
 
 /**
- * Turn a gateway failure into the message a tool call should fail with.
+ * Turn a memory-feature failure into the message a tool call should fail with.
  *
- * @param error - whatever the gateway threw
+ * @param error - whatever the search call threw
  */
 export function toolFailure(error: unknown): Error {
-  if (error instanceof GatewayError) {
+  if (error instanceof MemoryError) {
     if (error.code === 'unconfigured') {
       return new Error(
         `AgentArts memory is not configured: ${error.message}. Export AGENTARTS_MEMORY_SPACE_ID and HUAWEICLOUD_SDK_MEMORY_API_KEY.`,
@@ -65,13 +69,13 @@ interface ToolExec {
 
 /**
  * @param ctx - Cordis plugin context
- * @param gateway - cloud gateway
+ * @param client - the shared AgentArts data-plane client
  * @param config - resolved configuration
  * @param actorFor - exact-session actor resolver
  */
 export function applyTools(
   ctx: ToolContext,
-  gateway: MemoryGateway,
+  client: AgentArtsMemoryClient,
   config: ResolvedMemoryConfig,
   actorFor: ActorResolver = () => config.actorId,
 ): void {
@@ -147,15 +151,20 @@ export function applyTools(
           const actorId = actorFor((exec as ToolExec | undefined)?.agent?.session);
           if (actorId === null)
             throw new Error('Memory actor is unavailable for this subagent session');
-          // Explicit searches are allowed the operator timeout: the short recall
+          // An explicit search is allowed the operator timeout: the short recall
           // deadline exists to protect an automatic step, not a call the model
           // (or the operator) decided to make.
-          const hits = await gateway.search(query, {
-            topK,
+          const body = buildSearchBody({
+            query,
+            topK: topK ?? config.recall.topK,
+            minScore: config.recall.minScore,
             strategyType,
-            timeoutMs: config.timeoutMs,
-            actorId,
+            actorId: actorId ?? config.actorId,
+            assistantId: config.assistantId,
+            rerank: config.rerank,
           });
+          const timeout = AbortSignal.timeout(config.timeoutMs);
+          const hits = normalizeSearchResponse(await client.searchMemories(body, timeout));
           return {
             total: hits.length,
             results: hits.map((hit) => ({

@@ -152,6 +152,7 @@ pnpm vitest run tests/unit/dsh
   将基于专门的记忆写入接口（如 `createMemory`，带 `extraction_meta`）重新实现。
 - **一条传输贯穿两层**：会话持久化与记忆功能共用同一个数据面客户端
   （`src/shared/agentarts-memory-client.ts`，包装 AgentArts SDK：IAM 签名、重试、
-  幂等对账）；记忆语义层（`src/memory/gateway.ts`）只贡献召回短超时、单次尝试
-  与 GatewayError 降级分类。
+  幂等对账）。记忆特性直接调它：请求/响应形状是纯函数
+  （`src/memory/search-shape.ts`），失败统一分类为 `MemoryError`
+  （`src/memory/failure.ts`），召回短超时与检索超时由各自调用点显式持有。
 - **线上格式是转写而非导入**：请求形状复制自 SDK 源码；后端变化时改一个文件。
