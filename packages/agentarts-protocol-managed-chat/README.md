@@ -78,28 +78,32 @@ $answer = @{ request_id = '<ç¬¬ä¸€æ¡ SSE è¿”å›çš„ request_id>'; source = 'perm
 (Invoke-WebRequest "$uri/history?page_idx=1" -Headers $headers).Content
 ```
 
-## Playground ×ÊÔ´ÏŞÖÆ
+## Playground èµ„æºé™åˆ¶
 
-ËŞÖ÷¿ÉÔÚ×¢²áÊ±´«Èë `playgroundLimits`¡£ÒÔÏÂÊ¾Àı½«¼¼ÄÜºÍ²å¼şÉÏÏŞ·Ö±ğµ÷µ½ 100£¬ÆäËû×Ö¶ÎÑØÓÃÄ¬ÈÏÖµ¡£
+å®¿ä¸»å¯åœ¨æ³¨å†Œæ—¶ä¼ å…¥ `playgroundLimits`ã€‚ä»¥ä¸‹ç¤ºä¾‹æ²¿ç”¨ä¸Šæ–‡çš„ `app`ã€`authenticate` å’Œ `callbacks`ï¼Œæ›¿æ¢åŸæ¥çš„æŒ‚è½½è°ƒç”¨ã€‚`callbacks` é¡»å®ç° `startPlayground`ã€‚æŠ€èƒ½å’Œæ’ä»¶ä¸Šé™åˆ†åˆ«è°ƒåˆ° 100ï¼Œå…¶ä»–å­—æ®µæ²¿ç”¨é»˜è®¤å€¼ã€‚
 
 ```ts
 import { createPlaygroundRequestParser, mountManagedChatHttp } from '@huaweicloud/agentarts-protocol-managed-chat';
 
 const playgroundLimits = { maxSkills: 100, maxPlugins: 100 };
-mountManagedChatHttp(app, { ...callbacks, playgroundLimits });
+mountManagedChatHttp(app, { ...callbacks, authenticate, playgroundLimits });
 
-// ÆäËû´«ÊäĞ­ÒéÔÚÆô¶¯Ê±´´½¨Í¬ÅäÖÃµÄ½âÎöÆ÷£¬Öğ´ÎĞ£ÑéÇëÇó¡£
+// å…¶ä»–ä¼ è¾“åè®®åœ¨å¯åŠ¨æ—¶åˆ›å»ºåŒé…ç½®çš„è§£æå™¨ï¼Œé€æ¬¡æ ¡éªŒè¯·æ±‚ã€‚
 const parse = createPlaygroundRequestParser(playgroundLimits);
-const body = parse({ query: '¼ì²é´úÂë', plugins: [] });
+const body = parse({ query: 'æ£€æŸ¥ä»£ç ', plugins: [] });
 ```
 
-| ÅäÖÃ | ¶ÔÓ¦Êı×é | Ä¬ÈÏÉÏÏŞ |
+| é…ç½® | å¯¹åº”æ•°ç»„ | é»˜è®¤ä¸Šé™ |
 | --- | --- | ---: |
 | `maxPlugins` | `plugins` | 10 |
 | `maxSkills` | `skills` | 50 |
 | `maxMcpServers` | `tools.mcp_config` | 50 |
 | `maxAllowedTools` | `allowed_tools` | 100 |
 
-ÉÏÏŞ±ØĞëÊÇ·Ç¸º°²È«ÕûÊı£¬0 Ö»ÔÊĞíÊ¡ÂÔ»ò´«¿ÕÊı×é¡£ËŞÖ÷¸ºÔğ¶ÁÈ¡²¿Êğ»·¾³±äÁ¿²¢×ª»»ÎªÊı×Ö¡£Ã¿¸öÊµÀıÔÚ×¢²áÊ±¹Ì¶¨ÅäÖÃ£¬ÇëÇóÌå²»ÄÜ¸²¸ÇÉÏÏŞ¡£Ö±½ÓÊ¹ÓÃ `parsePlaygroundRequest(body)` Ê±²ÉÓÃÄ¬ÈÏÉÏÏŞ¡£ÆÕÍ¨¶Ô»°½Ó¿ÚµÄÏŞÖÆ±£³Ö²»±ä¡£
+ä¸Šé™å¿…é¡»æ˜¯éè´Ÿå®‰å…¨æ•´æ•°ï¼Œ0 åªå…è®¸çœç•¥æˆ–ä¼ ç©ºæ•°ç»„ã€‚å®¿ä¸»è´Ÿè´£è¯»å–éƒ¨ç½²ç¯å¢ƒå˜é‡å¹¶è½¬æ¢ä¸ºæ•°å­—ã€‚æ¯ä¸ªå®ä¾‹åœ¨æ³¨å†Œæ—¶å›ºå®šé…ç½®ï¼Œè¯·æ±‚ä½“ä¸èƒ½è¦†ç›–ä¸Šé™ã€‚ç›´æ¥ä½¿ç”¨ `parsePlaygroundRequest(body)` æ—¶é‡‡ç”¨é»˜è®¤ä¸Šé™ã€‚æ™®é€šå¯¹è¯æ¥å£çš„é™åˆ¶ä¿æŒä¸å˜ã€‚
 
-²å¼şÖ»½ÓÊÜ²»´øÇ©ÃûºÍÆ¾¾İµÄ HTTPS ¶ÔÏóÖ±Á´¡£¼¼ÄÜÈÔÖ§³ÖÔ¤Ç©ÃûµØÖ·¡£Íø¹ØÓ¦ÔÚ×ª·¢Ç°Ğ£Ñé×ÊÔ´È¨ÏŞ£¬²¢Í¬²½µ÷Õû×ÔÉíµÄÊıÁ¿ÏŞÖÆ¡£
+æ’ä»¶åªæ¥å—ä¸å¸¦ç­¾åå’Œå‡­æ®çš„ HTTPS å¯¹è±¡ç›´é“¾ã€‚æŠ€èƒ½ä»æ”¯æŒé¢„ç­¾ååœ°å€ã€‚ç½‘å…³åº”åœ¨è½¬å‘å‰æ ¡éªŒèµ„æºæƒé™ï¼Œå¹¶åŒæ­¥è°ƒæ•´è‡ªèº«çš„æ•°é‡é™åˆ¶ã€‚
+
+## MCP ä¸æ’ä»¶å·¥å…·äº‹ä»¶
+
+`chat.tool_call` çš„ `tool_call.name` å’Œ `chat.tool_update`ã€`chat.tool_result` çš„ `tool_name` æ”¯æŒå†…ç½®å·¥å…·ã€MCP å’Œæ’ä»¶çš„å®é™…åç§°ï¼ˆ1 è‡³ 256 ä¸ªå­—ç¬¦ï¼Œä¸å«ç©ºç™½å’Œæ§åˆ¶å­—ç¬¦ï¼‰ã€‚ä¾‹å¦‚ `mcp__gateway-wqs__gaodemcp_maps_geo` æˆ– `code-linter.check`ã€‚åŒä¸€æ¬¡è°ƒç”¨ä½¿ç”¨ç›¸åŒçš„ `tool_call_id`ï¼Œå†å²è®°å½•ä¿ç•™è°ƒç”¨å’Œç»“æœä¸­çš„åç§°ã€‚å®¿ä¸»ä»é¡»ç‹¬ç«‹æ ¡éªŒæ‰§è¡Œæƒé™ï¼Œå¹¶åœ¨å‘é€äº‹ä»¶å‰æ¸…ç†æ•æ„Ÿå‚æ•°å’Œç»“æœã€‚

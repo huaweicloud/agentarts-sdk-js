@@ -226,15 +226,12 @@ const question = z.object({
     .max(4)
     .optional(),
 });
-const toolName = z.enum([
-  'read_file',
-  'write_file',
-  'edit_file',
-  'bash',
-  'list_files',
-  'glob',
-  'grep',
-]);
+// MCP and plugin tools are named at runtime. This validates event identifiers, not execution rights.
+const toolName = z
+  .string()
+  .min(1)
+  .max(256)
+  .regex(/^[^\s\p{Cc}]+$/u);
 // ToolCallArguments explicitly includes a generic JSON object alongside the built-in shapes.
 const toolArgs = z.record(z.string(), z.json());
 const toolCall = z.object({

@@ -335,6 +335,39 @@ describe('Managed Chat wire validation', () => {
   it.each(examples)('accepts the $event callback shape', (frame) => {
     expect(validateChatEvent(frame, ctx)).toMatchObject(frame);
   });
+  it.each(['mcp__gateway-wqs__gaodemcp_maps_geo', '@team/code-linter.check', 'x'.repeat(256)])(
+    'preserves dynamic tool %s across events and history',
+    (name) => {
+      const tool_call = { name, tool_call_id: 'call-1', arguments: { nested: ['test'] } };
+      const ids = { tool_name: name, tool_call_id: tool_call.tool_call_id };
+      const tool_result = { ...ids, result: 'done' };
+      const frames: ManagedAgentChatEvent[] = [
+        { event: 'chat.tool_call', data: { ...turn, tool_call } },
+        { event: 'chat.tool_update', data: { ...turn, ...ids, status: 'in_progress' } },
+        { event: 'chat.tool_result', data: { ...turn, ...tool_result } },
+      ];
+      for (const frame of frames) expect(validateChatEvent(frame, ctx)).toMatchObject(frame);
+      const messages: ManagedAgentHistoryMessage[] = [
+        { role: 'assistant', event_type: 'chat.tool_call', tool_call },
+        { role: 'assistant', event_type: 'chat.tool_result', tool_result },
+      ];
+      expect(validateHistoryPage({ messages, totalPages: 1 }, ctx).messages).toEqual(messages);
+    },
+  );
+  it.each(['', ' ', 'bad\nname', 'bad\0name', 'x'.repeat(257), 123])(
+    'rejects malformed tool names %#',
+    (name) => {
+      expect(() =>
+        validateChatEvent(
+          {
+            event: 'chat.tool_call',
+            data: { ...turn, tool_call: { ...call, name } },
+          },
+          ctx,
+        ),
+      ).toThrow();
+    },
+  );
   it('validates all history record shapes and preserves callback ordering', () => {
     const messages = [
       { role: 'assistant', event_type: 'chat.usage_metadata', usage: used },

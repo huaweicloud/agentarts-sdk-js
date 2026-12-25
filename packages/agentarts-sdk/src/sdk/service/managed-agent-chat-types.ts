@@ -135,9 +135,10 @@ interface BuiltInToolArguments {
   };
 }
 
-export type ManagedAgentToolName = keyof BuiltInToolArguments;
+// Preserve built-in completions while allowing names supplied by MCP servers and plugins.
+export type ManagedAgentToolName = keyof BuiltInToolArguments | (string & {});
 export type ManagedAgentToolArguments =
-  BuiltInToolArguments[ManagedAgentToolName] | Record<string, unknown>;
+  BuiltInToolArguments[keyof BuiltInToolArguments] | Record<string, unknown>;
 
 export interface ManagedAgentToolCall {
   name: ManagedAgentToolName;

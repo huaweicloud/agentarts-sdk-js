@@ -485,3 +485,40 @@ it('applies host limits before launch and streams reasoning for an unsigned plug
     await host.close();
   }
 });
+
+it('streams MCP and plugin tool lifecycles with distinct call IDs', async () => {
+  const names = ['mcp__gateway-wqs__gaodemcp_maps_geo', 'code-linter.check'];
+  const host = await serve({
+    async *startPlayground(_body, ctx) {
+      const turn = { session_id: ctx.sessionId, request_id: ctx.requestId };
+      for (const [i, name] of names.entries()) {
+        const tool_call_id = 'call-' + i;
+        const ids = { ...turn, tool_name: name, tool_call_id };
+        yield { event: 'chat.tool_call', data: { ...turn, tool_call: { name, tool_call_id } } };
+        yield { event: 'chat.tool_update', data: { ...ids, status: 'in_progress' } };
+        yield { event: 'chat.tool_result', data: { ...ids, result: 'ok' } };
+      }
+      yield { id: ctx.requestId, event: 'chat.final', data: { ...turn, content: 'Done' } };
+    },
+  });
+  try {
+    const response = await host.post('playground', { query: 'test' });
+    expect(response.status).toBe(200);
+    const wire = await response.text();
+    const frames = [...wire.matchAll(/^event: (chat\.tool_\w+)\ndata: (.+)$/gm)].map(
+      ([, event, data]) => ({ event, data: JSON.parse(data!) }),
+    );
+    expect(frames).toHaveLength(6);
+    for (const [i, name] of names.entries()) {
+      const tool_call_id = 'call-' + i;
+      expect(frames.slice(i * 3, i * 3 + 3)).toMatchObject([
+        { event: 'chat.tool_call', data: { tool_call: { name, tool_call_id } } },
+        { event: 'chat.tool_update', data: { tool_name: name, tool_call_id, status: 'in_progress' } },
+        { event: 'chat.tool_result', data: { tool_name: name, tool_call_id, result: 'ok' } },
+      ]);
+    }
+    expect(wire).toContain('event: chat.final');
+  } finally {
+    await host.close();
+  }
+});
