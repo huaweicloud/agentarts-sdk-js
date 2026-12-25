@@ -1,5 +1,11 @@
 # @huaweicloud/agentarts-sdk
 
+## 0.0.15
+
+### Patch Changes
+
+- e99d4d6: Support unsigned Playground plugin archives and configurable per-host limits for skills, plugins, MCP servers and allowed tools. Expose the same request parser for other transports. Preserve dynamic MCP and plugin tool names in Managed Chat stream events and history.
+
 ## 0.0.14
 
 ### Patch Changes
