@@ -62,7 +62,7 @@ dsh --profile tui
 | `AGENTARTS_MEMORY_RERANK` |  | 记忆搜索重排：`1`/`true` 开，`0`/`false` 关 | 开 |
 | `AGENTARTS_MEMORY_SESSION_ID_PREFIX` |  | save 工具云端 Session id 的命名空间前缀，永不为空 | `memory-` |
 | `DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED` |  | 记忆提取总开关，非空时优先于 Cordis：true/false/1/0 | 未设置（用 Cordis `extract.enabled`） |
-| `DSH_AGENTARTS_MEMORY_EXTRACT_TYPES` |  | 参与提取的事件类型白名单，英文逗号分隔、去空格、去重；空白视为未设置 | 未设置（四种全选） |
+| `DSH_AGENTARTS_MEMORY_EXTRACT_TYPES` |  | 参与提取的事件类型白名单，英文逗号分隔、去空格、去重；空白视为未设置；空项（如尾随逗号）或未知类型在初始化时报错 | 未设置（四种全选） |
 
 在 Cordis 配置中选择 `authType: API_KEY`（默认）或 `authType: IAM`。`endpoint` 与
 `spaceId` 优先读取非空环境变量，其次读取 Cordis 配置。`apiKey` 是秘密字段，显式非

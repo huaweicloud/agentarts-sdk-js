@@ -46,13 +46,26 @@
     "@deepseek-ai/dsh-session-persistence": ">=0.2.2-rc.3 || >=0.2.3-0",
     "@deepseek-ai/schemastery": "^3.19.0"
   },
-  "devDependencies": {
-    "@huaweicloud/agentarts-sdk": "workspace:*"
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-llm": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-session": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-session-persistence": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "clean": "node ../../scripts/clean.mjs",
-    "test": "vitest run tests/unit/dsh"
+    "clean": "node ../../scripts/clean.mjs"
   },
   "dsh": {
     "bundle": {
