@@ -6,6 +6,9 @@ importers:
   .:
     configDependencies: {}
     packageManagerDependencies:
+      '@pnpm/exe':
+        specifier: 12.21.0
+        version: 12.21.0
       pnpm:
         specifier: 12.21.0
         version: 12.21.0
@@ -94,6 +97,11 @@ packages:
     cpu: [x64]
     os: [win32]
 
+  '@pnpm/exe@12.21.0':
+    resolution: {integrity: sha512-aZvcLcn/p8AM+1atTtszeX6pAEj1MCkaLXExskB0oSsl9+RpgYsBjCBZQuO2rknwcMWzooJ6O8Ejv4nhej7ZpA==}
+    engines: {node: '>=18'}
+    hasBin: true
+
   pnpm@12.21.0:
     resolution: {integrity: sha512-Zv2CeO4ok1zpUXktNDZ/869cQyonVkRYIwKVM4NbjaUpu+C+UTCv1W7QcT+4eJ5Hutgtk71a4v5UsVVi1idu8A==}
     engines: {node: '>=18'}
@@ -145,6 +153,24 @@ snapshots:
 
   '@pnpm/exe.win32-x64@12.21.0':
     optional: true
+
+  '@pnpm/exe@12.21.0':
+    optionalDependencies:
+      '@pnpm/exe.android-arm64': 12.21.0
+      '@pnpm/exe.android-x64': 12.21.0
+      '@pnpm/exe.darwin-arm64': 12.21.0
+      '@pnpm/exe.darwin-x64': 12.21.0
+      '@pnpm/exe.freebsd-x64': 12.21.0
+      '@pnpm/exe.linux-arm64': 12.21.0
+      '@pnpm/exe.linux-arm64-musl': 12.21.0
+      '@pnpm/exe.linux-ppc64': 12.21.0
+      '@pnpm/exe.linux-riscv64': 12.21.0
+      '@pnpm/exe.linux-s390x': 12.21.0
+      '@pnpm/exe.linux-x64': 12.21.0
+      '@pnpm/exe.linux-x64-musl': 12.21.0
+      '@pnpm/exe.netbsd-x64': 12.21.0
+      '@pnpm/exe.win32-arm64': 12.21.0
+      '@pnpm/exe.win32-x64': 12.21.0
 
   pnpm@12.21.0:
     optionalDependencies:
@@ -243,33 +269,6 @@ importers:
       yaml:
         specifier: ^2.9.1
         version: 2.9.1
-
-  packages/agentarts-dsh:
-    dependencies:
-      '@deepseek-ai/cordis':
-        specifier: ^4.1.0 || ^4.2.0-alpha.3
-        version: 4.2.1
-      '@deepseek-ai/dsh-llm':
-        specifier: '>=0.2.2-rc.3 || >=0.2.3-0'
-        version: 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1))
-      '@deepseek-ai/dsh-session':
-        specifier: '>=0.2.2-rc.3 || >=0.2.3-0'
-        version: 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)))
-      '@deepseek-ai/dsh-session-persistence':
-        specifier: '>=0.2.2-rc.3 || >=0.2.3-0'
-        version: 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-session@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1))))(@deepseek-ai/dsh-timeout@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1))
-      '@deepseek-ai/schemastery':
-        specifier: ^3.19.0
-        version: 3.20.1
-      '@huaweicloud/agentarts-sdk':
-        specifier: workspace:^
-        version: link:../agentarts-sdk
-      '@huaweicloud/huaweicloud-sdk-core':
-        specifier: 3.1.222
-        version: 3.1.222(debug@4.4.3)
-      undici:
-        specifier: ^7.30.3
-        version: 7.30.5
 
   packages/agentarts-protocol-a2a:
     dependencies:
@@ -376,6 +375,33 @@ importers:
       '@modelcontextprotocol/sdk':
         specifier: ^1.32.2
         version: 1.32.2(@cfworker/json-schema@4.1.6)(zod@4.6.7)
+
+  packages/dsh-agentarts-memory:
+    dependencies:
+      '@deepseek-ai/cordis':
+        specifier: ^4.1.0 || ^4.2.0-alpha.3
+        version: 4.2.1
+      '@deepseek-ai/dsh-llm':
+        specifier: '>=0.2.2-rc.3 || >=0.2.3-0'
+        version: 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1))
+      '@deepseek-ai/dsh-session':
+        specifier: '>=0.2.2-rc.3 || >=0.2.3-0'
+        version: 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)))
+      '@deepseek-ai/dsh-session-persistence':
+        specifier: '>=0.2.2-rc.3 || >=0.2.3-0'
+        version: 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-session@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1))))(@deepseek-ai/dsh-timeout@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1))
+      '@deepseek-ai/schemastery':
+        specifier: ^3.19.0
+        version: 3.20.1
+      '@huaweicloud/agentarts-sdk':
+        specifier: workspace:^
+        version: link:../agentarts-sdk
+      '@huaweicloud/huaweicloud-sdk-core':
+        specifier: 3.1.222
+        version: 3.1.222(debug@4.4.3)
+      undici:
+        specifier: ^7.30.3
+        version: 7.30.5
 
   packages/huaweicloud-sdk-agentidentity:
     dependencies:
