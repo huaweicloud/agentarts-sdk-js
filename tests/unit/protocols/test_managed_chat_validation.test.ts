@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  createPlaygroundRequestParser,
   parseChatRequest,
   parseInterruptRequest,
   parsePageIndex,
@@ -28,6 +29,83 @@ describe('Playground request validation', () => {
   const obs = { obs_url: 'https://obs.example.test/skill.zip?Signature=example', name: 'review' };
   const mcp = { id, name: 'tools-1', endpoint: 'https://example.test/mcp' };
   const tool = { name: 'browser_1', endpoint: 'https://example.test/browser' };
+
+  const plugin = { name: 'code-linter', obs_url: 'https://bucket.example/code.zip?versionId=1' };
+
+  it('accepts optional plugin metadata and enforces the default 0..10 range', () => {
+    for (const plugins of [
+      [],
+      [plugin],
+      Array(10).fill({
+        ...plugin,
+        id: 'x'.repeat(128),
+        name: 'p'.repeat(128),
+        description: 'd'.repeat(4096),
+        type: 'custom',
+      }),
+    ]) {
+      const body = { query: 'test', plugins };
+      expect(parsePlaygroundRequest(body)).toEqual(body);
+    }
+    expect(() =>
+      parsePlaygroundRequest({ query: 'test', plugins: Array(11).fill(plugin) }),
+    ).toThrow();
+  });
+
+  it.each([
+    { name: undefined },
+    { name: '' },
+    { name: 'x'.repeat(129) },
+    { id: '' },
+    { id: 'x'.repeat(129) },
+    { description: 'x'.repeat(4097) },
+    { obs_url: undefined },
+    { obs_url: 'http://bucket.example/p.zip' },
+    { obs_url: 'https://user:secret@bucket.example/p.zip' },
+    { obs_url: 'https://bucket.example/p.zip?' + 'x'.repeat(16384) },
+    ...[
+      'Signature',
+      'AccessKeyId',
+      'X-Obs-Security-Token',
+      'X-Amz-Credential',
+      '%73ignature',
+      'token',
+      'Expires',
+    ].map((key) => ({ obs_url: plugin.obs_url + '&' + key + '=secret' })),
+  ])('rejects invalid plugin configuration %#', (fields) => {
+    expect(() =>
+      parsePlaygroundRequest({ query: 'test', plugins: [{ ...plugin, ...fields }] }),
+    ).toThrow(/plugins/);
+  });
+
+  it('configures each array independently without changing other parsers or chat requests', () => {
+    const parse = createPlaygroundRequestParser({
+      maxSkills: 100,
+      maxPlugins: 100,
+      maxMcpServers: 0,
+      maxAllowedTools: 1,
+    });
+    const body = {
+      query: 'test',
+      skills: Array(100).fill({ obs }),
+      plugins: Array(100).fill(plugin),
+      tools: { mcp_config: [] },
+      allowed_tools: ['*'],
+    };
+    expect(parse(body)).toEqual(body);
+    expect(() => parse({ ...body, plugins: Array(101).fill(plugin) })).toThrow(/plugins/);
+    expect(() => parse({ ...body, skills: Array(101).fill({ obs }) })).toThrow(/skills/);
+    expect(() => parse({ ...body, tools: { mcp_config: [mcp] } })).toThrow(/mcp_config/);
+    expect(() => parse({ ...body, allowed_tools: ['a', 'b'] })).toThrow(/allowed_tools/);
+    expect(() => parsePlaygroundRequest(body)).toThrow();
+    expect(() =>
+      parseChatRequest({ query: 'test', skills: Array.from({ length: 51 }, (_, n) => String(n)) }),
+    ).toThrow();
+  });
+
+  it.each([-1, 1.5, Infinity, NaN])('rejects invalid host limit %s at startup', (maxPlugins) => {
+    expect(() => createPlaygroundRequestParser({ maxPlugins })).toThrow();
+  });
 
   it('preserves inline configuration, signed URLs and open MCP protocol details', () => {
     const body = {
@@ -257,6 +335,39 @@ describe('Managed Chat wire validation', () => {
   it.each(examples)('accepts the $event callback shape', (frame) => {
     expect(validateChatEvent(frame, ctx)).toMatchObject(frame);
   });
+  it.each(['mcp__gateway-wqs__gaodemcp_maps_geo', '@team/code-linter.check', 'x'.repeat(256)])(
+    'preserves dynamic tool %s across events and history',
+    (name) => {
+      const tool_call = { name, tool_call_id: 'call-1', arguments: { nested: ['test'] } };
+      const ids = { tool_name: name, tool_call_id: tool_call.tool_call_id };
+      const tool_result = { ...ids, result: 'done' };
+      const frames: ManagedAgentChatEvent[] = [
+        { event: 'chat.tool_call', data: { ...turn, tool_call } },
+        { event: 'chat.tool_update', data: { ...turn, ...ids, status: 'in_progress' } },
+        { event: 'chat.tool_result', data: { ...turn, ...tool_result } },
+      ];
+      for (const frame of frames) expect(validateChatEvent(frame, ctx)).toMatchObject(frame);
+      const messages: ManagedAgentHistoryMessage[] = [
+        { role: 'assistant', event_type: 'chat.tool_call', tool_call },
+        { role: 'assistant', event_type: 'chat.tool_result', tool_result },
+      ];
+      expect(validateHistoryPage({ messages, totalPages: 1 }, ctx).messages).toEqual(messages);
+    },
+  );
+  it.each(['', ' ', 'bad\nname', 'bad\0name', 'x'.repeat(257), 123])(
+    'rejects malformed tool names %#',
+    (name) => {
+      expect(() =>
+        validateChatEvent(
+          {
+            event: 'chat.tool_call',
+            data: { ...turn, tool_call: { ...call, name } },
+          },
+          ctx,
+        ),
+      ).toThrow();
+    },
+  );
   it('validates all history record shapes and preserves callback ordering', () => {
     const messages = [
       { role: 'assistant', event_type: 'chat.usage_metadata', usage: used },
