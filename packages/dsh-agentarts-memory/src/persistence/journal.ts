@@ -8,7 +8,9 @@ import {
   harnessMeta,
   type MessageRow,
   type RowHarnessMeta,
+  type SessionIdentity,
 } from '../shared/message-parts.js';
+import { SessionIdentities, type MemoryIdentity } from '../shared/identity.js';
 import { SessionStoreError } from '../shared/session-store-error.js';
 import type { DecodedEvent, DshCodec, DshEvent } from './message-codec.js';
 
@@ -37,6 +39,12 @@ export interface JournalOptions {
   extractTypes?: readonly string[];
   /** Idle batching window in ms; 0 restores the microtask start. Test knob. */
   appendDebounceMs?: number;
+  /**
+   * The per-session platform-identity policy. Absent (direct construction)
+   * keeps the codec's constant identity and verifies nothing — the
+   * standalone-DSH behavior.
+   */
+  identity?: SessionIdentities;
 }
 
 export type DshEventBody = DshEvent['payload'];
@@ -64,6 +72,10 @@ export interface MemoryStore {
 
 /** The cloud Session head: the Session payload plus journal bookkeeping. */
 export interface SessionHead {
+  actor_id?: string;
+  assistant_id?: string;
+  actorId?: string;
+  assistantId?: string;
   id: string;
   meta?: { harness?: Record<string, unknown>; [key: string]: unknown };
   [key: string]: unknown;
@@ -74,6 +86,8 @@ export interface SessionHead {
 /** Options of {@link SessionJournal.create}. */
 export interface CreateOptions {
   signal?: AbortSignal;
+  /** Pre-resolved writer identity (fork path); otherwise resolved per policy. */
+  identity?: SessionIdentity;
 }
 
 /** The seed of a new session: inherited history, fork prefix and metadata. */
@@ -127,6 +141,12 @@ export class SessionJournal {
   storageNamespace: string;
   /** The idle batching window of this instance's append queues. */
   appendDebounceMs: number;
+  /**
+   * The per-session identity policy. Writers resolve their fixed identity
+   * through it and register here for the search paths; `undefined` keeps the
+   * codec's constant identity (static / direct construction).
+   */
+  identities?: SessionIdentities;
 
   // The store supplies Session and Messages operations. The codec supplies the
   // harness format and the native record mapping. `extractEnabled` is this
@@ -140,6 +160,7 @@ export class SessionJournal {
       extractEnabled = false,
       extractTypes,
       appendDebounceMs = APPEND_DEBOUNCE_MS,
+      identity,
     }: JournalOptions = {},
   ) {
     this.storageNamespace = store.storageNamespace;
@@ -151,6 +172,7 @@ export class SessionJournal {
       typeof appendDebounceMs === 'number' && appendDebounceMs >= 0
         ? appendDebounceMs
         : APPEND_DEBOUNCE_MS;
+    this.identities = identity;
   }
 
   /** Whether this instance lets ordinary appends drop skip_extract. */
@@ -163,13 +185,26 @@ export class SessionJournal {
     return [...this.#extractTypes];
   }
 
-  get actorId(): string | undefined {
-    return this.#codec.identity?.actorId;
-  }
-
   /** Whether ordinary appends of this event type may drop skip_extract. */
   extractFor(type: string | undefined): boolean {
     return this.#extractEnabled && type !== undefined && this.#extractTypes.has(type);
+  }
+
+  /**
+   * The fixed identity of the writer being created or opened. Provider mode
+   * resolves the session's binding (falling back to the parent's for a
+   * derived session) and refuses when unbound; absent policy keeps the
+   * codec's constant identity.
+   */
+  async #resolveWriterIdentity(
+    sessionId: string,
+    parentSessionId?: string,
+  ): Promise<SessionIdentity | undefined> {
+    if (this.identities === undefined) return this.#codec.identity;
+    return this.identities.resolveWriter(
+      sessionId,
+      parentSessionId !== undefined ? { sessionId: parentSessionId } : undefined,
+    );
   }
 
   async create(
@@ -177,9 +212,20 @@ export class SessionJournal {
     format: string,
     header: Record<string, unknown>,
     seed: CreateSeed = {},
-    { signal }: CreateOptions = {},
+    { signal, identity: given }: CreateOptions = {},
   ): Promise<AppendQueue> {
     signal?.throwIfAborted();
+    const parentId =
+      seed.parent_session_id ??
+      (header.origin === 'subagent' && typeof header.parentSession === 'string'
+        ? header.parentSession
+        : undefined);
+    const identity = given ?? (await this.#resolveWriterIdentity(id, parentId));
+    if (this.identities?.mode === 'provider' && identity && parentId && !seed.parent_session_id) {
+      // A subagent without a seed still belongs to the parent's owner.
+      const parent = await this.identities.resolveWriter(parentId);
+      this.identities.assertOwnership(parent, identity, parentId);
+    }
     let records: DshEvent[] = seed.records ?? [];
     if (seed.parent_session_id !== undefined) {
       let source: SessionHead;
@@ -193,6 +239,8 @@ export class SessionJournal {
       if (harnessMetadata(source).format !== format) {
         throw new Error('Invalid fork format');
       }
+      // A derived session may only copy a parent owned by the same actor.
+      if (identity) this.identities?.assertOwnership(source, identity, seed.parent_session_id);
       const prefix = await this.records(
         seed.parent_session_id,
         0,
@@ -210,19 +258,25 @@ export class SessionJournal {
     });
     const meta = { ...seed.meta, harness };
     // Validate every seed record before creating a Session or committing a prefix.
-    const batches = [...this.batches(records)];
+    const batches = [...this.batches(records, identity)];
     signal?.throwIfAborted();
     const session = await this.#store.createSession({
       id,
       meta,
-      ...(this.#codec.identity?.actorId ? { actor_id: this.#codec.identity.actorId } : {}),
-      ...(this.#codec.identity?.assistantId
-        ? { assistant_id: this.#codec.identity.assistantId }
-        : {}),
+      ...(identity?.actorId ? { actor_id: identity.actorId } : {}),
+      ...(identity?.assistantId ? { assistant_id: identity.assistantId } : {}),
     });
     if (session?.id !== id) throw new Error('AgentArts returned a different session ID');
     const head: SessionHead = { ...session, next_seq: 0, revision: '0' };
-    const queue = new AppendQueue(this, id, head);
+    if (this.identities?.mode === 'provider' && identity) {
+      // Some create responses only return the id. Verify a complete head
+      // before writing any seed, and never delete an unverified Session.
+      if (head.actor_id === undefined || head.assistant_id === undefined || !head.meta?.harness) {
+        Object.assign(head, await this.head(id, signal, { identity }));
+      }
+      this.identities.assertOwnership(head, identity, id);
+    }
+    const queue = new AppendQueue(this, id, head, identity);
     try {
       // The pending-seed marker survives ambiguous network failures during creation.
       if (batches.length) await queue.appendAll(batches, queue.next, signal);
@@ -230,6 +284,7 @@ export class SessionJournal {
       head.revision = String(queue.next);
       if (!head.meta?.harness) Object.assign(head, await this.head(id));
     } catch (error) {
+      await queue.close().catch(() => {});
       await this.removeSeed(id, error);
       throw error;
     }
@@ -258,14 +313,15 @@ export class SessionJournal {
   }
 
   async open(id: string, signal?: AbortSignal): Promise<AppendQueue> {
-    const session = await this.head(id, signal);
+    const identity = await this.#resolveWriterIdentity(id);
+    const session = await this.head(id, signal, { identity });
     harnessMetadata(session);
-    return new AppendQueue(this, id, session);
+    return new AppendQueue(this, id, session, identity);
   }
 
   async forkRuntimeSession(id: string, target: string = randomUUID()): Promise<AppendQueue> {
-    const session = await this.forkSession(id, { id: target });
-    return new AppendQueue(this, target, session);
+    const { session, identity } = await this.#fork(id, target);
+    return new AppendQueue(this, target, session, identity);
   }
 
   async *listSessions({
@@ -298,11 +354,11 @@ export class SessionJournal {
     return { ...harness, storage: MESSAGE_STORAGE };
   }
 
-  *batches(records: DshEvent[]): Generator<DshEvent[]> {
+  *batches(records: DshEvent[], identity?: SessionIdentity): Generator<DshEvent[]> {
     let batch: DshEvent[] = [];
     let bytes = 0;
     for (const record of records) {
-      const message = this.#codec.encodeMessage(record, 2147483647);
+      const message = this.#codec.encodeMessage(record, 2147483647, false, identity);
       const size = Buffer.byteLength(JSON.stringify(message), 'utf8') + 1;
       if (size > MESSAGE_BATCH_BYTES - 512)
         throw new Error('Runtime record exceeds the message batch byte limit');
@@ -325,6 +381,7 @@ export class SessionJournal {
     start: number,
     batchId: string,
     encoded?: MessageRow[],
+    identity?: SessionIdentity,
   ): Record<string, unknown> {
     if (
       !Number.isSafeInteger(start) ||
@@ -338,7 +395,10 @@ export class SessionJournal {
       prev_seq: start,
       idempotency_key: batchId,
       messages:
-        encoded ?? records.map((record, index) => this.#codec.encodeMessage(record, start + index)),
+        encoded ??
+        records.map((record, index) =>
+          this.#codec.encodeMessage(record, start + index, false, identity),
+        ),
     };
     if (Buffer.byteLength(JSON.stringify(body), 'utf8') > MESSAGE_BATCH_BYTES) {
       throw new Error('Runtime message batch exceeds 2 MiB');
@@ -361,8 +421,9 @@ export class SessionJournal {
     record: DshEvent,
     offset: number,
     extractAllowed = false,
+    identity?: SessionIdentity,
   ): { message: MessageRow; bytes: number } {
-    const message = this.#codec.encodeMessage(record, offset, extractAllowed);
+    const message = this.#codec.encodeMessage(record, offset, extractAllowed, identity);
     return { message, bytes: Buffer.byteLength(JSON.stringify(message), 'utf8') + 1 };
   }
 
@@ -377,6 +438,7 @@ export class SessionJournal {
     start: number,
     count: number,
     expected?: boolean[],
+    identity?: SessionIdentity,
   ): { events: DecodedJournalEvent[] } {
     if (
       receipt.count !== count ||
@@ -396,6 +458,14 @@ export class SessionJournal {
         (expected !== undefined && messageRow.skip_extract !== expected[index])
       ) {
         throw new Error('AgentArts did not preserve skip_extract');
+      }
+      if (
+        identity &&
+        this.identities?.mode === 'provider' &&
+        (messageRow.actor_id !== identity.actorId ||
+          messageRow.assistant_id !== identity.assistantId)
+      ) {
+        throw positionConflict(start + index);
       }
       if (messageRow.seq !== start + index + 1)
         throw new Error('Invalid runtime message receipt position');
@@ -423,7 +493,11 @@ export class SessionJournal {
     return page;
   }
 
-  async head(id: string, signal?: AbortSignal): Promise<SessionHead>;
+  async head(
+    id: string,
+    signal?: AbortSignal,
+    options?: { identity?: SessionIdentity },
+  ): Promise<SessionHead>;
   async head(
     id: string,
     signal: AbortSignal | undefined,
@@ -432,7 +506,7 @@ export class SessionJournal {
   async head(
     id: string,
     signal?: AbortSignal,
-    { allowMissing = false }: { allowMissing?: boolean } = {},
+    { allowMissing = false, identity }: { allowMissing?: boolean; identity?: SessionIdentity } = {},
   ): Promise<SessionHead | undefined> {
     let session: any;
     try {
@@ -454,6 +528,11 @@ export class SessionJournal {
     }
     if ((session.meta as SessionHead['meta'])!.harness!.format !== this.#codec.format) {
       throw new Error('Unsupported AgentArts runtime format');
+    }
+    // Even the count probe fetches the first message. Check ownership first.
+    if (this.identities?.mode === 'provider') {
+      const bound = identity ?? (await this.identities.resolveWriter(id));
+      this.identities.assertOwnership(session, bound, id);
     }
     const { total } = await this.listMessages(id, 0, 1, signal);
     return { ...session, next_seq: total, revision: String(total) };
@@ -493,6 +572,19 @@ export class SessionJournal {
         throw new Error('Missing AgentArts message page');
       }
       for (const row of page.items) {
+        if (
+          this.identities?.mode === 'provider' &&
+          (row.actor_id !== undefined || row.assistant_id !== undefined)
+        ) {
+          this.identities.assertOwnership(
+            row,
+            {
+              actorId: session.actor_id ?? session.actorId,
+              assistantId: session.assistant_id ?? session.assistantId,
+            },
+            id,
+          );
+        }
         const event = this.readReceipt({ count: 1, messages: [row] }, offset++, 1).events[0]!;
         if (type === undefined || event.type === type) yield event;
       }
@@ -530,6 +622,7 @@ export class SessionJournal {
     records: DshEvent[],
     start: number,
     expected?: boolean[],
+    identity?: SessionIdentity,
   ): Promise<{ events: DecodedJournalEvent[] }> {
     // The batch fits in one ordered page. Serialize recovery across sessions
     // and give the probe a single HTTP attempt, independent of the POST budget.
@@ -549,7 +642,13 @@ export class SessionJournal {
     if (page.total < start + records.length || messages.length !== records.length) {
       throw new Error('Incomplete AgentArts recovery page');
     }
-    return this.verifyReceipt({ count: records.length, messages }, records, start, expected);
+    return this.verifyReceipt(
+      { count: records.length, messages },
+      records,
+      start,
+      expected,
+      identity,
+    );
   }
 
   verifyReceipt(
@@ -557,8 +656,9 @@ export class SessionJournal {
     records: DshEvent[],
     start: number,
     expected?: boolean[],
+    identity?: SessionIdentity,
   ): { events: DecodedJournalEvent[] } {
-    const result = this.readReceipt(receipt, start, records.length, expected);
+    const result = this.readReceipt(receipt, start, records.length, expected, identity);
     if (
       result.events.some(
         (event, index) =>
@@ -577,14 +677,15 @@ export class SessionJournal {
     start: number,
     batchId: string,
     encoded?: MessageRow[],
+    identity?: SessionIdentity,
   ): Promise<{ events: DecodedJournalEvent[] }> {
-    const body = this.messageBatch(records, start, batchId, encoded);
+    const body = this.messageBatch(records, start, batchId, encoded, identity);
     // The request's own rows are the per-row booleans every receipt and range
     // lookup must reproduce exactly, including across retries of this batch.
     const expected = (body.messages as MessageRow[]).map((message) => message.skip_extract);
     try {
       const receipt = await this.#store.appendMessages(id, body);
-      return this.verifyReceipt(receipt, records, start, expected);
+      return this.verifyReceipt(receipt, records, start, expected, identity);
     } catch (error) {
       if (
         error instanceof SessionStoreError &&
@@ -598,7 +699,7 @@ export class SessionJournal {
         throw error;
       // Reconcile an earlier commit at the original position without retrying at a newer tail.
       try {
-        return await this.recoverReceipt(id, records, start, expected);
+        return await this.recoverReceipt(id, records, start, expected, identity);
       } catch (lookup) {
         if (
           (lookup as SessionStoreError)?.kind === 'conflict' ||
@@ -616,20 +717,43 @@ export class SessionJournal {
     id: string,
     { id: target, meta }: { id?: string; meta?: Record<string, unknown> } = {},
   ): Promise<SessionHead> {
+    if (!target) throw new Error('AgentArts fork requires a distinct target ID');
+    return (await this.#fork(id, target, meta)).session;
+  }
+
+  /**
+   * Copy one stored Session under a new id. Provider mode resolves the
+   * destination's own binding — an unbound SDK-generated target inherits the
+   * source's — and refuses unless the source is owned by that same actor, so
+   * a fork never crosses platform users.
+   */
+  async #fork(
+    id: string,
+    target: string,
+    meta?: Record<string, unknown>,
+  ): Promise<{ session: SessionHead; identity?: SessionIdentity }> {
     if (!target || id === target) throw new Error('AgentArts fork requires a distinct target ID');
     const source = await this.head(id);
     const format = harnessMetadata(source);
+    const identity = await this.#resolveWriterIdentity(target, id);
+    if (identity) this.identities?.assertOwnership(source, identity, id);
     const records = await this.records(id, 0, undefined, undefined, source);
     const header =
       (meta?.harness as { header?: Record<string, unknown> } | undefined)?.header ??
       ({ ...format.header, id: target } as Record<string, unknown>);
-    const writer = await this.create(target, format.format, header, {
-      meta: meta ?? (source.meta as Record<string, unknown> | undefined),
-      inherited_event_count: format.inherited_event_count,
-      records: records.map(eventInput),
-    });
+    const writer = await this.create(
+      target,
+      format.format,
+      header,
+      {
+        meta: meta ?? (source.meta as Record<string, unknown> | undefined),
+        inherited_event_count: format.inherited_event_count,
+        records: records.map(eventInput),
+      },
+      { identity },
+    );
     await writer.close();
-    return await this.head(target);
+    return { session: await this.head(target, undefined, { identity }), identity };
   }
 }
 
@@ -656,17 +780,31 @@ class AppendQueue {
 
   id: string;
   session: SessionHead;
+  /**
+   * The fixed platform identity of this writer, resolved once at create/open
+   * and stamped on every row this queue sends. Undefined keeps the codec's
+   * own (static or identity-free) stamping.
+   */
+  identity?: SessionIdentity;
   failure?: unknown;
   closed = false;
   closing?: Promise<void>;
   next: number;
 
-  constructor(journal: SessionJournal, id: string, session: SessionHead) {
+  constructor(
+    journal: SessionJournal,
+    id: string,
+    session: SessionHead,
+    identity?: SessionIdentity,
+  ) {
     this.#journal = journal;
     this.id = id;
     this.session = session;
+    this.identity = identity;
     this.next = session.next_seq;
     this.#line = session.next_seq;
+    // Register the fixed identity for the search paths; close() releases it.
+    if (identity?.actorId) journal.identities?.bindWriter(id, identity as MemoryIdentity);
   }
 
   append(
@@ -744,6 +882,20 @@ class AppendQueue {
     });
     this.#line = Math.max(this.#line, entry.start + entry.total);
     this.#entries.push(entry);
+    // Reserve queue capacity and capture the event synchronously. A pending
+    // provider lookup must be covered by read/flush/close and the same limits
+    // as an ordinary append, even if the session is disposed in this tick.
+    const identities = this.#journal.identities;
+    if (
+      identities?.mode === 'provider' &&
+      entry.allowExtraction &&
+      entry.records?.some((record) => this.#journal.extractFor(record.payload.type))
+    ) {
+      entry.identityCheck = identities.allowExtraction(this.id, this.identity).then((allowed) => {
+        entry.allowExtraction = allowed;
+        entry.identityCheck = undefined;
+      });
+    }
     // A paused line holds the append in order behind its unconfirmed batch and
     // sends nothing until an explicit flush, read or close drives it again.
     if (!this.#paused) this.#schedule();
@@ -791,7 +943,12 @@ class AppendQueue {
       for (;;) {
         if (this.#failed) return;
         const unit = this.#unit ?? this.#cut();
-        if (!unit) return;
+        if (!unit) {
+          const check = this.#entries[0]?.identityCheck;
+          if (!check) return;
+          await check;
+          continue;
+        }
         this.#unit = unit;
         let receipt: { events: DecodedJournalEvent[] };
         try {
@@ -801,6 +958,7 @@ class AppendQueue {
             unit.start,
             unit.key,
             unit.encoded,
+            this.identity,
           );
         } catch (error) {
           if (this.#failed) return;
@@ -834,7 +992,7 @@ class AppendQueue {
       head = this.#entries[0];
       if (!head) this.#line = this.next;
     }
-    if (!head) return undefined;
+    if (!head || head.identityCheck) return undefined;
     const start = head.start + head.taken;
     if (head.seed) {
       if (!head.started) {
@@ -862,7 +1020,8 @@ class AppendQueue {
     // always stay skipped.
     // Keep all promises reachable until the entire batch has been encoded.
     for (const entry of this.#entries) {
-      if (entry.seed || entry.start + entry.taken !== start + records.length) break;
+      if (entry.seed || entry.identityCheck || entry.start + entry.taken !== start + records.length)
+        break;
       if (!entry.started && entry.signal?.aborted) break;
       let count = 0;
       while (entry.taken + count < entry.total && records.length < MESSAGE_LIMIT) {
@@ -871,6 +1030,7 @@ class AppendQueue {
           record,
           start + records.length,
           entry.allowExtraction && this.#journal.extractFor(record.payload?.type),
+          this.identity,
         );
         if (bytes + size > MESSAGE_BATCH_BYTES) break;
         bytes += size;
@@ -974,10 +1134,16 @@ class AppendQueue {
     this.closed = true;
     // Nothing drives a closed line again, so a failed close is the final
     // answer for the appends still waiting behind the unconfirmed batch.
-    this.closing = this.flush().catch((error) => {
-      this.fail(error);
-      throw error;
-    });
+    this.closing = this.flush()
+      .catch((error) => {
+        this.fail(error);
+        throw error;
+      })
+      .finally(() => {
+        if (this.identity?.actorId) {
+          this.#journal.identities?.unbindWriter(this.id, this.identity as MemoryIdentity);
+        }
+      });
     return this.closing;
   }
 }
@@ -996,6 +1162,7 @@ interface QueueSpec {
 }
 
 interface QueueEntry extends QueueSpec {
+  identityCheck?: Promise<void>;
   taken: number;
   confirmed: number;
   started: boolean;

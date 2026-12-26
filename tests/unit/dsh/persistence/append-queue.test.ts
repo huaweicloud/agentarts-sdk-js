@@ -14,6 +14,7 @@ import {
   type DshEvent,
 } from '../../../../packages/dsh-agentarts-memory/src/persistence/message-codec.js';
 import { DshSessionPersistence } from '../../../../packages/dsh-agentarts-memory/src/persistence/session-persistence.js';
+import { SessionIdentities } from '../../../../packages/dsh-agentarts-memory/src/shared/identity.js';
 import { SessionStoreError } from '../../../../packages/dsh-agentarts-memory/src/shared/session-store-error.js';
 
 // Guards for the per-Session write queue: one request in flight, the idle
@@ -126,14 +127,21 @@ function memoryStore({ header: stored }: { header?: Record<string, unknown> } = 
     }
     return lines.get(sessionId)!;
   };
+  // Sessions remember the identity their creation carried, so provider-mode
+  // ownership checks can read it back through getSession.
+  const created = new Map<string, Record<string, unknown>>();
   const store = {
     line,
     async createSession(body: Record<string, unknown>) {
+      created.set(String(body.id), body);
       return body;
     },
     async getSession(sessionId: string) {
+      const known = created.get(sessionId);
       return {
         id: sessionId,
+        ...(known?.actor_id !== undefined ? { actor_id: known.actor_id } : {}),
+        ...(known?.assistant_id !== undefined ? { assistant_id: known.assistant_id } : {}),
         meta: {
           harness: {
             format: 'dsh/v1',
@@ -2080,17 +2088,29 @@ test('live extraction checks the exact session actor before batching', async (t)
   const ctx = new Context();
   t.onTestFinished(() => ctx.fiber.dispose());
   const session = { id };
-  let actor: string | null = 'different';
-  ctx.provide('agentartsMemoryActor', {
-    forSession: (current: unknown) => (current === session ? actor : null),
+  // The mock memoryIdentity binding flips per event, exactly like a host
+  // revoking or re-pointing a session between turns.
+  let actor: string | null = 'owner';
+  const identities = new SessionIdentities({
+    mode: 'provider',
+    actorId: 'ignored-in-provider-mode',
+    assistantId: 'bot',
+    provider: {
+      resolve: async (sessionId: string) =>
+        sessionId === id && actor !== null ? { actorId: actor, assistantId: 'bot' } : undefined,
+    },
   });
-  const codec = createDshCodec({ actorId: 'owner', assistantId: 'bot' });
   await ctx.plugin(
     DshSessionPersistence,
-    new SessionJournal(store, codec, { extractEnabled: true }),
+    new SessionJournal(store, createDshCodec(), {
+      extractEnabled: true,
+      identity: identities,
+      appendDebounceMs: 0,
+    }),
   );
   const mounted = ctx as unknown as TestContext;
   const handle = await mounted.sessionPersistence.create(header);
+  actor = 'different';
   mounted.emit('session/event', session, liveUser(0));
   actor = null;
   mounted.emit('session/event', session, liveToolCall(1));
@@ -2099,6 +2119,11 @@ test('live extraction checks the exact session actor before batching', async (t)
   await handle.flush();
   assert.deepEqual(rowFlags(store.line(id)), [true, true, false]);
   assert.deepEqual(rowIds(store.line(id)), ['hmsg-0', 'hmsg-1', 'hmsg-2']);
+  // The rows keep the writer's fixed identity regardless of the flips above.
+  for (const row of store.line(id).rows) {
+    assert.equal(row.actor_id, 'owner');
+    assert.equal(row.assistant_id, 'bot');
+  }
 });
 
 test('a recalled block survives live DSH validation and replay without becoming user input', async (t) => {
@@ -2123,4 +2148,21 @@ test('a recalled block survives live DSH validation and replay without becoming 
   assert.deepEqual(rowFlags(store.line(id)), [true, false]);
   const { events } = await handle.read();
   assert.deepEqual(events[0].data, recalled);
+});
+
+test('provider mode never confirms a foreign actor in a receipt or its recovery page', async () => {
+  const store = memoryStore({ header });
+  const identity = new SessionIdentities({
+    mode: 'provider',
+    actorId: 'ignored',
+    assistantId: 'bot',
+    provider: { resolve: async () => ({ actorId: 'owner' }) },
+  });
+  const journal = new SessionJournal(store, createDshCodec(), { identity, appendDebounceMs: 0 });
+  const writer = await journal.create(id, 'dsh/v1', header);
+  store.line(id).hooks.push(async (body) => {
+    body.messages[0]!.actor_id = 'wrong';
+  });
+  await assert.rejects(writer.append(records(0)), { code: 'SESSION_MESSAGE_POSITION_CONFLICT' });
+  await assert.rejects(writer.close(), { code: 'SESSION_MESSAGE_POSITION_CONFLICT' });
 });

@@ -1,4 +1,3 @@
-import { matchesSessionActor } from '../shared/actor.js';
 import { randomUUID } from 'node:crypto';
 import {
   SessionPersistence,
@@ -36,6 +35,7 @@ import {
   type JournalRecord,
   type SessionJournal,
 } from './journal.js';
+import { SessionIdentityError } from '../shared/identity.js';
 
 function persistenceError(id: string, error: unknown): unknown {
   if ((error as { kind?: string })?.kind === 'missing_fork_prefix') {
@@ -75,11 +75,8 @@ export class DshSessionPersistence extends SessionPersistence {
     ctx.on('session/event', (session: { id: string }, event: SessionEvent) => {
       const handle = this.writers.get(session.id);
       if (handle && !handle.closed) {
-        // Snapshot the binding before a queued event can outlive its turn.
-        const allowExtraction =
-          !journal.actorId || matchesSessionActor(ctx, session, journal.actorId);
         handle
-          .appendLive(event, allowExtraction)
+          .appendLive(event)
           .catch((error: unknown) =>
             ctx.logger.error(`Session persistence failed for ${session.id}: ${error}`),
           );
@@ -160,13 +157,9 @@ export class DshSessionPersistence extends SessionPersistence {
     return this.openWriter(
       meta.id,
       () =>
-        this.journal.create(
-          meta.id,
-          'dsh/v1',
-          meta as unknown as Record<string, unknown>,
-          seed,
-          options,
-        ),
+        this.journal.create(meta.id, 'dsh/v1', meta as unknown as Record<string, unknown>, seed, {
+          signal: options.signal,
+        }),
       deferredSeed,
     );
   }
@@ -241,7 +234,8 @@ export class DshSessionPersistence extends SessionPersistence {
         eventCount: head.next_seq,
       };
     } catch (error) {
-      if (error instanceof SessionSeedPendingError) return undefined;
+      if (error instanceof SessionSeedPendingError || error instanceof SessionIdentityError)
+        return undefined;
       throw error;
     }
   }
@@ -404,7 +398,7 @@ class DshSessionHandle implements SessionHandle {
       // The whole inherited history is one durable operation, so a flush taken
       // mid-seed waits for every batch instead of the first one that landed.
       await this.writer.appendAll(
-        [...this.journal.batches(records(batch))],
+        [...this.journal.batches(records(batch), this.writer.identity)],
         batch[0].seq,
         options.signal,
       );

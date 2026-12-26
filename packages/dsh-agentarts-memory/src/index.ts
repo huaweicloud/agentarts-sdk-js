@@ -19,10 +19,13 @@
  *   memory writing will return on a dedicated memory interface, not the
  *   session message stream; recall searches the space's extracted memories.
  *
- * Deployment coordinates and platform identity are shared: one Space, one
- * endpoint, one API key (or IAM), one actor/assistant pair — read from the
- * environment first and the patch row second, and stamped on every Session
- * creation and message row of both layers.
+ * Deployment coordinates are shared — one Space, one endpoint, one API key
+ * (or IAM) — read from the environment first and the patch row second. The
+ * platform identity comes from `identity.mode`: `static` (default) uses one
+ * configured actor/assistant pair for every session; `provider` resolves the
+ * actor per DSH session id from the `memoryIdentity` Cordis service and
+ * refuses operations it cannot attribute. Either way the identity is stamped
+ * on every Session creation and message row of both layers.
  *
  * @module @huaweicloud/dsh-agentarts-memory
  */
@@ -44,7 +47,21 @@ import { SessionJournal, EXTRACT_EVENT_TYPES } from './persistence/journal.js';
 import { createDshCodec } from './persistence/message-codec.js';
 import { AgentArtsMemoryClient, resolveMemoryEndpoint } from './shared/agentarts-memory-client.js';
 import { CredentialProvider, MEMORY_API_KEY_ENV } from './shared/credential-provider.js';
+import {
+  MEMORY_IDENTITY_SERVICE,
+  SessionIdentities,
+  type IdentityMode,
+  type MemoryIdentity,
+  type MemoryIdentityProvider,
+} from './shared/identity.js';
 import type { SystemPromptRegistry, ToolContext } from './types.js';
+
+export type { MemoryIdentity, MemoryIdentityProvider };
+export {
+  MEMORY_IDENTITY_SERVICE,
+  normalizeIdentity,
+  SessionIdentityError,
+} from './shared/identity.js';
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'dsh-agentarts-memory';
@@ -65,6 +82,9 @@ const EXTRACT_TYPES_HELP = `extract.types must be a subset of ${EXTRACT_EVENT_TY
 export interface DshConfig extends DeploymentConfig {
   authType?: 'API_KEY' | 'IAM';
   apiKey?: string;
+  identity?: {
+    mode?: IdentityMode;
+  };
   extract?: {
     enabled?: boolean;
     types?: string[];
@@ -143,6 +163,16 @@ export const Config = Schema.object({
   assistantId: Schema.string().description(
     'Platform assistant id stamped on Sessions and message rows of both layers (default dsh).',
   ),
+  identity: Schema.object({
+    mode: Schema.union(['static', 'provider'])
+      .default('static')
+      .description(
+        'static: one configured actor for every session (top-level actorId, then ' +
+          `${DEFAULT_ACTOR_ID}). provider: resolve the actor per DSH session id from the ` +
+          `"${MEMORY_IDENTITY_SERVICE}" Cordis service (MemoryIdentityProvider); unresolvable ` +
+          'or conflicting identities refuse the operation instead of falling back.',
+      ),
+  }).description('How the platform identity of a session is selected.'),
   extract: Schema.object({
     enabled: Schema.boolean()
       .default(false)
@@ -194,6 +224,25 @@ function toolSectionText(config: { recall: { mode: string } }): string {
 }
 
 /**
+ * Look up the host's {@link MemoryIdentityProvider} from the Cordis generic
+ * service `memoryIdentity`. Anything that is not an object with a `resolve`
+ * function counts as absent.
+ *
+ * @param ctx - Cordis plugin context
+ */
+function memoryIdentityService(ctx: ToolContext): MemoryIdentityProvider {
+  const service = ctx.get?.(MEMORY_IDENTITY_SERVICE) ?? ctx.reflect?.get?.(MEMORY_IDENTITY_SERVICE);
+  if (service === null || typeof service !== 'object' || typeof service.resolve !== 'function') {
+    throw new Error(
+      `identity.mode "provider" requires the "${MEMORY_IDENTITY_SERVICE}" Cordis service — ` +
+        'a MemoryIdentityProvider whose resolve(sessionId) returns the platform identity ' +
+        '(actorId, optional assistantId) bound to the DSH session id',
+    );
+  }
+  return service as MemoryIdentityProvider;
+}
+
+/**
  * Register the merged plugin.
  *
  * @param ctx - Cordis plugin context
@@ -207,14 +256,28 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
   if (config.authType === 'IAM' && endpoint.protocol !== 'https:') {
     throw new Error('AgentArts memory IAM authentication requires an HTTPS endpoint');
   }
+  const mode = config.identity?.mode ?? 'static';
+  if (mode !== 'static' && mode !== 'provider') throw new Error('Invalid identity.mode');
+  // Validate at startup, then follow service replacement or removal.
+  if (mode === 'provider') memoryIdentityService(ctx);
+  const identities = new SessionIdentities({
+    mode,
+    actorId,
+    assistantId,
+    provider:
+      mode === 'provider' ? { resolve: (id) => memoryIdentityService(ctx).resolve(id) } : undefined,
+  });
   const credentialProvider = new CredentialProvider({
     authType: config.authType,
     apiKey: config.apiKey,
     allowLocalFallback: endpoint.protocol === 'http:',
   });
   const client = new AgentArtsMemoryClient(endpoint, spaceId, credentialProvider);
-  const codec = createDshCodec({ actorId, assistantId });
-  const journal = new SessionJournal(client, codec, extractOptions(config.extract));
+  const codec = createDshCodec(mode === 'static' ? { actorId, assistantId } : undefined);
+  const journal = new SessionJournal(client, codec, {
+    identity: identities,
+    ...extractOptions(config.extract),
+  });
   await ctx.plugin(DshSessionPersistence, journal);
 
   // The master switch: when off, nothing of the memory features is registered.
@@ -227,7 +290,7 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
 
   const recallContext = new RecallContext();
   if (memoryConfig.tools.enabled) {
-    applyTools(ctx, client, memoryConfig, recallContext);
+    applyTools(ctx, client, memoryConfig, recallContext, identities);
     if (memoryConfig.recall.mode === 'off') return;
     // Read the prompt registry without declaring a hard dependency on it, and
     // own the section with `ctx.effect` so unloading the plugin removes it.
@@ -250,6 +313,6 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
 
   // `tool` and `off` modes register no pre-step listener at all.
   if (memoryConfig.recall.mode === 'auto') {
-    applyRecall(ctx, client, memoryConfig, recallContext);
+    applyRecall(ctx, client, memoryConfig, recallContext, identities);
   }
 }

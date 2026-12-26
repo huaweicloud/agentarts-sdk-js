@@ -16,7 +16,7 @@
 | --- | --- | --- |
 | `id` | `hmsg-<offset>` | 插件生成，与服务端 `seq` 一一对应 |
 | `role` | `user` / `assistant` / `tool` / `system` | 见「角色映射」 |
-| `actor_id` / `assistant_id` | 与创建 Session 时一致 | 由顶层配置和环境变量解析，兼容未携带身份的历史行 |
+| `actor_id` / `assistant_id` | 与创建 Session 时一致 | static 模式由顶层配置和环境变量解析；provider 模式按 DSH 会话 id 从 `memoryIdentity` 服务解析（每个 writer 固定）。provider 模式校验写入回执和回查行的两项身份。读历史时允许没有这两个字段的旧消息行，但 Session 必须有匹配的身份 |
 | `parts` | 投影段 + 数据段 | 见「parts 编码」 |
 | `meta` | JSON 字符串 | `harness` 元数据，见下表 |
 | `skip_extract` | `true` / `false` | 是否阻止记忆库对行做语义提取，见「skip_extract 判定」 |

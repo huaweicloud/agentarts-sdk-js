@@ -22,10 +22,10 @@ import { randomUUID } from 'node:crypto';
 import type { Session } from '@deepseek-ai/dsh-session';
 import { memoryRef, renderMemory, type MemoryRef, type RecallContext } from './context.js';
 
-import { matchesSessionActor } from '../shared/actor.js';
 import type { ResolvedMemoryConfig } from './memory-config.js';
 import type { MemoryHit } from './search-shape.js';
 import { buildSearchBody, normalizeSearchResponse } from './search-shape.js';
+import type { SessionIdentities } from '../shared/identity.js';
 import type { AgentArtsMemoryClient } from '../shared/agentarts-memory-client.js';
 import type { CordisContext } from '../types.js';
 
@@ -181,21 +181,26 @@ export function createRecallMessage(text: string, included: MemoryHit[] = []): R
  * @param client - the shared AgentArts data-plane client
  * @param config - resolved configuration
  * @param context - shared view of committed recall and search messages
+ * @param identities - the plugin's platform-identity policy
  */
 export function applyRecall(
   ctx: CordisContext,
   client: AgentArtsMemoryClient,
   config: ResolvedMemoryConfig,
   context: RecallContext,
+  identities: SessionIdentities,
 ): void {
-  /** Actor + query → hits cache. Results must never cross user boundaries. */
+  /** Identity + query → hits cache. Results must never cross user boundaries. */
   const cache = new Map<string, { at: number; hits: MemoryHit[] }>();
 
-  const cacheKey = (actorId: string, query: string) =>
-    JSON.stringify([actorId, query.toLowerCase()]);
+  const cacheKey = (identity: { actorId: string; assistantId?: string }, query: string) =>
+    JSON.stringify([identity.actorId, identity.assistantId ?? '', query.toLowerCase()]);
 
-  const search = async (actorId: string, query: string): Promise<MemoryHit[]> => {
-    const key = cacheKey(actorId, query);
+  const search = async (
+    identity: { actorId: string; assistantId?: string },
+    query: string,
+  ): Promise<MemoryHit[]> => {
+    const key = cacheKey(identity, query);
     const now = Date.now();
     const cached = cache.get(key);
     if (cached !== undefined && now - cached.at < config.recall.cacheMs) return cached.hits;
@@ -207,8 +212,8 @@ export function applyRecall(
       query,
       topK: config.recall.topK,
       minScore: config.recall.minScore,
-      actorId,
-      assistantId: config.assistantId,
+      actorId: identity.actorId,
+      assistantId: identity.assistantId,
       rerank: config.rerank,
     });
     const timeout = AbortSignal.timeout(config.recall.timeoutMs);
@@ -231,8 +236,12 @@ export function applyRecall(
 
     try {
       const { agent } = payload;
-      const { actorId } = config;
-      if (!matchesSessionActor(ctx, agent?.session, actorId)) return decision;
+      // Search on behalf of the session's own identity; a session without a
+      // confirmable identity skips recall instead of falling back.
+      const identity = await identities.searchIdentity(
+        agent?.session !== undefined ? String(agent.session.id ?? '') : undefined,
+      );
+      if (identity === undefined) return decision;
       // Search the admitted user input only. Other listeners can redact text
       // or append runtime context that must not become a search query.
       const query = extractQuery(
@@ -242,7 +251,7 @@ export function applyRecall(
       );
       if (!query || query.length < config.recall.minQueryChars) return decision;
 
-      const hits = await search(actorId, query);
+      const hits = await search(identity, query);
       const { fresh } = await context.select(agent?.session, hits);
       const { block, included } = renderRecallBlock(fresh, {
         tokenBudget: config.recall.tokenBudget,

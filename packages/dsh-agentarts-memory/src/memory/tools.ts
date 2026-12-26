@@ -17,7 +17,7 @@ import type { Session } from '@deepseek-ai/dsh-session';
 import { memoryRef, renderMemory, type RecallContext } from './context.js';
 import { classifyFailure, MemoryError } from './failure.js';
 import type { ResolvedMemoryConfig } from './memory-config.js';
-import { matchesSessionActor } from '../shared/actor.js';
+import type { SessionIdentities } from '../shared/identity.js';
 import { buildSearchBody, normalizeSearchResponse } from './search-shape.js';
 import type { AgentArtsMemoryClient } from '../shared/agentarts-memory-client.js';
 import type { ToolContext } from '../types.js';
@@ -76,12 +76,14 @@ function searchOutput(value: unknown) {
  * @param client - the shared AgentArts data-plane client
  * @param config - resolved configuration
  * @param context - shared view of committed recall and search messages
+ * @param identities - the plugin's platform-identity policy
  */
 export function applyTools(
   ctx: ToolContext,
   client: AgentArtsMemoryClient,
   config: ResolvedMemoryConfig,
   context: RecallContext,
+  identities: SessionIdentities,
 ): void {
   own(ctx, () =>
     ctx.tools.register({
@@ -156,10 +158,13 @@ export function applyTools(
 
         try {
           const session = (exec as ToolExec | undefined)?.agent?.session;
-          if (!matchesSessionActor(ctx, session, config.actorId)) {
+          const identity = await identities.searchIdentity(
+            session !== undefined ? String((session as { id?: unknown }).id ?? '') : undefined,
+          );
+          if (identity === undefined) {
             throw new MemoryError(
               'conflict',
-              'Session actor unavailable or different from the configured memory actor',
+              'No memory identity is bound to this session; refusing to search',
             );
           }
           // An explicit search is allowed the operator timeout: the short recall
@@ -170,8 +175,8 @@ export function applyTools(
             topK: topK ?? config.recall.topK,
             minScore: config.recall.minScore,
             strategyType,
-            actorId: config.actorId,
-            assistantId: config.assistantId,
+            actorId: identity.actorId,
+            assistantId: identity.assistantId,
             rerank: config.rerank,
           });
           const timeout = AbortSignal.timeout(config.timeoutMs);

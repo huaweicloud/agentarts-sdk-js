@@ -11,7 +11,8 @@
 #   AGENTARTS_MEMORY_DATA_ENDPOINT     (required; HTTPS origin)
 #   HUAWEICLOUD_SDK_REGION             (IAM auth region)
 #   AGENTARTS_MEMORY_USER_ID           (optional actor_id of both layers;
-#                                       must match the writer)
+#                                       must match the writer; static
+#                                       identity mode only)
 #   AGENTARTS_MEMORY_RERANK            (optional; 1/true or 0/false)
 #
 # Extraction is configured by the extract.* keys below, or by the environment:
@@ -43,8 +44,12 @@
       name: '@huaweicloud/dsh-agentarts-memory'
       config:
         authType: API_KEY
-        actorId: ''                  # platform actor_id of both layers; fallback: $AGENTARTS_MEMORY_USER_ID
-        assistantId: dsh             # platform assistant_id of both layers
+        identity:
+          mode: static              # static: one configured actor for all sessions;
+                                    # provider: resolve per DSH session id from the
+                                    # memoryIdentity Cordis service (see README)
+        actorId: ''                  # static-mode actor_id of both layers; fallback: $AGENTARTS_MEMORY_USER_ID
+        assistantId: dsh             # assistant_id of both layers; provider-mode fallback too
         extract:
           enabled: false               # false: every row keeps skip_extract
           # types:                     # unset: all four event types;

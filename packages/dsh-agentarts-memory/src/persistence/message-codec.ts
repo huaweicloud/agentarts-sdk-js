@@ -44,7 +44,16 @@ export interface DshCodec {
   format: string;
   /** Platform identity stamped on created Sessions and every encoded row. */
   identity?: SessionIdentity;
-  encodeMessage(event: DshEvent, offset: number, extractAllowed?: boolean): MessageRow;
+  /**
+   * Encode one event. `identity` overrides the codec's own for this row —
+   * provider mode stamps each writer's resolved identity there.
+   */
+  encodeMessage(
+    event: DshEvent,
+    offset: number,
+    extractAllowed?: boolean,
+    identity?: SessionIdentity,
+  ): MessageRow;
   decodeMessage(row: MessageRow & { seq: number }): DecodedEvent;
 }
 
@@ -103,8 +112,13 @@ const projections = new Map<string, Projection>([
 // seeds, fork copies, receipt re-encodes — keeps the default of true.
 function encodeMessageWith(
   identity: SessionIdentity | undefined,
-): (event: DshEvent, offset: number, extractAllowed?: boolean) => MessageRow {
-  return (event: DshEvent, offset: number, extractAllowed = false): MessageRow => {
+): (
+  event: DshEvent,
+  offset: number,
+  extractAllowed?: boolean,
+  rowIdentity?: SessionIdentity,
+) => MessageRow {
+  return (event, offset, extractAllowed = false, rowIdentity): MessageRow => {
     const payload = JSON.parse(JSON.stringify(event.payload)) as DshEvent['payload'];
     const rest = structuredClone(payload);
     const { layout } = eventMapping(payload.type);
@@ -116,7 +130,7 @@ function encodeMessageWith(
       payload,
       projection: layout && parts ? { parts, layout, rest } : undefined,
       extractAllowed,
-      identity,
+      identity: rowIdentity ?? identity,
     });
   };
 }

@@ -24,7 +24,7 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 /** Minimal Cordis-shaped context that records registrations. */
-function makeCtx() {
+function makeCtx(services: Record<string, unknown> = {}) {
   const log = {
     journal: undefined as SessionJournal | undefined,
     tools: [] as ToolDefinition[],
@@ -32,7 +32,6 @@ function makeCtx() {
     sections: [] as Array<{ name: string; order: number; text: string }>,
     effects: [] as Array<() => void>,
   };
-  const actors = new WeakMap<object, string | null>();
   const ctx = {
     async plugin(_service: unknown, journal: SessionJournal) {
       log.journal = journal;
@@ -49,8 +48,7 @@ function makeCtx() {
     get(name: string) {
       if (name === 'systemPrompt')
         return { section: (section: any) => (log.sections.push(section), () => {}) };
-      if (name === 'agentartsMemoryActor')
-        return { forSession: (session: object) => actors.get(session) };
+      if (Object.prototype.hasOwnProperty.call(services, name)) return services[name];
       return undefined;
     },
     reflect: { get: () => undefined },
@@ -59,7 +57,6 @@ function makeCtx() {
   return {
     ctx: ctx as unknown as import('../../../../packages/dsh-agentarts-memory/src/types.js').ToolContext,
     log,
-    actors,
   };
 }
 
@@ -443,7 +440,7 @@ test('recall honors rejection, empty rewrites, errors, and later steps without i
   assert.equal(stub.requests.length, 0);
 });
 
-test('one identity owns the session, messages, search and recall despite legacy nested keys', async (t) => {
+test('one static identity owns the session, messages, search and recall despite legacy nested keys', async (t) => {
   const stub = await startStub({
     responseFor(url, body) {
       if (url?.endsWith('/sessions')) return body;
@@ -452,7 +449,7 @@ test('one identity owns the session, messages, search and recall despite legacy 
     },
   });
   t.onTestFinished(stub.close);
-  const { ctx, log, actors } = makeCtx();
+  const { ctx, log } = makeCtx();
   const row = Config({
     endpoint: stub.url,
     spaceId: 'space-1',
@@ -472,7 +469,6 @@ test('one identity owns the session, messages, search and recall despite legacy 
   const hook = log.listeners[0].handler;
   const decision = { kind: 'enter', messages: [userMessage('sufficient query length')] };
   const recall = () => hook({ agent, step: 1, messages: decision.messages }, async () => decision);
-  actors.set(session, 'A');
   await search.execute({ query: 'query' }, { agent });
   assert.equal((await recall()).messages.length, 2);
   assert.equal(stub.requests.length, 4);
@@ -482,15 +478,61 @@ test('one identity owns the session, messages, search and recall despite legacy 
     assert.equal(identity.actor_id, 'A');
     assert.equal(identity.assistant_id, 'AA');
   }
-  for (const binding of ['B', null]) {
-    actors.set(session, binding);
-    await assert.rejects(search.execute({ query: 'query' }, { agent }), {
-      name: 'MemoryError',
-      code: 'conflict',
-    });
-    assert.equal(await recall(), decision);
-  }
+});
+
+test('a provider identity serves the session, search and recall, and refuses when unbound', async (t) => {
+  const stub = await startStub({
+    responseFor(url, body) {
+      if (url?.endsWith('/sessions')) return body;
+      if (url?.endsWith('/messages'))
+        return { count: 1, messages: [{ ...body.messages[0], seq: 1 }] };
+    },
+  });
+  t.onTestFinished(stub.close);
+  let bound: { actorId: string } | undefined = { actorId: 'P' };
+  const { ctx, log } = makeCtx({
+    memoryIdentity: { resolve: async () => bound },
+  });
+  await apply(
+    ctx,
+    Config({
+      endpoint: stub.url,
+      spaceId: 'space-1',
+      actorId: 'A',
+      identity: { mode: 'provider' },
+      memory: { recall: { mode: 'auto', minQueryChars: 1 } },
+    }) as DshConfig,
+  );
+  const session = { id: 'session-42' };
+  const agent = { session };
+  const writer = await log.journal!.create(session.id, 'dsh/v1', session);
+  await writer.append([
+    { type: 'turn/start', payload: { type: 'turn/start', seq: 0, time: 1000, data: { turn: 1 } } },
+  ]);
+  await writer.close();
+  const search = log.tools[0];
+  const hook = log.listeners[0].handler;
+  const decision = { kind: 'enter', messages: [userMessage('sufficient query length')] };
+  const recall = () => hook({ agent, step: 1, messages: decision.messages }, async () => decision);
+
+  await search.execute({ query: 'query' }, { agent });
+  assert.equal((await recall()).messages.length, 2);
   assert.equal(stub.requests.length, 4);
+  assert.equal(stub.requests[0].body.id, session.id);
+  for (const { body } of stub.requests) {
+    const identity = body.messages?.[0] ?? body;
+    assert.equal(identity.actor_id, 'P');
+    // assistantId falls back to the configured value ('dsh').
+    assert.equal(identity.assistant_id, 'dsh');
+  }
+
+  bound = undefined;
+  await assert.rejects(search.execute({ query: 'query' }, { agent }), {
+    name: 'MemoryError',
+    code: 'conflict',
+  });
+  assert.deepEqual(await recall(), decision);
+  assert.equal(stub.requests.length, 4, 'refused operations reach no cloud path');
 });
 
 test('the registered search tool classifies transport errors', async (t) => {
