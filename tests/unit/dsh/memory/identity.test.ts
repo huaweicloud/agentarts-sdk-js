@@ -9,7 +9,7 @@
  * of falling back to a shared actor.
  */
 
-import { test } from 'vitest';
+import { afterEach, beforeEach, test, vi } from 'vitest';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { Context } from '@deepseek-ai/cordis';
@@ -30,6 +30,30 @@ import type { ToolDefinition } from '../../../../packages/dsh-agentarts-memory/s
 
 const BASE = '/v1/core/spaces/space-1';
 const KEY = 'stub-key';
+
+// `apply` resolves configuration with environment variables taking precedence
+// over the config row. A deployment environment that exports the space,
+// endpoint, user or API key would silently redirect these tests away from the
+// local fake data plane, so neutralize every variable the plugin reads before
+// each test and restore the originals afterwards (same pattern as
+// integration.test.ts).
+const ENV_KEYS = [
+  'AGENTARTS_MEMORY_SPACE_ID',
+  'AGENTARTS_MEMORY_DATA_ENDPOINT',
+  'AGENTARTS_MEMORY_USER_ID',
+  'AGENTARTS_MEMORY_RERANK',
+  'DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED',
+  'DSH_AGENTARTS_MEMORY_EXTRACT_TYPES',
+  'HUAWEICLOUD_SDK_MEMORY_API_KEY',
+  'HUAWEICLOUD_SDK_REGION',
+  'HUAWEICLOUD_REGION',
+  'OS_REGION_NAME',
+];
+
+beforeEach(() => {
+  for (const key of ENV_KEYS) vi.stubEnv(key, undefined);
+});
+afterEach(() => vi.unstubAllEnvs());
 
 type SessionFixture = { head: Record<string, unknown>; rows: Array<Record<string, unknown>> };
 
@@ -741,4 +765,52 @@ test('a mismatched message identity in history is rejected before replay', async
   const reader = await persistence.open('s', 'read');
   await assert.rejects(reader.read(), identityError('SESSION_IDENTITY_CONFLICT'));
   await reader.close();
+});
+
+test('a preset deployment environment cannot redirect requests away from the local fake', async (t) => {
+  // Simulate the operator's shell exporting the memory variables BEFORE the
+  // suite runs: beforeEach neutralizes them, so the config row's space,
+  // endpoint and key must win and every request must stay on the loopback fake.
+  const hostile = {
+    AGENTARTS_MEMORY_SPACE_ID: 'review-other-space',
+    AGENTARTS_MEMORY_DATA_ENDPOINT: 'https://memory.example.invalid',
+    AGENTARTS_MEMORY_USER_ID: 'review-other-user',
+    HUAWEICLOUD_SDK_MEMORY_API_KEY: 'review-other-key',
+  };
+  const saved: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(hostile)) {
+    saved[key] = process.env[key];
+    process.env[key] = value;
+  }
+  try {
+    // The suite's beforeEach stubbing runs per test; simulate it here to prove
+    // the hostile values are gone by the time apply() reads the environment.
+    for (const key of Object.keys(hostile)) vi.stubEnv(key, undefined);
+    const plane = dataPlane();
+    await plane.ready;
+    const mock = mockProvider();
+    mock.bindings.set('session-env', { actorId: 'user-env' });
+    const { persistence, tools } = await mount(t, plane, mock.service, providerConfig());
+    const writer = await persistence.create(header('session-env'));
+    await writer.close();
+    assert.equal(plane.sessions.get('session-env')!.head.actor_id, 'user-env');
+    assert.equal(
+      plane.requests.every((request) => request.url?.startsWith(BASE)),
+      true,
+      'no request leaves the local fake data plane',
+    );
+    // The search tool also runs against the fake under its configured identity.
+    await tools[0]!.execute({ query: 'q' }, { agent: { session: { id: 'session-env' } } });
+    assert.equal(plane.searches.at(-1)!.actor_id, 'user-env');
+    assert.equal(
+      plane.requests.every((request) => request.url?.startsWith(BASE)),
+      true,
+    );
+  } finally {
+    vi.unstubAllEnvs();
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });

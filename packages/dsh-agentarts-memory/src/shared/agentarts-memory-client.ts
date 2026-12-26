@@ -85,7 +85,7 @@ class AgentArtsMemoryService extends MemoryHttpService {
     // The SDK's `_getDispatcher` is private in TypeScript, so an overriding
     // class member would not compile. Install it as an own property instead:
     // JavaScript method dispatch finds own properties before the prototype
-    // chain, so the base `_send` still picks up the composed dispatcher.
+    // chain, so the base `_send` still picks up the wrapped dispatcher.
     Object.defineProperty(this, '_getDispatcher', {
       value: () => this.#dispatcher(),
     });
@@ -102,29 +102,126 @@ class AgentArtsMemoryService extends MemoryHttpService {
 
   // The SDK owns the request. Apply journal cancellation and prevent redirects
   // on its dispatcher so request bodies stay on the configured origin.
+  //
+  // `getGlobalDispatcher()` may return the host Node's built-in undici 6.x
+  // Agent (Node 20/22 install it on the shared symbol before npm undici 7
+  // runs). Composing an interceptor there hands it a handler with only the
+  // undici 7 methods, which undici 6 rejects ("invalid onError method") —
+  // every data-plane request would fail. Instead wrap the request inline with
+  // a handler that implements BOTH interfaces and forwards to whichever the
+  // caller's handler offers, so the shim works over undici 6 and 7 alike
+  // (including a `MockAgent` installed as the global dispatcher in tests).
   #dispatcher(): any {
-    return getGlobalDispatcher().compose(
-      (dispatch: any) => (options: any, handler: any) =>
-        dispatch(options, {
-          onRequestStart: (controller: any, context: any) => {
+    const signal = this.signal;
+    const wire = (handler: any): any => {
+      const arm = (abort: (reason?: unknown) => void) => {
+        if (signal?.aborted) {
+          abort(signal.reason);
+          return;
+        }
+        if (!signal) return;
+        this.disposeAbortListener();
+        this.#abortListener = addAbortListener(signal, () => abort(signal.reason));
+      };
+      return {
+        // undici 7 handler interface: controllers carry abort/pause/resume.
+        onRequestStart(controller: any, context: any) {
+          if (typeof handler.onRequestStart === 'function')
             handler.onRequestStart(controller, context);
-            if (this.signal?.aborted) controller.abort(this.signal.reason);
-            else if (this.signal) {
-              this.disposeAbortListener();
-              this.#abortListener = addAbortListener(this.signal, () =>
-                controller.abort(this.signal?.reason),
-              );
-            }
-          },
-          onResponseStart(controller: any, status: number, headers: any, statusMessage: string) {
-            if (status >= 300 && status < 400) delete headers.location;
+          else handler.onConnect?.((reason: unknown) => controller.abort(reason), context);
+          arm((reason: unknown) => controller.abort(reason));
+        },
+        onResponseStart(controller: any, status: number, headers: any, statusMessage: string) {
+          if (status >= 300 && status < 400) delete headers.location;
+          if (typeof handler.onResponseStart === 'function')
             return handler.onResponseStart(controller, status, headers, statusMessage);
-          },
-          onResponseData: (...args: unknown[]) => handler.onResponseData(...args),
-          onResponseEnd: (...args: unknown[]) => handler.onResponseEnd(...args),
-          onResponseError: (...args: unknown[]) => handler.onResponseError(...args),
-        }),
-    );
+          // Adapt to the undici 6 callbacks: rebuild the raw header array.
+          const raw: unknown[] = [];
+          for (const [key, value] of Object.entries(headers))
+            raw.push(Buffer.from(key, 'latin1'), value);
+          const paused =
+            handler.onHeaders?.(status, raw, () => controller.resume(), statusMessage) === false;
+          if (paused) controller.pause();
+          return !paused;
+        },
+        onResponseData(controller: any, data: unknown) {
+          if (typeof handler.onResponseData === 'function')
+            return handler.onResponseData(controller, data);
+          const paused = handler.onData?.(data) === false;
+          if (paused) controller.pause();
+          return !paused;
+        },
+        onResponseEnd(controller: any, trailers: unknown) {
+          if (typeof handler.onResponseEnd === 'function')
+            return handler.onResponseEnd(controller, trailers);
+          handler.onComplete?.(trailers);
+        },
+        onResponseError(controller: any, error: unknown) {
+          if (typeof handler.onResponseError === 'function')
+            return handler.onResponseError(controller, error);
+          if (typeof handler.onError !== 'function') throw error;
+          handler.onError(error);
+        },
+        // undici 6 handler interface: an abort function plus raw header
+        // arrays; the 7 methods above are simply never called on that path.
+        onConnect(abort: (reason?: unknown) => void, context: any) {
+          if (typeof handler.onConnect === 'function') handler.onConnect(abort, context);
+          else
+            handler.onRequestStart?.(
+              {
+                abort,
+                pause() {},
+                resume() {},
+              },
+              context,
+            );
+          arm(abort);
+        },
+        onHeaders(
+          status: number,
+          rawHeaders: unknown[],
+          resume: () => void,
+          statusMessage: string,
+        ) {
+          if (status >= 300 && status < 400) dropLocation(rawHeaders);
+          if (typeof handler.onHeaders === 'function')
+            return handler.onHeaders(status, rawHeaders, resume, statusMessage);
+          const headers: Record<string, unknown> = {};
+          for (let at = 0; at + 1 < rawHeaders.length; at += 2)
+            headers[String(rawHeaders[at])] = rawHeaders[at + 1];
+          return handler.onResponseStart?.(
+            { abort() {}, pause() {}, resume: resume },
+            status,
+            headers,
+            statusMessage,
+          );
+        },
+        onData(data: unknown) {
+          if (typeof handler.onData === 'function') return handler.onData(data);
+          handler.onResponseData?.({ abort() {}, pause() {}, resume() {} }, data);
+          return true;
+        },
+        onComplete(trailers: unknown) {
+          if (typeof handler.onComplete === 'function') return handler.onComplete(trailers);
+          handler.onResponseEnd?.({ abort() {}, pause() {}, resume() {} }, trailers);
+        },
+        onError(error: unknown) {
+          if (typeof handler.onError === 'function') return handler.onError(error);
+          if (typeof handler.onResponseError !== 'function') throw error;
+          handler.onResponseError({ abort() {}, pause() {}, resume() {} }, error);
+        },
+      };
+    };
+    const global = getGlobalDispatcher();
+    return {
+      // `fetch` probes `isMockActive` to decide whether to unwrap the request
+      // body for a mocking dispatcher (undici's MockAgent); forward the probe
+      // so a mock installed as the global dispatcher keeps seeing raw bodies.
+      get isMockActive(): any {
+        return (global as { isMockActive?: any }).isMockActive;
+      },
+      dispatch: (options: any, handler: any) => global.dispatch(options, wire(handler)),
+    };
   }
 
   disposeAbortListener(): void {
@@ -146,6 +243,16 @@ class AgentArtsMemoryService extends MemoryHttpService {
     }
     this.response = await super._send(method, url, headers, body, params);
     return this.response;
+  }
+}
+
+/** Splice every `location` entry out of a raw `[key, value, …]` header array, in place. */
+function dropLocation(rawHeaders: unknown[]): void {
+  for (let at = 0; at + 1 < rawHeaders.length; at += 2) {
+    if (String(rawHeaders[at]).toLowerCase() === 'location') {
+      rawHeaders.splice(at, 2);
+      at -= 2;
+    }
   }
 }
 

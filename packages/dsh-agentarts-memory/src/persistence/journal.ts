@@ -282,11 +282,24 @@ export class SessionJournal {
       if (batches.length) await queue.appendAll(batches, queue.next, signal);
       head.next_seq = queue.next;
       head.revision = String(queue.next);
-      if (!head.meta?.harness) Object.assign(head, await this.head(id));
     } catch (error) {
+      // The initialization write did not land durably: the seed is incomplete,
+      // so the Session must be cleaned up for the id to stay retryable.
       await queue.close().catch(() => {});
       await this.removeSeed(id, error);
       throw error;
+    }
+    // The whole seed is committed (or none was needed). A failure of the
+    // supplementary head read must never delete committed history: the
+    // SessionPersistence.create contract only removes an unfinished
+    // initialization. Release the write handle and report the read error.
+    if (!head.meta?.harness) {
+      try {
+        Object.assign(head, await this.head(id));
+      } catch (error) {
+        await queue.close().catch(() => {});
+        throw error;
+      }
     }
     return queue;
   }

@@ -96,3 +96,53 @@ test('createRecallMessage ids are unique across many calls', () => {
   const ids = new Set(Array.from({ length: 200 }, () => createRecallMessage('x').id));
   assert.equal(ids.size, 200);
 });
+
+test('a first hit over budget does not block shorter later hits', () => {
+  // The exact review scenario: a 0.9-scored 1800-char memory and a 0.8-scored
+  // short one. The long hit cannot fit the 600-token budget, but the short
+  // one must still be injected.
+  const { block, included } = renderRecallBlock(
+    [
+      { content: 'x'.repeat(1800), score: 0.9, strategyType: 'semantic' },
+      { content: 'short fact', score: 0.8, strategyType: 'semantic' },
+    ],
+    { tokenBudget: 600, minScore: 0.35 },
+  );
+  assert.match(block, /short fact/);
+  assert.doesNotMatch(block, /xxxxxxxxxx/);
+  assert.deepEqual(
+    included.map((hit) => hit.content),
+    ['short fact'],
+  );
+});
+
+test('an over-budget hit stays eligible but never counts as injected', () => {
+  const longHit = { content: 'y'.repeat(1800), score: 0.95, strategyType: 'semantic' };
+  const { block, included } = renderRecallBlock([longHit], {
+    tokenBudget: 600,
+    minScore: 0.35,
+  });
+  assert.equal(block, '');
+  assert.deepEqual(included, [], 'an unfitting hit is not injected');
+});
+
+test('the search-tool hint is omitted when the tool is not registered', () => {
+  const { block } = renderRecallBlock(
+    [{ content: 'a fact', score: 0.9, strategyType: 'semantic' }],
+    { tokenBudget: 600, minScore: 0.35, searchToolAvailable: false },
+  );
+  assert.doesNotMatch(block, /huawei_memory_search/);
+  assert.match(block, /AgentArts memory/);
+  // With the tool available the hint is kept.
+  const withTool = renderRecallBlock(
+    [{ content: 'a fact', score: 0.9, strategyType: 'semantic' }],
+    { tokenBudget: 600, minScore: 0.35, searchToolAvailable: true },
+  );
+  assert.match(withTool.block, /huawei_memory_search/);
+  // Unspecified keeps the previous behavior (tool on by default).
+  const unspecified = renderRecallBlock(
+    [{ content: 'a fact', score: 0.9, strategyType: 'semantic' }],
+    { tokenBudget: 600, minScore: 0.35 },
+  );
+  assert.match(unspecified.block, /huawei_memory_search/);
+});

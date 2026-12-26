@@ -1,4 +1,4 @@
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { createRecallMessage } from '../../../../packages/dsh-agentarts-memory/src/memory/recall.js';
 import assert from 'node:assert/strict';
 import { Context } from '@deepseek-ai/cordis';
@@ -2041,46 +2041,69 @@ test('an empty whitelist keeps every row skipped without copies', async () => {
 // ---------------------------------------------------- idle batching window
 
 test('an idle line waits out the batching window and sends the trickle together', async () => {
-  const store = memoryStore();
-  const journal = new SessionJournal(store, dshCodec);
-  assert.equal(journal.appendDebounceMs, 10, 'the shipped window is 10 ms');
-  const queue = await journal.open(id);
-  queue.append(records(0)!, 0).catch(() => {});
-  await turn();
-  assert.deepEqual(lengths(store.line(id)), [], 'the window delays the first send');
-  await delay(5);
-  queue.append(records(1, 2)!, 1).catch(() => {});
-  await delay(15);
-  assert.deepEqual(sent(store.line(id)), [[0, 3]], 'events inside one window share one request');
-  assert.equal(queue.next, 3);
-  await queue.close();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    const store = memoryStore();
+    const journal = new SessionJournal(store, dshCodec);
+    assert.equal(journal.appendDebounceMs, 10, 'the shipped window is 10 ms');
+    const queue = await journal.open(id);
+    queue.append(records(0)!, 0).catch(() => {});
+    await turn();
+    assert.deepEqual(lengths(store.line(id)), [], 'the window delays the first send');
+    // A second event inside the same window joins the pending batch; the send
+    // only happens once the (fake) window expires.
+    await vi.advanceTimersByTimeAsync(5);
+    queue.append(records(1, 2)!, 1).catch(() => {});
+    await vi.advanceTimersByTimeAsync(15);
+    assert.deepEqual(sent(store.line(id)), [[0, 3]], 'events inside one window share one request');
+    assert.equal(queue.next, 3);
+    await queue.close();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test('an explicit flush sends at once instead of waiting out the window', async () => {
-  const store = memoryStore();
-  const queue = await new SessionJournal(store, dshCodec, { appendDebounceMs: 50 }).open(id);
-  queue.append(records(0)!, 0).catch(() => {});
-  await turn();
-  assert.deepEqual(lengths(store.line(id)), [], 'the window is still running');
-  const begun = Date.now();
-  await queue.flush();
-  assert.ok(Date.now() - begun < 40, 'flush drove the line without waiting for the window');
-  assert.deepEqual(sent(store.line(id)), [[0, 1]]);
-  await queue.close();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    const store = memoryStore();
+    const queue = await new SessionJournal(store, dshCodec, { appendDebounceMs: 50 }).open(id);
+    queue.append(records(0)!, 0).catch(() => {});
+    await turn();
+    assert.deepEqual(lengths(store.line(id)), [], 'the window is still running');
+    // The flush drives the line without the window having expired: the batch
+    // is already out while the fake clock still sits inside the window.
+    await queue.flush();
+    assert.deepEqual(sent(store.line(id)), [[0, 1]]);
+    vi.advanceTimersByTime(50);
+    assert.deepEqual(sent(store.line(id)), [[0, 1]], 'the expired window sends nothing new');
+    await queue.close();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test('a close drains a running window immediately, sending the trickle as one batch', async () => {
-  const store = memoryStore();
-  const queue = await new SessionJournal(store, dshCodec, { appendDebounceMs: 60 }).open(id);
-  const pending = [queue.append(records(0)!, 0)];
-  for (let seq = 1; seq < 6; seq++) {
-    await delay(8);
-    pending.push(queue.append(records(seq)!, seq));
+  // Fake timers: five appends arrive inside the 60 ms window, the clock is
+  // advanced to just before expiry, and close must send the whole trickle as
+  // one batch without the window ever expiring. No real-latency threshold is
+  // involved, so a slow host cannot flip the outcome.
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    const store = memoryStore();
+    const queue = await new SessionJournal(store, dshCodec, { appendDebounceMs: 60 }).open(id);
+    const pending = [queue.append(records(0)!, 0)];
+    for (let seq = 1; seq < 6; seq++) {
+      await vi.advanceTimersByTimeAsync(8);
+      pending.push(queue.append(records(seq)!, seq));
+    }
+    // 40 ms in: the window (60 ms) has not expired and nothing has been sent.
+    assert.deepEqual(lengths(store.line(id)), [], 'the trickle is still inside the window');
+    await Promise.all([...pending, queue.close()]);
+    assert.deepEqual(sent(store.line(id)), [[0, 6]], 'the whole trickle left as one request');
+  } finally {
+    vi.useRealTimers();
   }
-  const begun = Date.now();
-  await Promise.all([...pending, queue.close()]);
-  assert.ok(Date.now() - begun < 30, 'close drives immediately instead of waiting for the window');
-  assert.deepEqual(sent(store.line(id)), [[0, 6]], 'the whole trickle left as one request');
 });
 
 test('live extraction checks the exact session actor before batching', async (t) => {

@@ -112,7 +112,7 @@ export function extractQuery(messages: unknown): string {
  */
 export function renderRecallBlock(
   hits: unknown,
-  limits: { tokenBudget: number; minScore: number },
+  limits: { tokenBudget: number; minScore: number; searchToolAvailable?: boolean },
 ): RenderedRecall {
   const usable = (Array.isArray(hits) ? hits : [])
     .filter(
@@ -128,14 +128,21 @@ export function renderRecallBlock(
   if (usable.length === 0) return { block: '', included: [] };
 
   const budgetChars = Math.max(120, Math.round(limits.tokenBudget * CHARS_PER_TOKEN));
-  const header = `${RECALL_MARKER} Possibly relevant long-term memories recalled from Huawei Cloud (score in brackets). Use huawei_memory_search for more, and ignore anything unrelated to the current task.`;
+  // Only point at the search tool when it is actually registered: telling the
+  // model to call `huawei_memory_search` with tools disabled hands it an
+  // instruction the current configuration cannot execute.
+  const header = `${RECALL_MARKER} Possibly relevant long-term memories recalled from Huawei Cloud (score in brackets).${
+    limits.searchToolAvailable === false ? '' : ' Use huawei_memory_search for more,'
+  } and ignore anything unrelated to the current task.`;
   const lines: string[] = [];
   const included: MemoryHit[] = [];
   let used = header.length;
 
   for (const hit of usable) {
     const line = renderMemory(hit);
-    if (used + line.length + 1 > budgetChars) break;
+    // A hit that does not fit does not end the sweep: shorter, lower-ranked
+    // hits may still fit, and only what is actually written counts as injected.
+    if (used + line.length + 1 > budgetChars) continue;
     lines.push(line);
     included.push(hit);
     used += line.length + 1;
@@ -256,6 +263,7 @@ export function applyRecall(
       const { block, included } = renderRecallBlock(fresh, {
         tokenBudget: config.recall.tokenBudget,
         minScore: config.recall.minScore,
+        searchToolAvailable: config.tools.enabled,
       });
       if (block === '') return decision;
 

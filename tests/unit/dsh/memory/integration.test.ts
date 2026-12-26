@@ -268,6 +268,9 @@ test('a hit dropped by the token budget is still eligible in a later turn', asyn
     );
     assert.match(first.messages[0].content[0].text, /long-0/);
     assert.doesNotMatch(first.messages[0].content[0].text, /long-1/);
+    // Tools are disabled: the injected block must not tell the model to call
+    // a search tool the current configuration never registered.
+    assert.doesNotMatch(first.messages[0].content[0].text, /huawei_memory_search/);
     append('user/message', first.messages[0]);
 
     const second = await preStep.handler(

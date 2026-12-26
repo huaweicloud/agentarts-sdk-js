@@ -322,20 +322,26 @@ class DshSessionHandle implements SessionHandle {
     ) {
       throw new RangeError('Invalid read range');
     }
+    // An accepted write is durable once its flush resolves; a cancellation
+    // taken after that must still observe the write it already paid for.
     await this.writer?.flush();
-    const head = await this.journal.head(this.id);
+    options.signal?.throwIfAborted();
+    const head = await this.journal.head(this.id, options.signal);
     harnessMetadata(head);
     if (head.next_seq < this.lastCount) throw new Error('Session log regressed');
     this.lastCount = head.next_seq;
-    const raw = await this.journal.records(this.id, 0, undefined, options.signal, head);
+    const raw = await this.journal.records(this.id, offset, length, options.signal, head);
     const events = validateStoredEvents(
       this.header,
       raw.map((r) => r.payload as unknown as SessionEvent),
     );
-    assertContiguous(this.id, events, 0);
+    // Contiguity is verified from the requested offset, not only from zero:
+    // a range read must not silently hide a hole it skipped over.
+    assertContiguous(this.id, events, offset);
+    options.signal?.throwIfAborted();
     return {
       eventState: 'shared-frozen',
-      events: events.slice(offset, length === undefined ? undefined : offset + length),
+      events,
     } as SessionHandleReadResult;
   }
 
