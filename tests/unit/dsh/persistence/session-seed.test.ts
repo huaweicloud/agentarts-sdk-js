@@ -328,6 +328,41 @@ test('a lost DELETE response cannot delete a replacement written by another inst
   assert.equal((await replacement.persistence.stat(id as never))!.eventCount, inherited + 1);
 });
 
+test('a failed head lookup after the entire fork seed commits keeps the history', async (t) => {
+  const store = memoryStore();
+  const { persistence, dispose } = await mountPersistence(store);
+  t.onTestFinished(dispose);
+  const parent = await persistence.create({ ...header, id: 'parent', isSeeded: false } as never);
+  await parent.close();
+
+  const create = store.createSession.bind(store);
+  const get = store.getSession.bind(store);
+  const failure = unavailable();
+  store.createSession = async (body) => {
+    await create(body);
+    return { id: body.id } as Awaited<ReturnType<typeof create>>;
+  };
+  store.getSession = async (sessionId) => {
+    if (sessionId === id) throw failure;
+    return get(sessionId);
+  };
+  await assert.rejects(
+    persistence.create(
+      header as never,
+      {
+        inheritedEventCount: SessionLogOffset(inherited),
+        parentSource: { sessionId: 'parent', endSeq: 0, events: seededEvents() },
+      } as never,
+    ),
+    (error) => error === failure,
+  );
+  assert.equal(store.deleteAttempts, 0);
+  store.getSession = get;
+  const reopened = await persistence.open(id as never, 'write');
+  assert.deepEqual((await reopened.read()).events, seededEvents());
+  await reopened.close();
+});
+
 for (const status of [403, 503]) {
   test(`parentSource retains both failures after a rejected DELETE (${status})`, async (t) => {
     const refused = new SessionStoreError(

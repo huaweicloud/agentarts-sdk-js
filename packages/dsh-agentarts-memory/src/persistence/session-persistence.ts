@@ -322,8 +322,7 @@ class DshSessionHandle implements SessionHandle {
     ) {
       throw new RangeError('Invalid read range');
     }
-    // An accepted write is durable once its flush resolves; a cancellation
-    // taken after that must still observe the write it already paid for.
+    // Cancelling a read must not cancel writes already accepted by the queue.
     await this.writer?.flush();
     options.signal?.throwIfAborted();
     const head = await this.journal.head(this.id, options.signal);
@@ -335,8 +334,6 @@ class DshSessionHandle implements SessionHandle {
       this.header,
       raw.map((r) => r.payload as unknown as SessionEvent),
     );
-    // Contiguity is verified from the requested offset, not only from zero:
-    // a range read must not silently hide a hole it skipped over.
     assertContiguous(this.id, events, offset);
     options.signal?.throwIfAborted();
     return {

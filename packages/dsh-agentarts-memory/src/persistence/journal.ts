@@ -295,7 +295,7 @@ export class SessionJournal {
     // initialization. Release the write handle and report the read error.
     if (!head.meta?.harness) {
       try {
-        Object.assign(head, await this.head(id));
+        Object.assign(head, await this.head(id, signal));
       } catch (error) {
         await queue.close().catch(() => {});
         throw error;
@@ -494,7 +494,9 @@ export class SessionJournal {
     signal?: AbortSignal,
     recovery = false,
   ): Promise<{ items: any[]; total: number; offset: number }> {
+    signal?.throwIfAborted();
     const page = await this.#store.listMessages(id, { offset, limit, signal, recovery });
+    signal?.throwIfAborted();
     if (
       !Number.isSafeInteger(page.total) ||
       page.total < 0 ||
@@ -535,6 +537,7 @@ export class SessionJournal {
       }
       throw error;
     }
+    signal?.throwIfAborted();
     if (session?.id !== id) throw new Error('AgentArts returned a different session ID');
     if ((session.meta as SessionHead['meta'])?.harness?.storage !== MESSAGE_STORAGE) {
       throw new Error('Session is not an AgentArts runtime message Session');

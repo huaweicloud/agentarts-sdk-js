@@ -132,8 +132,8 @@ export function renderRecallBlock(
   // model to call `huawei_memory_search` with tools disabled hands it an
   // instruction the current configuration cannot execute.
   const header = `${RECALL_MARKER} Possibly relevant long-term memories recalled from Huawei Cloud (score in brackets).${
-    limits.searchToolAvailable === false ? '' : ' Use huawei_memory_search for more,'
-  } and ignore anything unrelated to the current task.`;
+    limits.searchToolAvailable === false ? '' : ' Use huawei_memory_search for more.'
+  } Ignore anything unrelated to the current task.`;
   const lines: string[] = [];
   const included: MemoryHit[] = [];
   let used = header.length;

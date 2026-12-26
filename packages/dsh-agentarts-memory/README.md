@@ -6,6 +6,8 @@
 
 ## 安装和启动
 
+使用 Node.js 20.x 时，最低版本为 20.19.0。使用更新的 Node.js 时，请选择 22.12.0 或以上版本，并满足所用 DSH 的版本要求。
+
 准备好 DSH、记忆库的 Space ID、数据面地址和 API Key。如果多个用户共用一个 DSH 实例，请先阅读[按会话设置用户身份](#按会话设置用户身份)。
 
 在 DSH Desktop 的 **Settings → Plugins → Add Plugin → Install third-party plugin** 中选择本地 `.tgz` 文件。使用命令行时，在 `tui` 配置中安装插件，将下面的路径替换为插件包的绝对路径。
@@ -123,7 +125,7 @@ ctx.provide(MEMORY_IDENTITY_SERVICE, provider)
 
 ## 从源码构建和测试
 
-已取得插件包的用户可跳过此步骤。请使用满足 DSH 和仓库构建工具要求的 Node.js 版本。插件依赖的 `undici` 在 Node.js 20 上要求至少 20.18.1。
+已取得插件包的用户可跳过此步骤。请使用满足 DSH 和仓库构建工具要求的 Node.js 版本。
 
 在包含插件源码的 `agentarts-sdk-js` 仓库根目录运行以下命令。生成的 `.tgz` 文件位于 `packages/dsh-agentarts-memory` 下。
 

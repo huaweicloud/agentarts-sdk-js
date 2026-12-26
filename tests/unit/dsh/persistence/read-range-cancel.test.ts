@@ -24,19 +24,9 @@ function events(count: number): SessionEvent[] {
   })) as SessionEvent[];
 }
 
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((accept) => {
-    resolve = accept;
-  });
-  return { promise, resolve };
-}
-
 /** A fake data plane recording every listMessages page request. */
 function plane(eventCount: number) {
   const pages: Array<{ offset: number; limit: number }> = [];
-  const getSessionCalls: Array<{ signal?: AbortSignal }> = [];
-  let gateGetSession: { promise: Promise<void> } | undefined;
   const session = {
     id,
     meta: {
@@ -53,21 +43,13 @@ function plane(eventCount: number) {
   };
   const store: MemoryStore & {
     pages: typeof pages;
-    getSessionCalls: typeof getSessionCalls;
-    gateGetSession(gate: { promise: Promise<void> } | undefined): void;
   } = {
     storageNamespace: 'test://space',
     pages,
-    getSessionCalls,
-    gateGetSession(gate) {
-      gateGetSession = gate;
-    },
     async createSession(body: Record<string, unknown>) {
       return body;
     },
-    async getSession(sessionId: string, signal?: AbortSignal) {
-      getSessionCalls.push({ signal });
-      if (gateGetSession) await gateGetSession.promise;
+    async getSession(sessionId: string) {
       return sessionId === id ? session : { id: sessionId };
     },
     async listSessions() {
@@ -75,11 +57,13 @@ function plane(eventCount: number) {
     },
     async listMessages(sessionId: string, { offset, limit }: { offset: number; limit: number }) {
       pages.push({ offset, limit });
-      const all = events(eventCount).map((event, at) => ({
-        ...dshCodec.encodeMessage({ type: event.type, payload: event } as never, at, true),
-        seq: at + 1,
-      }));
-      return { total: eventCount, offset, items: all.slice(offset, offset + limit) };
+      const items = events(eventCount)
+        .slice(offset, offset + limit)
+        .map((event) => ({
+          ...dshCodec.encodeMessage({ type: event.type, payload: event } as never, event.seq, true),
+          seq: event.seq + 1,
+        }));
+      return { total: eventCount, offset, items };
     },
     async getMessage() {
       throw new Error('unused');
@@ -176,97 +160,65 @@ test('a full read still fetches the whole history', async (t) => {
   await handle.close();
 });
 
-test('cancellation during the head lookup stops the read before any page fetch', async (t) => {
+test('cancellation during getSession prevents the count request', async (t) => {
   const store = plane(50);
   const { persistence, dispose } = await mountPersistence(store);
   t.onTestFinished(dispose);
   const handle = await persistence.open(id as never, 'read');
   store.pages.length = 0;
-  const gate = deferred();
-  // Block the head lookup so the cancellation lands while it is in flight.
-  store.gateGetSession(gate);
-  const reason = new Error('cancelled before head');
   const controller = new AbortController();
-  const pending = handle.read(0, 10, { signal: controller.signal });
-  pending.catch(() => {});
-  controller.abort(reason);
-  await assert.rejects(pending, (error: unknown) => error === reason);
-  assert.equal(store.pages.length, 0, 'no message page was fetched');
-  gate.resolve();
-  store.gateGetSession(undefined);
-  await handle.close();
+  const reason = new Error('cancelled during getSession');
+  const get = store.getSession.bind(store);
+  store.getSession = async (sessionId, signal) => {
+    assert.equal(signal, controller.signal);
+    controller.abort(reason);
+    // A response can still arrive after the caller cancels.
+    return get(sessionId, signal);
+  };
+  await assert.rejects(handle.read(0, 10, { signal: controller.signal }), (e) => e === reason);
+  assert.deepEqual(store.pages, []);
 });
 
-test('cancellation is re-checked after waiting for the writer flush', async (t) => {
-  // The reader waits for the writer's accepted flush; a cancellation taken
-  // during that wait must stop the read before the head lookup, and the
-  // accepted write must survive.
-  const store = plane(50);
-  const { persistence, dispose } = await mountPersistence(store);
-  t.onTestFinished(dispose);
-  const writer = await persistence.open(id as never, 'write');
-  const reader = await persistence.open(id as never, 'read');
-  store.pages.length = 0;
-  store.getSessionCalls.length = 0;
-  // Make the writer's flush observable: a pending append on the writer line
-  // that the reader's read() will wait out.
-  const reason = new Error('cancelled after flush');
-  const controller = new AbortController();
-  const gate = deferred();
-  store.gateGetSession(gate);
-  const pending = reader.read(0, 10, { signal: controller.signal });
-  pending.catch(() => {});
-  // Cancel while the read is between its flush wait and the head lookup.
-  controller.abort(reason);
-  await assert.rejects(pending, (error: unknown) => error === reason);
-  assert.equal(store.getSessionCalls.length, 0, 'the head lookup never started');
-  gate.resolve();
-  store.gateGetSession(undefined);
-  await reader.close();
-  await writer.close();
-});
-
-test('cancellation is checked before an empty result is returned', async (t) => {
+test('cancellation during the count request supersedes an empty read', async (t) => {
   const store = plane(0);
   const { persistence, dispose } = await mountPersistence(store);
   t.onTestFinished(dispose);
   const handle = await persistence.open(id as never, 'read');
-  store.pages.length = 0;
-  const gate = deferred();
-  // Hold the head lookup so the cancellation arrives after the flush wait but
-  // before the read can produce its empty answer.
-  store.gateGetSession(gate);
-  const reason = new Error('cancelled before the empty answer');
   const controller = new AbortController();
-  const pending = handle.read(0, undefined, { signal: controller.signal });
-  pending.catch(() => {});
-  controller.abort(reason);
-  await assert.rejects(pending, (error: unknown) => error === reason);
-  gate.resolve();
-  store.gateGetSession(undefined);
-  await handle.close();
+  const reason = new Error('cancelled during count');
+  const list = store.listMessages.bind(store);
+  store.listMessages = async (sessionId, options) => {
+    assert.equal(options.signal, controller.signal);
+    controller.abort(reason);
+    return list(sessionId, options);
+  };
+  await assert.rejects(
+    handle.read(0, undefined, { signal: controller.signal }),
+    (e) => e === reason,
+  );
 });
 
-test('the signal reaches the head lookup itself', async (t) => {
-  const store = plane(50);
+test('cancelling a read during flush keeps the accepted write and skips the head lookup', async (t) => {
+  const store = plane(0);
   const { persistence, dispose } = await mountPersistence(store);
   t.onTestFinished(dispose);
-  const handle = await persistence.open(id as never, 'read');
-  store.getSessionCalls.length = 0;
+  const writer = await persistence.open(id as never, 'write');
   const controller = new AbortController();
-  const gate = deferred();
-  store.gateGetSession(gate);
-  const pending = handle.read(0, 10, { signal: controller.signal });
-  pending.catch(() => {});
-  // Release the gate; the head lookup completes with the signal attached.
-  gate.resolve();
-  store.gateGetSession(undefined);
-  await pending;
-  assert.ok(
-    store.getSessionCalls.some((call) => call.signal === controller.signal),
-    'the head lookup observed the caller signal',
-  );
-  await handle.close();
+  const reason = new Error('cancelled during flush');
+  let committed = 0;
+  store.getSession = async () => assert.fail('unexpected head lookup');
+  store.appendMessages = async (_, body) => {
+    controller.abort(reason);
+    const messages = (body.messages as object[]).map((message) => ({
+      ...message,
+      seq: ++committed,
+    }));
+    return { count: messages.length, messages };
+  };
+  const append = writer.append(events(1) as never);
+  await assert.rejects(writer.read(0, 1, { signal: controller.signal }), (e) => e === reason);
+  await append;
+  assert.equal(committed, 1);
 });
 
 test('a hole at the requested offset is still detected', async (t) => {

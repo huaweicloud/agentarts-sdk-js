@@ -139,7 +139,7 @@ test('the search-tool hint is omitted when the tool is not registered', () => {
     { tokenBudget: 600, minScore: 0.35, searchToolAvailable: true },
   );
   assert.match(withTool.block, /huawei_memory_search/);
-  // Unspecified keeps the previous behavior (tool on by default).
+  // Tools are enabled by default.
   const unspecified = renderRecallBlock(
     [{ content: 'a fact', score: 0.9, strategyType: 'semantic' }],
     { tokenBudget: 600, minScore: 0.35 },

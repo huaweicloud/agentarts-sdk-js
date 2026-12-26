@@ -29,27 +29,26 @@ jobs:
           # JS: npm test
           # Go: go test ./...
 
-  # The dsh-agentarts-memory data-plane client talks to undici through the
-  # host Node's global dispatcher, whose handler contract differs between the
-  # built-in undici 6.x (Node 20.18+/22) and 7.x (Node 24). Smoke the plugin's
-  # unit suite on each engine line the package.json engines field admits.
   dsh-memory-smoke:
-    needs: lint
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        node: ['20.18.1', '22', '24']
+        node: ['20.19.0', '22.12.0', '24', '26']
     steps:
       - uses: actions/checkout@v7
+      # Build with the workspace toolchain, then test the emitted JS on the host runtime.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v6
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter '@huaweicloud/dsh-agentarts-memory...' build
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
-      - uses: pnpm/action-setup@v4
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Run the dsh memory plugin unit suite
-        run: pnpm vitest run tests/unit/dsh
+      - run: node --test tests/smoke/dsh-memory-http.test.mjs
+
   build:
     needs: test
     runs-on: ubuntu-latest
