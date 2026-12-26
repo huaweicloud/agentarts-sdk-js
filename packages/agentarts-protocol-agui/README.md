@@ -24,3 +24,30 @@ The full producer accepts validated multimodal input and all standard message ro
 Authentication is required; identities are derived from verified credentials, not payload IDs. CORS is exact allowlist only. Disconnect requests cancellation and retains the shared runtime permit until cleanup really finishes. Output, replay, stored data and authentication are bounded. Local persistence supports optional AES-GCM; one OS process per directory, no distributed ownership guarantee.
 
 `createAguiAdapter()` remains the legacy text-only convenience profile. Use createAguiAgent for the full producer. Example: `pnpm --filter agentarts-protocol-example start:full` after building and configuring AGENTARTS_PROTOCOL_TOKEN. See docs/cn/sdk_user_guide/runtime_protocols.md for limits and contracts. Packages are not yet published; cloud gateway and multi-instance deployment are unverified.
+
+## Terminal usage and public errors
+
+With `createAguiAgent`, return an optional `usage: TokenUsage[]` alongside `result` or
+`outcome`. Each entry describes a model call in this run. On interrupt, return
+`{ ...context.interrupt(interrupts, checkpoint), usage }`. Report only new usage on resume.
+The SDK validates the standard AG-UI fields, strips extensions, and limits the usage array to 256 KiB of JSON.
+
+```ts
+import { AguiExecutionError } from '@huaweicloud/agentarts-protocol-agui';
+
+// Inside execute, using counts supplied by the model provider
+const usage = [{ model: 'example', inputTokens: 20, outputTokens: 8, totalTokens: 28 }];
+if (timedOut) {
+  throw new AguiExecutionError({ code: 'PROMPT_TIMEOUT', message: 'Request timed out.', usage });
+}
+return { result: { done: true }, usage };
+```
+
+The code and message above are **public**. Use fixed, reviewed messages and keep upstream
+exceptions, credentials and internal paths private. Codes start with an ASCII letter and
+allow letters, digits, underscores, dots and hyphens (128 characters maximum). Messages
+must be nonblank, with no ASCII control characters (1024 UTF-16 code units maximum).
+Other exceptions produce the generic `EXECUTION_FAILED` response. Stored runs replay their
+terminal event with the original usage and public failure details without rerunning the agent.
+
+When storage is full the agent evicts older runs in the same thread first. If the failure details still exceed the budget, the agent stores a minimal failure and sends the same generic `EXECUTION_FAILED` on the live stream and replay. If storage is unavailable even for that record, the agent logs a warning and replay is not guaranteed.
