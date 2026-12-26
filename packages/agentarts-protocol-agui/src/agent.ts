@@ -9,7 +9,7 @@ import {
   protocolFingerprint, boundedInteger,
   type ProtocolAuthenticator, type ProtocolStorage, type RuntimeProtocol, type ExecutionPrincipal, type ProtocolHost,
 } from '@huaweicloud/agentarts-sdk/sdk/runtime';
-import { textInput } from './input.js';
+import { parseReplayTarget, textInput, type AguiReplayTarget } from './input.js';
 import { executionFailure, terminalUsage } from './terminal.js';
 import { AguiSession } from './session.js';
 import {
@@ -53,6 +53,12 @@ export interface AguiAgentOptions extends ProtocolSessionOptions {
   maxHistoryMessages?: number;
   /** Maximum encoded size of the built-in transcript; 0 keeps every message. Defaults to 2 MiB. */
   maxHistoryBytes?: number;
+  /**
+   * Allow read-only replay of a retained run by `runId` without matching the
+   * original input fingerprint. Intended for debugging; keep disabled in normal
+   * deployments. Authentication and identity/session isolation are unchanged.
+   */
+  replayByRunId?: boolean;
   path?: string;
   namespace?: string;
   maxBodyBytes?: number;
@@ -73,6 +79,7 @@ interface RunRecord {
 }
 interface ThreadRecord { owner?: string; checkpoint?: unknown; interrupts: Interrupt[]; runs: RunRecord[] }
 interface HistoryRecord { messages: Message[] }
+interface FoundRun { threadId: string; run: RunRecord }
 function compact(record: ThreadRecord): ThreadRecord {
   const snapshot = { ...record, runs: [...record.runs] };
   while (snapshot.runs.length > 1 && Buffer.byteLength(JSON.stringify(snapshot)) > 3 * 1024 * 1024) snapshot.runs.shift();
@@ -112,6 +119,21 @@ function historyLimit(value: number | undefined, fallback: number, name: string)
   return value;
 }
 
+function hasMessagesField(value: unknown): boolean {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) && Object.hasOwn(value, 'messages');
+}
+
+/** The same bounded snapshot the strict replay path has always returned. */
+function replayEvents(threadId: string, run: RunRecord): Event[] {
+  return [
+    { type: EventType.RUN_STARTED, threadId, runId: run.id, protocolVersion: '1.0' },
+    { type: EventType.MESSAGES_SNAPSHOT, messages: run.messages },
+    { type: EventType.STATE_SNAPSHOT, snapshot: run.state },
+    run.status === 'failed' ? run.failure ?? executionFailure()
+      : { type: EventType.RUN_FINISHED, threadId, runId: run.id, outcome: run.outcome!, ...(run.usage ? { usage: run.usage } : {}), ...(run.result !== undefined ? { result: run.result } : {}) },
+  ];
+}
+
 /** Full AG-UI producer: official event verification plus persisted, identity-scoped thread checkpoints. */
 export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
   const path = options.path ?? '/ag-ui';
@@ -128,6 +150,9 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
   boundedInteger(options.executionTimeoutMs ?? 120000, 'executionTimeoutMs', 2147483647);
   boundedInteger(options.maxOutputBytes ?? 1024 * 1024, 'maxOutputBytes', 16 * 1024 * 1024);
   if (typeof options.authenticate !== 'function' || typeof options.execute !== 'function') throw new TypeError('authenticate and execute are required');
+  if (options.replayByRunId !== undefined && typeof options.replayByRunId !== 'boolean')
+    throw new TypeError('replayByRunId must be a boolean');
+  const replayByRunId = options.replayByRunId === true;
   const historyPath = `${path}/history`;
   const readHistory = options.readHistory ?? options.history;
   if (readHistory !== undefined && typeof readHistory !== 'function') throw new TypeError('readHistory must be a function');
@@ -146,6 +171,36 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
     query: AguiHistoryRequest): Promise<AguiHistoryPage> {
     const record = await historyStorage.get<HistoryRecord>(historyScopeFor(principal, session), query.threadId);
     return paginateHistory(validateHistoryMessages(record?.messages ?? []), query);
+  }
+  async function findRuns(scope: string, target: AguiReplayTarget): Promise<{ matches: FoundRun[]; thread?: ThreadRecord }> {
+    if (target.threadId !== undefined) {
+      const record = await storage.get<ThreadRecord>(scope, target.threadId);
+      const run = record?.runs?.find(candidate => candidate.id === target.runId);
+      return { matches: run ? [{ threadId: target.threadId, run }] : [], thread: record };
+    }
+    const matches = new Map<string, RunRecord>();
+    for (const record of await storage.list<ThreadRecord>(scope)) {
+      if (!Array.isArray(record.value?.runs)) continue;
+      const run = record.value.runs.find(candidate => candidate.id === target.runId);
+      if (run) matches.set(record.key, run);
+    }
+    return { matches: [...matches.entries()].map(([threadId, run]) => ({ threadId, run })) };
+  }
+  function replayResponse(threadId: string, run: RunRecord, headers: Record<string, string>): StreamingResponse {
+    const replay = replayEvents(threadId, run);
+    return new StreamingResponse((async function* () { for (const event of replay) yield encoder.encodeSSE(event); })(), {
+      headers: { ...headers, 'cache-control': 'no-store' },
+    });
+  }
+  function warnOnFingerprintMismatch(raw: unknown, run: RunRecord, logger: ProtocolHost['logger']): void {
+    if (!hasMessagesField(raw)) return;
+    try {
+      const candidate = textInput(raw, () => {}, true);
+      if (protocolFingerprint(candidate) !== run.fingerprint)
+        logger.warn('AG-UI replayed a run with a mismatched input fingerprint');
+    } catch {
+      // Replay deliberately accepts input that is not a complete AG-UI request.
+    }
   }
   // The built-in transcript is separate from run retention, so deleting old
   // runs for size never truncates the conversation. It is also best-effort:
@@ -207,26 +262,51 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
             headers: { ...cors, 'cache-control': 'no-store' },
           });
         }
-        const input = textInput(await request.json(options.maxBodyBytes, options.bodyTimeoutMs), message => host.logger.warn(message), true);
-        requireIdentifier(input.threadId, 'threadId'); requireIdentifier(input.runId, 'runId');
         const scope = scopeFor(principal, sessionScope);
+        const raw = await request.json(options.maxBodyBytes, options.bodyTimeoutMs);
+        // A replay lookup runs before the strict input validation so a client can
+        // query a retained run without resending the original request.
+        let knownThread: ThreadRecord | undefined;
+        let knownThreadId: string | undefined;
+        if (replayByRunId) {
+          const target = parseReplayTarget(raw);
+          if (target) {
+            const found = await findRuns(scope, target);
+            knownThread = found.thread;
+            knownThreadId = target.threadId;
+            if (found.matches.length > 1) {
+              return new JsonResponse({
+                statusCode: 409,
+                content: { error: 'AMBIGUOUS_RUN', threadIds: found.matches.map(match => match.threadId).sort() },
+                headers: { ...cors, 'cache-control': 'no-store' },
+              });
+            }
+            const match = found.matches[0];
+            if (match) {
+              if (match.run.status === 'running')
+                throw new ProtocolHttpError(409, 'RUN_INTERRUPTED', 'Interrupted execution requires a new run id');
+              warnOnFingerprintMismatch(raw, match.run, host.logger);
+              return replayResponse(match.threadId, match.run, cors);
+            }
+            if (!hasMessagesField(raw)) throw new ProtocolHttpError(404, 'RUN_NOT_FOUND', 'Run not found');
+          }
+        }
+        const input = textInput(raw, message => host.logger.warn(message), true);
+        requireIdentifier(input.threadId, 'threadId'); requireIdentifier(input.runId, 'runId');
         const key = input.threadId;
         const local = `${scope}:${key}`;
         if (live.has(local)) throw new ProtocolHttpError(409, 'RUN_ALREADY_ACTIVE', 'Thread already has an active run');
         const fingerprint = protocolFingerprint(input);
-        const previous = await storage.get<ThreadRecord>(scope, key);
-        const old = previous?.runs.find(run => run.id === input.runId);
+        // Reuse the record read by the lookup instead of reading it twice.
+        const previous = knownThreadId === key ? knownThread : await storage.get<ThreadRecord>(scope, key);
+        const old = previous?.runs?.find(run => run.id === input.runId);
         if (old) {
-          if (old.fingerprint !== fingerprint) throw new ProtocolHttpError(409, 'RUN_CONFLICT', 'Run id already used with different input');
+          if (old.fingerprint !== fingerprint) {
+            if (!replayByRunId) throw new ProtocolHttpError(409, 'RUN_CONFLICT', 'Run id already used with different input');
+            host.logger.warn('AG-UI replayed a run with a mismatched input fingerprint');
+          }
           if (old.status === 'running') throw new ProtocolHttpError(409, 'RUN_INTERRUPTED', 'Interrupted execution requires a new run id');
-          const replay: Event[] = [
-            { type: EventType.RUN_STARTED, threadId: input.threadId, runId: input.runId, protocolVersion: '1.0' },
-            { type: EventType.MESSAGES_SNAPSHOT, messages: old.messages },
-            { type: EventType.STATE_SNAPSHOT, snapshot: old.state },
-            old.status === 'failed' ? old.failure ?? executionFailure()
-              : { type: EventType.RUN_FINISHED, threadId: input.threadId, runId: input.runId, outcome: old.outcome!, ...(old.usage ? { usage: old.usage } : {}), ...(old.result !== undefined ? { result: old.result } : {}) },
-          ];
-          return new StreamingResponse((async function* () { for (const event of replay) yield encoder.encodeSSE(event); })(), { headers: cors });
+          return replayResponse(input.threadId, old, cors);
         }
         const openInterrupts = previous?.interrupts ?? [];
         const supplied = new Map(input.resume?.map(entry => [entry.interruptId, entry]) ?? []);

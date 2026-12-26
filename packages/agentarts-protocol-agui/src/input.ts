@@ -1,6 +1,6 @@
 import * as schemas from '@ag-ui/core/schemas';
 import type { RunAgentInput } from '@ag-ui/core';
-import { ProtocolHttpError } from '@huaweicloud/agentarts-sdk/sdk/runtime';
+import { ProtocolHttpError, requireIdentifier } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 
 type ObjectSchema = { shape: Record<string, unknown> };
 const object = (value: unknown): value is Record<string, unknown> =>
@@ -26,6 +26,31 @@ const sources: Record<string, ObjectSchema> = {
   url: schemas.UrlSourceSchema,
   file: schemas.FileSourceSchema,
 };
+
+/** Identifiers needed to find a stored run without validating a full AG-UI input. */
+export interface AguiReplayTarget {
+  readonly runId: string;
+  readonly threadId?: string;
+}
+
+/**
+ * Extract a replay target from a raw request body. This deliberately does not
+ * require `messages`, so a client can look up a run by `runId` alone. Values are
+ * never used for authentication or scope selection.
+ */
+export function parseReplayTarget(raw: unknown): AguiReplayTarget | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  if (typeof value.runId !== 'string') return undefined;
+  try {
+    const runId = requireIdentifier(value.runId, 'runId');
+    if (value.threadId === undefined) return { runId };
+    if (typeof value.threadId !== 'string') return undefined;
+    return { runId, threadId: requireIdentifier(value.threadId, 'threadId') };
+  } catch {
+    return undefined;
+  }
+}
 
 /** Protocol objects are closed; metadata, state, tool parameters and forwardedProps are open. */
 export function textInput(raw: unknown, onWarning: (message: string) => void, rich = false): RunAgentInput {
