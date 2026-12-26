@@ -11,6 +11,7 @@ import {
   type SessionIdentity,
 } from '../shared/message-parts.js';
 import { SessionIdentities, type MemoryIdentity } from '../shared/identity.js';
+import { MemoryToolOrigin } from '../memory/tool-origin.js';
 import { SessionStoreError } from '../shared/session-store-error.js';
 import type { DecodedEvent, DshCodec, DshEvent } from './message-codec.js';
 
@@ -45,6 +46,12 @@ export interface JournalOptions {
    * standalone-DSH behavior.
    */
   identity?: SessionIdentities;
+  /**
+   * Origin index of the plugin's memory tools (RFC 0004). Present only when
+   * the instance actually registered them; the append path then classifies
+   * tool events at enqueue time and forces `skip_extract=true` on their rows.
+   */
+  toolOrigin?: MemoryToolOrigin;
 }
 
 export type DshEventBody = DshEvent['payload'];
@@ -147,6 +154,12 @@ export class SessionJournal {
    * codec's constant identity (static / direct construction).
    */
   identities?: SessionIdentities;
+  /**
+   * Origin index of the plugin's registered memory tools (RFC 0004); absent
+   * when they are not registered — every tool row then keeps its ordinary
+   * extraction eligibility.
+   */
+  toolOrigin?: MemoryToolOrigin;
 
   // The store supplies Session and Messages operations. The codec supplies the
   // harness format and the native record mapping. `extractEnabled` is this
@@ -161,6 +174,7 @@ export class SessionJournal {
       extractTypes,
       appendDebounceMs = APPEND_DEBOUNCE_MS,
       identity,
+      toolOrigin,
     }: JournalOptions = {},
   ) {
     this.storageNamespace = store.storageNamespace;
@@ -173,6 +187,7 @@ export class SessionJournal {
         ? appendDebounceMs
         : APPEND_DEBOUNCE_MS;
     this.identities = identity;
+    this.toolOrigin = toolOrigin;
   }
 
   /** Whether this instance lets ordinary appends drop skip_extract. */
@@ -485,6 +500,54 @@ export class SessionJournal {
       return this.#codec.decodeMessage(messageRow);
     });
     return { events };
+  }
+
+  /** Bounded look-back window of the tool-call origin lookup (RFC 0004). */
+  static readonly ORIGIN_LOOKUP_ROWS = 200;
+
+  /**
+   * Resolve one result's call origin from the bounded committed tail (RFC
+   * 0004): after a restart the in-memory association is gone, so the last
+   * committed calls are scanned once — learning every callId seen — and the
+   * verdict is cached in the origin table. Rows that cannot be decoded never
+   * settle a verdict; an exhausted window reports `unknown`, which the caller
+   * treats as skip-extraction.
+   */
+  async lookupToolCall(
+    id: string,
+    callId: string,
+    window: number = SessionJournal.ORIGIN_LOOKUP_ROWS,
+  ): Promise<'memory' | 'foreign' | 'unknown'> {
+    const origin = this.toolOrigin;
+    if (!origin) return 'foreign';
+    try {
+      const { total } = await this.listMessages(id, 0, 1);
+      const start = Math.max(0, total - window);
+      for (let offset = start; offset < total; offset += MESSAGE_LIMIT) {
+        const page = await this.listMessages(id, offset, Math.min(MESSAGE_LIMIT, total - offset));
+        for (const row of page.items as any[]) {
+          let event: DecodedJournalEvent;
+          try {
+            event = this.readReceipt({ count: 1, messages: [row] }, row.seq - 1, 1).events[0]!;
+          } catch {
+            continue;
+          }
+          if (event.type !== 'tool/call') continue;
+          const { name, callId: rowCallId } = event.payload.data as {
+            name?: unknown;
+            callId?: unknown;
+          };
+          if (typeof rowCallId === 'string' && typeof name === 'string') {
+            const isMemory = origin.names.has(name);
+            origin.learn(id, rowCallId, isMemory);
+            if (rowCallId === callId) return isMemory ? 'memory' : 'foreign';
+          }
+        }
+      }
+    } catch {
+      return 'unknown';
+    }
+    return 'unknown';
   }
 
   async listMessages(
@@ -1159,6 +1222,8 @@ class AppendQueue {
         if (this.identity?.actorId) {
           this.#journal.identities?.unbindWriter(this.id, this.identity as MemoryIdentity);
         }
+        // RFC 0004: the session's call-association table dies with its writer.
+        this.#journal.toolOrigin?.releaseSession(this.id);
       });
     return this.closing;
   }

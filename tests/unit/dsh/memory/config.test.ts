@@ -33,6 +33,7 @@ test('resolveConfig fills every default', () => {
       tokenBudget: 600,
       cacheMs: 60000,
       minQueryChars: 8,
+      preferenceTokenBudget: 150,
     },
   );
   assert.equal(config.tools.enabled, true);

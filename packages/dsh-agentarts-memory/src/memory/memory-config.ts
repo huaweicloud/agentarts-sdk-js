@@ -10,6 +10,8 @@ export interface RecallConfig {
   tokenBudget: number;
   cacheMs: number;
   minQueryChars: number;
+  /** Tokens reserved for standing preferences (RFC 0005); 0 disables the load. */
+  preferenceTokenBudget: number;
 }
 
 /** Tools switch. */
@@ -74,6 +76,7 @@ export interface RawMemoryConfig {
     tokenBudget?: number;
     cacheMs?: number;
     minQueryChars?: number;
+    preferenceTokenBudget?: number;
   };
   tools?: { enabled?: boolean };
 }
@@ -155,6 +158,10 @@ export function resolveConfig(
       tokenBudget: Math.round(asNumber(recall.tokenBudget, 600, { min: 50, max: 8000 })),
       cacheMs: asNumber(recall.cacheMs, 60000, { min: 0, max: 3600000 }),
       minQueryChars: Math.round(asNumber(recall.minQueryChars, 8, { min: 0, max: 2000 })),
+      // First-experiment preference budget of RFC 0005; counts into the recall budget.
+      preferenceTokenBudget: Math.round(
+        asNumber(recall.preferenceTokenBudget, 150, { min: 0, max: 8000 }),
+      ),
     },
     tools: {
       enabled: asBool(tools.enabled, true),

@@ -27,7 +27,11 @@ export interface MemoryHit {
 
 /** Options accepted by {@link buildSearchBody}. */
 export interface SearchBodyOptions {
-  query: string;
+  /**
+   * Semantic query, 1–2,000 characters on the wire. Omitted for condition-only
+   * searches (the preference read): `undefined` and `''` never reach the body.
+   */
+  query?: string;
   topK?: number;
   minScore?: number;
   strategyType?: string;
@@ -40,11 +44,17 @@ export interface SearchBodyOptions {
  * Build the search request body. Field names and the always-present
  * `only_actived` / `rerank` pair mirror the SDK's `MemorySearchFilter`.
  *
+ * `only_actived` is fixed to `true` (RFC 0002): every caller — auto recall,
+ * the search tool, the preference read — asks for active memories only, so a
+ * preference the user has already corrected stops influencing answers. The
+ * filter is never dropped to widen a rejected request.
+ *
  * @param options - search parameters
  * @returns the request body
  */
 export function buildSearchBody(options: SearchBodyOptions): Record<string, unknown> {
-  const body: Record<string, unknown> = { query: options.query };
+  const body: Record<string, unknown> = {};
+  if (options.query !== undefined && options.query !== '') body.query = options.query;
   if (options.strategyType !== undefined && options.strategyType !== '')
     body.strategy_type = options.strategyType;
   if (options.actorId !== undefined && options.actorId !== '') body.actor_id = options.actorId;
@@ -52,7 +62,7 @@ export function buildSearchBody(options: SearchBodyOptions): Record<string, unkn
     body.assistant_id = options.assistantId;
   if (options.topK !== undefined) body.top_k = options.topK;
   if (options.minScore !== undefined) body.min_score = options.minScore;
-  body.only_actived = false;
+  body.only_actived = true;
   // Operator-controlled via AGENTARTS_MEMORY_RERANK; the backend default is on.
   body.rerank = options.rerank === undefined ? true : options.rerank;
   return body;
@@ -105,10 +115,22 @@ export function normalizeHit(raw: unknown): MemoryHit {
   return {
     id: typeof record.id === 'string' ? record.id.trim() : '',
     ...(version && { version }),
-    content: content.replace(/\s+/g, ' ').trim(),
+    // Interior whitespace — including newlines — is preserved: RFC 0001 dedups
+    // multi-line bodies by position, not by line prefix. Only the ends trim.
+    content: content.trim(),
     score,
     strategyType: typeof strategy === 'string' ? strategy.replace(/\s+/g, ' ').trim() : '',
   };
+}
+
+/**
+ * The identity of an ID-less hit: its whitespace-collapsed text. Formatting
+ * differences (line breaks, runs of spaces) must not turn one memory into two.
+ *
+ * @param content - the memory text
+ */
+export function normalizedContent(content: string): string {
+  return content.replace(/\s+/g, ' ').trim();
 }
 
 /**

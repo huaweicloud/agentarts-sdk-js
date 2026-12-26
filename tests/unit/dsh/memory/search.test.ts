@@ -31,7 +31,7 @@ const clientFor = (url: string, space = 'space-1') =>
     new CredentialProvider({ authType: 'API_KEY', apiKey: 'stub-key' }),
   );
 
-test('buildSearchBody matches the SDK filter shape', () => {
+test('buildSearchBody matches the SDK filter shape with active-only filtering', () => {
   const body = buildSearchBody({
     query: 'q',
     topK: 3,
@@ -47,9 +47,29 @@ test('buildSearchBody matches the SDK filter shape', () => {
     assistant_id: 'dsh',
     top_k: 3,
     min_score: 0.3,
-    only_actived: false,
+    only_actived: true,
     rerank: true,
   });
+});
+
+test('buildSearchBody omits the query for condition-only searches (RFC 0005)', () => {
+  const body = buildSearchBody({
+    topK: 10,
+    strategyType: 'user_preference',
+    actorId: 'u',
+    rerank: false,
+  });
+  assert.ok(!('query' in body));
+  assert.ok(!('min_score' in body));
+  assert.deepEqual(body, {
+    strategy_type: 'user_preference',
+    actor_id: 'u',
+    top_k: 10,
+    only_actived: true,
+    rerank: false,
+  });
+  // An empty string is never sent as a query either.
+  assert.ok(!('query' in buildSearchBody({ query: '' })));
 });
 
 test('buildSearchBody omits empty optional fields', () => {

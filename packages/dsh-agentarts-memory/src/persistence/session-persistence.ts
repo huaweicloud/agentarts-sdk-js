@@ -282,6 +282,13 @@ class DshSessionHandle implements SessionHandle {
   closed = false;
   retiring?: Promise<void>;
   lastCount: number;
+  /**
+   * The classify-and-enqueue chain of in-flight appends that needed an origin
+   * lookup (RFC 0004): `undefined` when idle — the common path classifies
+   * synchronously and never touches it. Durability and reads wait for the
+   * chain before flushing the queue.
+   */
+  serializing?: Promise<void>;
 
   constructor(
     journal: SessionJournal,
@@ -322,8 +329,9 @@ class DshSessionHandle implements SessionHandle {
     ) {
       throw new RangeError('Invalid read range');
     }
-    // Cancelling a read must not cancel writes already accepted by the queue.
-    await this.writer?.flush();
+    // Cancelling a read must not cancel writes already accepted by the queue,
+    // and must first let any in-flight classification finish enqueueing.
+    await this.#drain();
     options.signal?.throwIfAborted();
     const head = await this.journal.head(this.id, options.signal);
     harnessMetadata(head);
@@ -354,6 +362,63 @@ class DshSessionHandle implements SessionHandle {
     return this.#append([event], {}, true, allowExtraction);
   }
 
+  /**
+   * Classify one batch's records for extraction (RFC 0004) and group them
+   * into contiguous runs of equal eligibility. Memory-tool calls and results —
+   * identified by exact registered name, plugin marker or call association —
+   * are never extractable; an unverifiable origin keeps the row but skips
+   * extraction. The classification itself is synchronous; only unknown
+   * origins await the journal's bounded committed-range lookup.
+   */
+  #classify(batch: SessionEvent[]): string[] {
+    const origin = this.journal.toolOrigin;
+    if (!origin) return batch.map(() => 'foreign');
+    return batch.map((event) =>
+      origin.classify(this.id, {
+        type: event.type,
+        payload: event as unknown as { type: string; data?: Record<string, unknown> },
+      }),
+    );
+  }
+
+  /** Group verdicts into contiguous runs of equal extraction eligibility. */
+  #runsOf(
+    batch: SessionEvent[],
+    verdicts: string[],
+  ): Array<{ start: number; count: number; extractable: boolean }> {
+    const runs: Array<{ start: number; count: number; extractable: boolean }> = [];
+    for (let start = 0; start < verdicts.length;) {
+      let end = start;
+      while (end < verdicts.length && verdicts[end] === verdicts[start]) end++;
+      runs.push({ start, count: end - start, extractable: verdicts[start] === 'foreign' });
+      start = end;
+    }
+    return runs;
+  }
+
+  /** Queue the runs at their own positions; the queue re-merges contiguous ones. */
+  #enqueueRuns(
+    batch: SessionEvent[],
+    runs: Array<{ start: number; count: number; extractable: boolean }>,
+    options: { signal?: AbortSignal },
+    allowExtraction: boolean,
+  ): Promise<void> {
+    const pendings: Promise<void>[] = [];
+    for (const run of runs) {
+      const runEvents = batch.slice(run.start, run.start + run.count);
+      pendings.push(
+        this.writer.append(
+          records(runEvents),
+          runEvents[0]!.seq,
+          undefined,
+          options.signal,
+          allowExtraction && run.extractable,
+        ),
+      );
+    }
+    return pendings.length === 1 ? pendings[0]! : Promise.all(pendings).then(() => {});
+  }
+
   async #append(
     events: readonly SessionEvent[],
     options: { signal?: AbortSignal },
@@ -363,32 +428,61 @@ class DshSessionHandle implements SessionHandle {
     this.check('append', true);
     options.signal?.throwIfAborted();
     let batch: SessionEvent[];
-    let pending: Promise<void> | undefined;
     try {
       batch = validateStoredEvents(this.header, [...materializeAppendBatch(events)]);
       if (!batch.length) return;
       assertContiguous(this.id, batch, batch[0].seq);
-      if (!this.deferredSeed)
-        pending = this.writer.append(
-          records(batch),
-          batch[0].seq,
-          undefined,
-          options.signal,
-          allowExtraction,
-        );
     } catch (error) {
       // Record synchronous listener failures before a same-turn flush can run.
       if (live) this.writer.fail(error);
       throw persistenceError(this.id, error);
     }
-    if (pending) {
+    if (this.deferredSeed) return this.#appendSeed(batch, options);
+    let pending: Promise<void>;
+    // Fast path: a fully synchronous classification keeps the enqueue inside
+    // the caller's tick, so same-tick events still coalesce into one request.
+    // Only an unknown origin (or a busy chain) takes the serialized slow path,
+    // where a bounded lookup may await before the enqueue.
+    const verdicts = this.#classify(batch);
+    if (this.serializing === undefined && !verdicts.includes('unknown')) {
       try {
-        await pending;
+        pending = this.#enqueueRuns(batch, this.#runsOf(batch, verdicts), options, allowExtraction);
       } catch (error) {
+        if (live) this.writer.fail(error);
         throw persistenceError(this.id, error);
       }
-      return;
+    } else {
+      const previous = this.serializing;
+      let release!: () => void;
+      this.serializing = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await previous;
+      try {
+        for (const [index, verdict] of verdicts.entries()) {
+          if (verdict !== 'unknown') continue;
+          const callId = (batch[index]!.data as { message?: { toolCallId?: unknown } })?.message
+            ?.toolCallId;
+          if (typeof callId === 'string') {
+            verdicts[index] = await this.journal.lookupToolCall(this.id, callId);
+          }
+        }
+        pending = this.#enqueueRuns(batch, this.#runsOf(batch, verdicts), options, allowExtraction);
+      } catch (error) {
+        if (live) this.writer.fail(error);
+        throw persistenceError(this.id, error);
+      } finally {
+        release();
+      }
     }
+    try {
+      await pending;
+    } catch (error) {
+      throw persistenceError(this.id, error);
+    }
+  }
+
+  async #appendSeed(batch: SessionEvent[], options: { signal?: AbortSignal }): Promise<void> {
     const marker = batch[this.inheritedEventCount];
     if (
       batch[0].seq !== 0 ||
@@ -416,12 +510,17 @@ class DshSessionHandle implements SessionHandle {
     this.check('flush', true);
     options.signal?.throwIfAborted();
     try {
-      await this.writer.flush();
+      await this.#drain();
     } catch (error) {
       throw persistenceError(this.id, error);
     }
   }
 
+  /** Drain the classify-and-enqueue chain, then the queue itself. */
+  async #drain(): Promise<void> {
+    await this.serializing;
+    await this.writer?.flush();
+  }
   waitForDurability(): Promise<void> {
     return this.retiring ?? this.flush();
   }
@@ -442,6 +541,9 @@ class DshSessionHandle implements SessionHandle {
   async finalize(failure?: unknown): Promise<void> {
     try {
       try {
+        // Let an in-flight classification finish enqueueing before the close
+        // flush: its events were accepted by this handle.
+        await this.serializing;
         await this.writer?.close();
       } catch (error) {
         failure ??= error;

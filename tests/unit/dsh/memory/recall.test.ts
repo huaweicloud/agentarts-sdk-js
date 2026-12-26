@@ -1,11 +1,14 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
 
+import type { MemoryHit } from '../../../../packages/dsh-agentarts-memory/src/memory/search-shape.js';
 import {
   CHARS_PER_TOKEN,
   createRecallMessage,
   extractQuery,
+  renderPreferenceBlock,
   renderRecallBlock,
+  selectPreferences,
 } from '../../../../packages/dsh-agentarts-memory/src/memory/recall.js';
 
 const LIMITS = { tokenBudget: 600, minScore: 0.35 };
@@ -20,7 +23,8 @@ test('extractQuery joins text blocks and ignores non-text blocks', () => {
     },
     { content: [{ type: 'text', text: 'second   part' }] },
   ];
-  assert.equal(extractQuery(messages), '第一段 second part');
+  // Raw joining preserves line structure; composeQuery does the cleaning.
+  assert.equal(extractQuery(messages), '第一段\nsecond   part');
 });
 
 test('extractQuery tolerates a bare string and junk input', () => {
@@ -50,14 +54,16 @@ test('renderRecallBlock drops hits under minScore and orders by score', () => {
 });
 
 test('renderRecallBlock returns empty text when nothing qualifies', () => {
-  assert.deepEqual(renderRecallBlock([], LIMITS), { block: '', included: [] });
+  assert.deepEqual(renderRecallBlock([], LIMITS), { block: '', included: [], refs: [] });
   assert.deepEqual(renderRecallBlock([{ content: 'x', score: 0.01 }], LIMITS), {
     block: '',
     included: [],
+    refs: [],
   });
   assert.deepEqual(renderRecallBlock([{ content: '', score: 0.9 }], LIMITS), {
     block: '',
     included: [],
+    refs: [],
   });
 });
 
@@ -74,6 +80,24 @@ test('renderRecallBlock respects the token budget', () => {
   // Only the emitted hits may be marked as injected; the rest stay eligible.
   assert.equal(included.length, kept);
   assert.ok(included.every((hit) => block.includes(hit.content)));
+});
+
+test('renderRecallBlock returns positioned refs matching the emitted text (RFC 0001)', () => {
+  const hits = [
+    { content: 'multi\nline fact', score: 0.9, strategyType: 'semantic' },
+    { content: 'second', score: 0.8, strategyType: 'episodic' },
+  ];
+  const { block, included, refs } = renderRecallBlock(hits, LIMITS);
+  assert.equal(included.length, 2);
+  assert.equal(refs.length, 2);
+  const text = block;
+  for (const ref of refs) {
+    assert.equal(ref.block, 0);
+    assert.ok(ref.start >= 0 && ref.end <= text.length && ref.start < ref.end);
+    assert.ok(text.slice(ref.start, ref.end).startsWith('- ['));
+  }
+  assert.ok(text.slice(refs[0]!.start, refs[0]!.end).includes('multi\nline fact'));
+  assert.equal(refs[0]!.end + 1, refs[1]!.start, 'fragments are contiguous lines');
 });
 
 test('createRecallMessage builds a frozen, identified user message', () => {
@@ -145,4 +169,74 @@ test('the search-tool hint is omitted when the tool is not registered', () => {
     { tokenBudget: 600, minScore: 0.35 },
   );
   assert.match(unspecified.block, /huawei_memory_search/);
+});
+
+test('selectPreferences orders by trusted time, drops conflicting no-time leftovers', () => {
+  const pref = (content: string, extra: Partial<MemoryHit> = {}) => ({
+    content,
+    score: 0,
+    strategyType: 'user_preference',
+    ...extra,
+  });
+  const selected = selectPreferences([
+    pref('回复用中文', { id: 'a', version: '2026-12-01T00:00:00.000000000Z' }),
+    pref('回复用英文', { id: 'b', version: '2026-12-02T00:00:00.000000000Z' }),
+    pref('输出用 Markdown'),
+    pref('输出用 markdown'),
+    pref('无关偏好', { id: 'c' }),
+  ]);
+  // Trusted times win in newest-first order; the untrusted near-duplicates are
+  // both dropped as contradictory; the unrelated one survives.
+  assert.deepEqual(
+    selected.map((hit) => hit.content),
+    ['回复用英文', '无关偏好'],
+  );
+});
+
+test('selectPreferences dedupes by id and ignores non-preference strategies', () => {
+  const selected = selectPreferences([
+    { content: 'a', score: 0, strategyType: 'semantic', id: 'x' },
+    {
+      content: 'newer',
+      score: 0,
+      strategyType: 'user_preference',
+      id: 'x',
+      version: '2026-12-02T00:00:00.000000000Z',
+    },
+    {
+      content: 'older',
+      score: 0,
+      strategyType: '',
+      id: 'x',
+      version: '2026-12-01T00:00:00.000000000Z',
+    },
+  ]);
+  assert.deepEqual(
+    selected.map((hit) => hit.content),
+    ['newer'],
+  );
+});
+
+test('renderPreferenceBlock omits score prefixes and fits the token budget', () => {
+  const verbs = ['检查', '记录', '复用', '跳过', '整理', '标注', '拆分', '合并', '缓存', '核对'];
+  const objects = ['构建脚本', '测试输出', '依赖清单', '错误日志', '会话记录', '工具结果'];
+  const tails = [
+    '并在完成后复查一次。',
+    '失败时保留现场再排查。',
+    '涉及删除操作必须先确认。',
+    '结果以简短清单汇报。',
+    '不要展开无关背景。',
+  ];
+  const many = Array.from({ length: 40 }, (_, i) => ({
+    content: `${verbs[i % 10]}${objects[i % 6]}时${tails[i % 5]}`,
+    score: 0.9,
+    strategyType: 'user_preference',
+    id: `p${i}`,
+  }));
+  const { block, included, refs } = renderPreferenceBlock(many, { tokenBudget: 150 });
+  assert.ok(block.length <= 150 * CHARS_PER_TOKEN, `block ${block.length} chars exceeds budget`);
+  assert.match(block.split('\n')[1]!, /- \(user_preference\)/);
+  assert.doesNotMatch(block, /\[0\.90\]/);
+  assert.ok(included.length > 1 && included.length < many.length, 'expected truncation');
+  assert.equal(included.length, refs.length);
 });

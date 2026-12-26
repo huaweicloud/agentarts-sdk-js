@@ -149,7 +149,13 @@ test('recall injects a memory returned by the stub data plane', async () => {
     await apply(
       ctx,
       configured(stub.url, {
-        recall: { mode: 'auto', minQueryChars: 1, minScore: 0.3, topK: 3 },
+        recall: {
+          mode: 'auto',
+          minQueryChars: 1,
+          minScore: 0.3,
+          topK: 3,
+          preferenceTokenBudget: 0,
+        },
         tools: { enabled: true },
       }),
     );
@@ -245,6 +251,7 @@ test('a hit dropped by the token budget is still eligible in a later turn', asyn
           minScore: 0,
           tokenBudget: 600,
           cacheMs: 0,
+          preferenceTokenBudget: 0,
         },
         tools: { enabled: false },
       }),
@@ -306,7 +313,7 @@ test('recall degrades to next() when the data plane errors', async () => {
     await apply(
       ctx,
       configured(stub.url, {
-        recall: { mode: 'auto', minQueryChars: 1 },
+        recall: { mode: 'auto', minQueryChars: 1, preferenceTokenBudget: 0 },
         tools: { enabled: false },
       }),
     );
@@ -337,7 +344,7 @@ test('recall short-circuits a query below minQueryChars without calling the clou
     await apply(
       ctx,
       configured(stub.url, {
-        recall: { mode: 'auto', minQueryChars: 50 },
+        recall: { mode: 'auto', minQueryChars: 50, preferenceTokenBudget: 0 },
         tools: { enabled: false },
       }),
     );
@@ -465,7 +472,7 @@ test('one static identity owns the session, messages, search and recall', async 
     spaceId: 'space-1',
     actorId: 'A',
     assistantId: 'AA',
-    memory: { recall: { mode: 'auto' } },
+    memory: { recall: { mode: 'auto', preferenceTokenBudget: 0 } },
   });
   await apply(ctx, row as DshConfig);
   const session = { id: 'session-42' };
@@ -511,7 +518,7 @@ test('a provider identity serves the session, search and recall, and refuses whe
       spaceId: 'space-1',
       actorId: 'A',
       identity: { mode: 'provider' },
-      memory: { recall: { mode: 'auto', minQueryChars: 1 } },
+      memory: { recall: { mode: 'auto', minQueryChars: 1, preferenceTokenBudget: 0 } },
     }) as DshConfig,
   );
   const session = { id: 'session-42' };
@@ -581,7 +588,9 @@ test('auto and native search share only visible versions across cache hits, tool
   });
   t.onTestFinished(stub.close);
   const { ctx, log } = makeCtx();
-  const config = configured(stub.url, { recall: { mode: 'auto', minQueryChars: 1 } });
+  const config = configured(stub.url, {
+    recall: { mode: 'auto', minQueryChars: 1, preferenceTokenBudget: 0 },
+  });
   await apply(ctx, config);
   const state = makeSession();
   const agent = { session: state.session };
@@ -663,20 +672,201 @@ test('auto and native search share only visible versions across cache hits, tool
   });
   assert.equal((await search('newer')).already_in_context, 1);
   assert.equal((await recall('initial')).messages.length, 1);
-  // Keep the original metadata while dropping the first result line.
+  // Keep the original metadata while truncating the last result fragment: the
+  // first fragment still verifies by position, the truncated one is freed
+  // (RFC 0001 — a truncated tail may be recalled again).
   state.append(
     'tool/result',
     {
       ...result,
       message: {
         ...result.message,
-        content: [{ type: 'text', text: content[0].text.split('\n').at(-1) }],
+        content: [
+          {
+            type: 'text',
+            text: (() => {
+              const lines = content[0].text.split('\n');
+              lines[lines.length - 1] = lines[lines.length - 1]!.slice(0, 8);
+              return lines.join('\n');
+            })(),
+          },
+        ],
       },
     },
     [1],
   );
   const after = (await recall('all')).messages[0].content[0].text;
-  assert.match(after, /fact b/);
-  assert.doesNotMatch(after, /fact [ac]/);
+  assert.match(after, /fact c/);
+  assert.doesNotMatch(after, /fact b/);
   assert.equal(stub.requests.filter((r) => r.body.query === 'initial').length, 1);
+});
+
+test('preferences load once per session before the task lane and recheck after removal (RFC 0005)', async (t) => {
+  const stub = await startStub({
+    responseFor(_url, body) {
+      if (body?.strategy_type === 'user_preference')
+        return {
+          records: [
+            {
+              record: { id: 'p1', content: '回复用中文', strategy_type: 'user_preference' },
+              score: 0,
+            },
+          ],
+        };
+      return { records: [{ record: { ...RECORD, id: 't1' }, score: 0.91 }] };
+    },
+  });
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx();
+  await apply(
+    ctx,
+    configured(stub.url, {
+      recall: { mode: 'auto', minQueryChars: 8, preferenceTokenBudget: 150 },
+    }),
+  );
+  const hook = log.listeners[0].handler;
+  const { session, append } = makeSession();
+  const agent = { session };
+  const next = async () => ({ kind: 'enter', messages: [userMessage('帮我构建这个插件')] });
+
+  const first = await hook({ step: 1, agent }, next);
+  assert.equal(first.messages.length, 2);
+  const injected = first.messages[0];
+  assert.match(injected.content[0].text, /回复用中文/);
+  assert.match(injected.content[0].text, /AgentArts memory/);
+  const prefRequests = stub.requests.filter((r) => r.body.strategy_type === 'user_preference');
+  assert.equal(prefRequests.length, 1);
+  assert.equal(prefRequests[0]!.body.query, undefined);
+  assert.equal(prefRequests[0]!.body.top_k, 10);
+  assert.equal(prefRequests[0]!.body.rerank, false);
+  // The task lane ran in parallel and both only return active memories.
+  assert.equal(
+    stub.requests.every((r) => r.body.only_actived === true),
+    true,
+  );
+
+  append('user/message', injected);
+  const second = await hook({ step: 1, agent }, next);
+  assert.equal(
+    stub.requests.filter((r) => r.body.strategy_type === 'user_preference').length,
+    1,
+    'visible preferences are not reloaded',
+  );
+  // Turn 1's injected message is still visible, so this turn injects nothing:
+  // both the preferences and the task hit remain deduplicated (RFC 0001).
+  assert.equal(second.messages.length, 1);
+
+  // Compaction removes the preference message: the next input rechecks and
+  // re-injects. Within the search cache's TTL the reload is served from the
+  // cache (RFC 0002 consistency boundary), so no second wire request is owed.
+  append(
+    'user/message',
+    { ...injected, content: [{ type: 'text', text: '[AgentArts memory]' }] },
+    [0],
+  );
+  const third = await hook({ step: 1, agent }, next);
+  assert.equal(third.messages.length, 2, 'removed preferences are re-injected');
+  assert.match(third.messages[0].content[0].text, /回复用中文/);
+});
+
+test('a preference failure never blocks the task lane (RFC 0005)', async (t) => {
+  const stub = await startStub({
+    responseFor(_url, body) {
+      if (body?.strategy_type === 'user_preference') return { records: [] };
+      return { records: [{ record: { ...RECORD, id: 't1' }, score: 0.91 }] };
+    },
+  });
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx();
+  await apply(
+    ctx,
+    configured(stub.url, {
+      recall: { mode: 'auto', minQueryChars: 1, preferenceTokenBudget: 150 },
+    }),
+  );
+  const hook = log.listeners[0].handler;
+  const decision = await hook({ step: 1, agent: {} }, async () => ({
+    kind: 'enter',
+    messages: [userMessage('帮我构建这个插件')],
+  }));
+  assert.equal(decision.messages.length, 2);
+  assert.doesNotMatch(decision.messages[0].content[0].text, /Standing user preferences/);
+  assert.match(decision.messages[0].content[0].text, /TypeScript/);
+});
+
+test('a short follow-up inherits the last visible task; a fresh session skips the search (RFC 0003)', async (t) => {
+  const stub = await startStub();
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx();
+  await apply(
+    ctx,
+    configured(stub.url, {
+      recall: { mode: 'auto', minQueryChars: 8, preferenceTokenBudget: 0 },
+    }),
+  );
+  const hook = log.listeners[0].handler;
+  const { session, append } = makeSession();
+  const agent = { session };
+
+  // A fresh session with only a short "继续": no task search at all.
+  await hook({ step: 1, agent }, async () => ({ kind: 'enter', messages: [userMessage('继续')] }));
+  assert.equal(stub.requests.length, 0);
+
+  // A committed prior task makes the short follow-up inherit its query.
+  append('user/message', {
+    id: 'u0',
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: '修复 SDK 的构建问题' }],
+  });
+  const decision = await hook({ step: 1, agent }, async () => ({
+    kind: 'enter',
+    messages: [userMessage('还是不行')],
+  }));
+  assert.equal(stub.requests.length, 1);
+  assert.equal(stub.requests[0]!.body.query, '修复 SDK 的构建问题');
+  assert.equal(decision.messages.length, 2);
+});
+
+test('the recall cache preserves case and dedupes identical composed queries (RFC 0002/0003)', async (t) => {
+  const stub = await startStub();
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx();
+  await apply(
+    ctx,
+    configured(stub.url, { recall: { mode: 'auto', minQueryChars: 1, preferenceTokenBudget: 0 } }),
+  );
+  const hook = log.listeners[0].handler;
+  await hook({ step: 1, agent: {} }, async () => ({
+    kind: 'enter',
+    messages: [userMessage('打开 README.md')],
+  }));
+  await hook({ step: 1, agent: {} }, async () => ({
+    kind: 'enter',
+    messages: [userMessage('打开 readme.md')],
+  }));
+  // Whitespace-only differences compose to the same query: one cache hit.
+  await hook({ step: 1, agent: {} }, async () => ({
+    kind: 'enter',
+    messages: [userMessage('打开  README.md  ')],
+  }));
+  assert.deepEqual(
+    stub.requests.map((r) => r.body.query),
+    ['打开 README.md', '打开 readme.md'],
+  );
+});
+
+test('the search tool rejects blank queries and caps long ones by code point (RFC 0003)', async (t) => {
+  const stub = await startStub();
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx();
+  await apply(ctx, configured(stub.url));
+  const search = log.tools[0];
+  await assert.rejects(search.execute({ query: '   ' }, undefined), /query must not be empty/);
+  await assert.rejects(search.execute({}, undefined), /query must not be empty/);
+  const long = '如何构建？' + 'a'.repeat(2200);
+  await search.execute({ query: long }, undefined);
+  const [request] = stub.requests;
+  assert.equal(request!.body.query.length, 2000);
+  assert.ok(request!.body.query.isWellFormed());
 });

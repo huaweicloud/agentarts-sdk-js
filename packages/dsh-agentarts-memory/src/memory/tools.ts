@@ -14,11 +14,12 @@
  */
 
 import type { Session } from '@deepseek-ai/dsh-session';
-import { memoryRef, renderMemory, type RecallContext } from './context.js';
+import { renderFragments, renderMemory, type MemoryRef, type RecallContext } from './context.js';
 import { classifyFailure, MemoryError } from './failure.js';
 import type { ResolvedMemoryConfig } from './memory-config.js';
 import type { SessionIdentities } from '../shared/identity.js';
 import { buildSearchBody, normalizeSearchResponse } from './search-shape.js';
+import { truncateByCodePoints } from './query.js';
 import type { AgentArtsMemoryClient } from '../shared/agentarts-memory-client.js';
 import type { ToolContext } from '../types.js';
 
@@ -38,6 +39,9 @@ function own(ctx: ToolContext, register: () => unknown): void {
     return typeof dispose === 'function' ? (dispose as () => void) : () => {};
   }, 'agentarts memory registration');
 }
+
+/** Exact names of the memory tools this plugin registers (RFC 0004 origin tracking). */
+export const MEMORY_TOOL_NAMES = ['huawei_memory_search', 'huawei_memory_save'] as const;
 
 /** Tool guidance appended to the system prompt when the tools are on. */
 export const TOOLS_PROMPT = [
@@ -68,6 +72,24 @@ function searchOutput(value: unknown) {
     strategyType: strategy_type,
   }));
   return { hits, skipped: result.already_in_context };
+}
+
+/**
+ * The rendered tool text with the positioned refs of every hit line (RFC
+ * 0001). `render` and `presentationMeta` both go through here, so the refs
+ * always name the same ranges the model actually sees — including the
+ * plugin-written "already in context" notice, which never becomes a ref.
+ */
+function renderSearchOutput(value: unknown): { text: string; refs: MemoryRef[] } {
+  const { hits, skipped } = searchOutput(value);
+  const notice = skipped
+    ? `${skipped} matching ${skipped === 1 ? 'memory is' : 'memories are'} already in the current context.`
+    : '';
+  if (!hits.length && !notice) return { text: 'No matching memory found.', refs: [] };
+  return renderFragments(
+    notice,
+    hits.map((hit) => ({ text: renderMemory(hit), hit })),
+  );
 }
 
 /**
@@ -135,22 +157,20 @@ export function applyTools(
           },
         },
         render(_args: unknown, value: unknown) {
-          const { hits, skipped } = searchOutput(value);
-          const lines = hits.map(renderMemory);
-          if (skipped)
-            lines.unshift(
-              `${skipped} matching ${skipped === 1 ? 'memory is' : 'memories are'} already in the current context.`,
-            );
-          return [{ type: 'text', text: lines.join('\n') || 'No matching memory found.' }];
+          const { text } = renderSearchOutput(value);
+          return [{ type: 'text', text }];
         },
         presentationMeta(_args: unknown, value: unknown) {
-          return { agentartsMemory: { memories: searchOutput(value).hits.map(memoryRef) } };
+          return { agentartsMemory: { memories: renderSearchOutput(value).refs } };
         },
       },
       async execute(args: unknown, exec: unknown) {
         const raw =
           args !== null && typeof args === 'object' ? (args as Record<string, unknown>) : {};
-        const query = String(raw.query ?? '').trim();
+        // The tool shares the auto-recall final length validation (RFC 0003):
+        // a blank query is a parameter error; an over-long one is capped by
+        // code points, never silently rejected.
+        const query = truncateByCodePoints(String(raw.query ?? '').trim());
         if (query === '') throw new Error('query must not be empty');
         const topK = Number.isInteger(raw.top_k) ? (raw.top_k as number) : undefined;
         const strategyType = typeof raw.strategy_type === 'string' ? raw.strategy_type : undefined;

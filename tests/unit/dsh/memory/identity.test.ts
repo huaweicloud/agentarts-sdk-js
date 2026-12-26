@@ -555,7 +555,9 @@ test('tools and recall run under the session identity and refuse without one', a
     t,
     plane,
     mock.service,
-    providerConfig({ memory: { recall: { mode: 'auto', minQueryChars: 1 } } }),
+    providerConfig({
+      memory: { recall: { mode: 'auto', minQueryChars: 1, preferenceTokenBudget: 0 } },
+    }),
   );
 
   const writer = await persistence.create(header('session-t'));

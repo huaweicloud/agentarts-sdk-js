@@ -1,5 +1,6 @@
 import { test, vi } from 'vitest';
 import { createRecallMessage } from '../../../../packages/dsh-agentarts-memory/src/memory/recall.js';
+import { memoryRef } from '../../../../packages/dsh-agentarts-memory/src/memory/context.js';
 import assert from 'node:assert/strict';
 import { Context } from '@deepseek-ai/cordis';
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
@@ -2156,13 +2157,17 @@ test('a recalled block survives live DSH validation and replay without becoming 
   const recalled = createRecallMessage(
     '[AgentArts memory]\n- [0.90] (semantic) a remembered fact',
     [
-      {
-        id: 'm1',
-        version: '2026-12-26T00:00:00.000000000Z',
-        score: 0.9,
-        strategyType: 'semantic',
-        content: 'a remembered fact',
-      },
+      memoryRef(
+        {
+          id: 'm1',
+          version: '2026-12-26T00:00:00.000000000Z',
+          score: 0.9,
+          strategyType: 'semantic',
+          content: 'a remembered fact',
+        },
+        0,
+        20,
+      ),
     ],
   );
   ctx.emit('session/event', { id }, { ...liveUser(0), data: recalled });

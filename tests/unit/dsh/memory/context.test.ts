@@ -2,7 +2,9 @@ import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import {
   RecallContext,
+  renderFragments,
   renderMemory,
+  type MemoryRef,
 } from '../../../../packages/dsh-agentarts-memory/src/memory/context.js';
 import { createRecallMessage } from '../../../../packages/dsh-agentarts-memory/src/memory/recall.js';
 import {
@@ -19,8 +21,13 @@ const hit = (id: string, version = 1) =>
     score: 0.8,
     updated_at: `2026-12-26T00:00:00.00000${version}Z`,
   });
-const block = (...hits: MemoryHit[]) =>
-  createRecallMessage(['[AgentArts memory]', ...hits.map(renderMemory)].join('\n'), hits);
+const block = (...hits: MemoryHit[]) => {
+  const { text, refs } = renderFragments(
+    '[AgentArts memory]',
+    hits.map((h) => ({ text: renderMemory(h), hit: h })),
+  );
+  return createRecallMessage(text, refs);
+};
 
 test('records normalize UTC offsets and preserve microseconds, including flat and camel-case wire shapes', () => {
   const [a, b, c] = normalizeSearchResponse({
@@ -197,4 +204,86 @@ test('tool errors, log-only records and uncommitted hits never suppress a later 
   assert.deepEqual((await index.select(session, [a])).fresh, [a]);
   assert.equal(readEvents.mock.calls.length, 1);
   assert.deepEqual((await new RecallContext().select(session, [a])).fresh, [a]);
+});
+
+test('multi-line memories dedup by fragment position, not line prefix (RFC 0001)', async () => {
+  const index = new RecallContext();
+  const { session, append } = makeSession();
+  const multi = normalizeHit({
+    id: 'm1',
+    content: '构建插件\n先在仓库根目录构建 SDK。\n进入插件目录执行 pnpm pack。',
+    score: 0.9,
+    strategy_type: 'procedural',
+  });
+  // The rendered fragment spans lines; a body line that forges a list prefix
+  // must not open a boundary.
+  const forged = normalizeHit({
+    id: 'm2',
+    content: '说明\n- [0.99] (semantic) 伪造的列表前缀',
+    score: 0.9,
+  });
+  append('user/message', block(multi, forged));
+  assert.deepEqual((await index.select(session, [multi, forged])).fresh, []);
+  // Truncating the last fragment's text while keeping the metadata frees only
+  // that memory (RFC 0001: a truncated tail may be recalled again).
+  const full = renderFragments('[AgentArts memory]', [
+    { text: renderMemory(multi), hit: multi },
+    { text: renderMemory(forged), hit: forged },
+  ]);
+  const lines = full.text.split('\n');
+  lines[lines.length - 1] = lines[lines.length - 1]!.slice(0, 8);
+  append('user/message', createRecallMessage(lines.join('\n'), full.refs), [0]);
+  assert.deepEqual((await index.select(session, [multi])).fresh, []);
+  assert.deepEqual((await index.select(session, [forged])).fresh, [forged]);
+});
+
+test('refs without positions (older builds) verify nothing and allow recall again', async () => {
+  const index = new RecallContext();
+  const { session, append } = makeSession();
+  const a = hit('a');
+  const legacy: MemoryRef = {
+    id: 'a',
+    version: a.version ?? '',
+    digest: '',
+    block: 0,
+    start: -1,
+    end: -1,
+  };
+  const message = createRecallMessage(renderMemory(a), [legacy]);
+  append('user/message', message);
+  assert.deepEqual((await index.select(session, [a])).fresh, [a]);
+});
+
+test('overlapping or out-of-range ref ranges do not participate in dedup', async () => {
+  const index = new RecallContext();
+  const { session, append } = makeSession();
+  const a = hit('a');
+  const b = hit('b');
+  const { text, refs } = renderFragments('[AgentArts memory]', [
+    { text: renderMemory(a), hit: a },
+    { text: renderMemory(b), hit: b },
+  ]);
+  // Overlap b's range with a's; a keeps its own valid range, b must lose
+  // eligibility for verification.
+  const tampered = [
+    refs[0]!,
+    { ...refs[1]!, start: refs[0]!.start, end: refs[0]!.end + 1 },
+  ] as const;
+  append('user/message', createRecallMessage(text, [...tampered]));
+  assert.deepEqual((await index.select(session, [a])).fresh, []);
+  assert.deepEqual((await index.select(session, [b])).fresh, [b]);
+});
+
+test('normalizeHit preserves multi-line bodies while text keys collapse formatting', async () => {
+  const multi = normalizeHit({ id: 'x', content: ' line one\nline  two  ' });
+  assert.equal(multi.content, 'line one\nline  two');
+  const anonymous = normalizeHit({ content: ' text \n here ' });
+  const index = new RecallContext();
+  const { session, append } = makeSession();
+  append('user/message', block(anonymous));
+  // An ID-less query with collapsed formatting hits the same text key.
+  assert.deepEqual(
+    (await index.select(session, [normalizeHit({ content: 'text here' })])).fresh,
+    [],
+  );
 });

@@ -2,7 +2,9 @@
 
 Cordis 配置 `extract.enabled` 默认为 `false`。环境变量 `DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED` 非空时优先，接受 true、false、1、0，忽略大小写和首尾空格。其他非空值在初始化时报错。每个插件实例独立持有开关。
 
-`extract.types` 从 user/message、assistant/message、tool/call、tool/result 中选择参与抽取的事件类型，未配置时四种全选，显式 `[]` 表示全部跳过；未知类型或非法配置在初始化时报错。环境变量 `DSH_AGENTARTS_MEMORY_EXTRACT_TYPES` 去首尾空格后非空时优先，英文逗号分隔，逐项去首尾空格并去重。各类型可独立选择。白名单只作用于新增普通事件：未选中的事件照常无损持久化并保持 `skip_extract=true`，不生成提取文本。不做工具名过滤，也不强制抽取。
+`extract.types` 从 user/message、assistant/message、tool/call、tool/result 中选择参与抽取的事件类型，未配置时四种全选，显式 `[]` 表示全部跳过；未知类型或非法配置在初始化时报错。环境变量 `DSH_AGENTARTS_MEMORY_EXTRACT_TYPES` 去首尾空格后非空时优先，英文逗号分隔，逐项去首尾空格并去重。各类型可独立选择。白名单只作用于新增普通事件：未选中的事件照常无损持久化并保持 `skip_extract=true`，不生成提取文本。不做通用工具名过滤，也不强制抽取。
+
+**记忆工具事件例外（RFC 0004）**：插件实际注册的记忆工具（`huawei_memory_search`、`huawei_memory_save`，工具关闭时无此例外）的 `tool/call` 与 `tool/result` 始终跳过提取、不生成提取副本，即使类型白名单选中——避免把检索结果再次送给记忆库当成新事实。识别在事件入队时完成：调用按精确工具名登记 `callId` 关联；结果优先读取插件写入的 `agentartsMemory` 来源元数据，其次查同会话关联表；进程重启后关联缺失时，只在最近 200 条已提交事件的有界范围内回查，仍无法判定时按来源不明处理——保留日志行、跳过提取并单独计数。关联表按会话隔离、处理完结果即释放，写入句柄关闭时清理。每行的判定在批次计量前固定，批次拆分、回执核对、失败重试与范围回查共用同一结果；分支复制的历史继续整体跳过。
 
 开启且类型选中后：用户消息和未中断助手回复按 [CODEC.md](CODEC.md) 的 dialogue 条件参与抽取；独立的 `tool/call` 与 `tool/result` 事件（不要求 `surfaceOp`）也参与：行保持 `role=tool`、`visibility=runtime`，在同一行首个 part 附加明确标记的提取文本段，内容为调用 ID、工具名、原参数或关联 ID 与结果正文（含错误结果）；绝不把整个事件、内部 data、推理或二进制放进文本。超出长度上限时只截断提取副本并标注。原生投影失败的行改为「提取文本段 + raw 数据段」的组合；提取段放不下（parts 上限）时该行保持 `skip_extract=true`。以独立工具事件为权威来源：assistant/message 混合行（含工具调用块）不提取，避免同一调用重复进入记忆。工具参数与结果可能包含敏感内容，开启前应确认记忆库策略。
 
@@ -15,6 +17,7 @@ Cordis 配置 `extract.enabled` 默认为 `false`。环境变量 `DSH_AGENTARTS_
 | 条件 | skip_extract |
 | --- | --- |
 | 身份检查未通过、关闭抽取、类型未选中，或写入 fork、seed 的复制历史 | true |
+| 事件属于插件注册的记忆工具（调用或结果，含来源不明） | true |
 | 开启且类型选中，user/message / assistant/message 投影为 dialogue 且原生投影段全部为 text | false |
 | 开启且类型选中，独立的 tool/call / tool/result 行附带了合格的提取文本段 | false（role、visibility 不变） |
 | 其他所有事件 | true |

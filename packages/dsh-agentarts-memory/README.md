@@ -72,7 +72,7 @@ dsh --profile tui
 
 将 `extract.enabled` 设为 `true` 后，记忆库按策略从符合条件的新消息中提取记忆。修改配置不会重新处理历史消息。
 
-`extract.types` 可包含 `user/message`、`assistant/message`、`tool/call` 和 `tool/result`。省略时选择全部四种类型，空列表 `[]` 跳过全部类型。未知类型会导致插件启动失败。**工具参数和结果可能包含敏感信息**，如只需提取对话，请使用上面的两种消息类型。具体条件见 [EXTRACTION.md](EXTRACTION.md)。
+`extract.types` 可包含 `user/message`、`assistant/message`、`tool/call` 和 `tool/result`。省略时选择全部四种类型，空列表 `[]` 跳过全部类型。未知类型会导致插件启动失败。**工具参数和结果可能包含敏感信息**，如只需提取对话，请使用上面的两种消息类型。插件自身注册的记忆工具（`huawei_memory_search`、`huawei_memory_save`）的调用与结果始终跳过提取，避免检索输出被再次当作新事实；其他工具不受影响。具体条件见 [EXTRACTION.md](EXTRACTION.md)。
 
 ### 检索和召回
 
@@ -84,17 +84,24 @@ dsh --profile tui
 | `auto` | 每轮对话开始时根据用户输入检索，将匹配的记忆加入上下文。检索失败时跳过本次召回 |
 | `off` | 关闭自动召回和记忆提示，已启用的工具仍可调用 |
 
-`memory.tools.enabled` 默认为 `true`。关闭工具后，`auto` 模式仍可自动召回。检索工具 `huawei_memory_search` 返回命中总数 `total`、当前上下文已有的条数 `already_in_context` 和剩余结果 `results`。自动召回和检索都会跳过上下文中已有的同版本记忆。`huawei_memory_save` 返回 `saved: false`，不会保存记忆。
+`memory.tools.enabled` 默认为 `true`。关闭工具后，`auto` 模式仍可自动召回。检索工具 `huawei_memory_search` 返回命中总数 `total`、当前上下文已有的条数 `already_in_context` 和剩余结果 `results`。自动召回和检索都会跳过上下文中已有的同版本记忆；多行记忆按其在消息文本中的位置与摘要校验，被截断或改写的条目允许再次召回。`huawei_memory_save` 返回 `saved: false`，不会保存记忆。
+
+所有检索入口（自动召回、检索工具、偏好读取）固定请求**活跃**记忆（`only_actived=true`），用户已停用或纠正过的偏好不会进入上下文。该过滤不可被模型关闭；服务端拒绝该条件时报错，不会放宽后重试。
+
+自动召回的查询由本轮接纳的用户文本在本地生成：合并空白、去除重复行、剔除凭据类内容与安装进度等噪声，超长输入优先保留任务目标、结尾限制、路径和错误码，并按 Unicode 码点截断到 2,000 个 UTF-16 单元。清洗后为空的输入不发起检索。“继续”“还是不行”等短追问会在当前会话内回溯最近一个仍可见的明确任务作为查询；新会话中的短输入不检索。工具查询共用同一长度截断，空白查询报参数错误。
+
+`auto` 模式下，会话首次接纳真实用户输入时会额外读取一次**长期偏好**（如默认回复语言）：按当前身份做无关键词的条件检索（`strategy_type=user_preference`，最多 10 条，不做向量重排），与任务检索并行执行、共享召回超时，单路失败不影响另一路。偏好不按相似度分数过滤，按可信更新时间排序，无法确认新旧且互相矛盾的候选会被省略。偏好计入独立的小额预算（`memory.recall.preferenceTokenBudget`，默认 150 token，设为 0 关闭该功能），与任务召回合并注入同一条消息。已注入且仍可见的偏好不重复加载；上下文压缩移除偏好消息或缓存过期后，下次有效输入时重新检查。`tool` 和 `off` 模式不主动加载偏好。
 
 | 配置项 | 默认值 | 用途 |
 | --- | --- | --- |
 | `memory.timeoutMs` | 5000 | 检索工具的超时时间（毫秒） |
-| `memory.recall.timeoutMs` | 1000 | 自动召回的搜索超时时间（毫秒） |
+| `memory.recall.timeoutMs` | 1000 | 自动召回（含偏好读取）的搜索超时时间（毫秒） |
 | `memory.recall.minQueryChars` | 8 | 自动召回所需的最短查询长度 |
 | `memory.recall.topK` | 5 | 自动召回的最大命中条数 |
 | `memory.recall.minScore` | 0.35 | 自动召回的最低匹配分数 |
 | `memory.recall.tokenBudget` | 600 | 加入上下文的记忆文本预算（估算 token 数） |
-| `memory.recall.cacheMs` | 60000 | 自动召回的查询缓存时间（毫秒） |
+| `memory.recall.preferenceTokenBudget` | 150 | 长期偏好注入预算（估算 token 数），0 关闭偏好加载 |
+| `memory.recall.cacheMs` | 60000 | 自动召回的查询缓存时间（毫秒），0 表示每次重新查询 |
 
 ## 按会话设置用户身份
 

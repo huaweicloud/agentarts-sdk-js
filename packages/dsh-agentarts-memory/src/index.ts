@@ -17,7 +17,8 @@ import {
 } from './memory/memory-config.js';
 import { RecallContext } from './memory/context.js';
 import { applyRecall } from './memory/recall.js';
-import { TOOLS_PROMPT, applyTools } from './memory/tools.js';
+import { TOOLS_PROMPT, applyTools, MEMORY_TOOL_NAMES } from './memory/tools.js';
+import { MemoryToolOrigin } from './memory/tool-origin.js';
 import { DshSessionPersistence } from './persistence/session-persistence.js';
 import { SessionJournal, EXTRACT_EVENT_TYPES } from './persistence/journal.js';
 import { createDshCodec } from './persistence/message-codec.js';
@@ -173,6 +174,9 @@ export const Config = Schema.object({
       tokenBudget: Schema.number(),
       cacheMs: Schema.number(),
       minQueryChars: Schema.number(),
+      preferenceTokenBudget: Schema.number().description(
+        'Tokens reserved for standing preferences on the first admitted user input (0 disables).',
+      ),
     }),
     tools: Schema.object({ enabled: Schema.boolean() }),
   }).default({}),
@@ -248,8 +252,15 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
   });
   const client = new AgentArtsMemoryClient(endpoint, spaceId, credentialProvider);
   const codec = createDshCodec(mode === 'static' ? { actorId, assistantId } : undefined);
+  // RFC 0004: origin tracking exists only when the memory tools are actually
+  // registered — with tools off, no event belongs to a memory tool and every
+  // tool row keeps its ordinary extraction eligibility.
   const journal = new SessionJournal(client, codec, {
     identity: identities,
+    toolOrigin:
+      memoryConfig.enabled && memoryConfig.tools.enabled
+        ? new MemoryToolOrigin(MEMORY_TOOL_NAMES)
+        : undefined,
     ...extractOptions(config.extract),
   });
   await ctx.plugin(DshSessionPersistence, journal);
