@@ -80,10 +80,13 @@ export class CredentialProvider {
     }));
     if (!signal) return refresh;
 
-    const cancelled = Promise.withResolvers<Credentials>();
-    const listener = addAbortListener(signal, () => cancelled.reject(signal.reason));
+    let cancel!: (reason: unknown) => void;
+    const cancelled = new Promise<never>((_, reject) => {
+      cancel = reject;
+    });
+    const listener = addAbortListener(signal, () => cancel(signal.reason));
     try {
-      return await Promise.race([refresh, cancelled.promise]);
+      return await Promise.race([refresh, cancelled]);
     } finally {
       listener[Symbol.dispose]();
     }

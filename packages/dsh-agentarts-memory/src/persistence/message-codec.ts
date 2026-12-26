@@ -1,5 +1,8 @@
 import {
   contentParts,
+  eventMapping,
+  extractableRow,
+  harnessMeta,
   messageRow,
   readMessageRow,
   restoreContent,
@@ -45,98 +48,55 @@ export interface DshCodec {
   decodeMessage(row: MessageRow & { seq: number }): DecodedEvent;
 }
 
-const projectContent = (message: { content?: unknown }): MessagePart[] | undefined =>
-  contentParts(message, 'tool-call', (args) => args);
+type EventData = DshEvent['payload']['data'];
 
-const restoreMessageContent = (message: { content?: unknown }, parts: MessagePart[]): void =>
-  restoreContent(message, 'tool-call', (args) => args, parts);
-
-function project(record: DshEvent['payload']): [MessagePart[] | undefined, string] {
-  switch (record.type) {
-    case 'user/message':
-      return [projectContent(record.data), 'dsh.user.content'];
-    case 'assistant/message':
-      return [
-        projectContent((record.data as { message?: { content?: unknown } }).message ?? {}),
-        'dsh.message.content',
-      ];
-    case 'tool/call': {
-      const part = toolPart(
-        (record.data as { callId?: unknown }).callId,
-        (record.data as { name?: unknown }).name,
-        (record.data as { arguments?: unknown }).arguments,
-      );
-      if (!part) return [undefined, ''];
-      delete (record.data as { callId?: unknown }).callId;
-      delete (record.data as { name?: unknown }).name;
-      delete (record.data as { arguments?: unknown }).arguments;
-      return [[part], 'dsh.tool.call'];
-    }
-    case 'tool/result':
-      return [
-        resultParts(
-          (record.data as { message?: { content?: unknown; toolCallId?: string } }).message ?? {},
-        ),
-        'dsh.tool.result',
-      ];
-    default:
-      return [undefined, ''];
-  }
+interface Projection {
+  project(data: EventData): MessagePart[] | undefined;
+  restore(data: EventData, parts: MessagePart[]): void;
 }
 
-function roleFor(record: DshEvent['payload']): string {
-  if (record.type === 'user/message') return 'user';
-  if (record.type === 'assistant/message') return 'assistant';
-  if (record.type === 'tool/call' || record.type === 'tool/result') return 'tool';
-  return 'system';
+const messageOf = (data: EventData) =>
+  (data.message as { content?: unknown; toolCallId?: string } | undefined) ?? {};
+
+function contentProjection(select: (data: EventData) => { content?: unknown }): Projection {
+  return {
+    project: (data) => contentParts(select(data), 'tool-call', (args) => args),
+    restore: (data, parts) => restoreContent(select(data), 'tool-call', (args) => args, parts),
+  };
 }
 
-function dialogue(record: DshEvent['payload'], parts: MessagePart[] | undefined): boolean {
-  return Boolean(
-    parts?.some((part) => part.type === 'text' && part.text.trim()) &&
-    record.surfaceOp === 'append' &&
-    ((record.type === 'user/message' &&
-      (record.data as { source?: { kind?: string } }).source?.kind === 'user') ||
-      (record.type === 'assistant/message' &&
-        !(record.data as { interrupted?: boolean }).interrupted)),
-  );
-}
-
-function restore(
-  record: DshEvent['payload'],
-  { layout, parts }: { layout: string; parts: MessagePart[] },
-): void {
-  switch (layout) {
-    case 'dsh.user.content':
-      restoreMessageContent(record.data, parts);
-      return;
-    case 'dsh.message.content':
-      restoreMessageContent(
-        (record.data as { message?: { content?: unknown } }).message ?? {},
-        parts,
-      );
-      return;
-    case 'dsh.tool.result':
-      restoreResult(
-        (record.data as { message?: { content?: unknown; toolCallId?: string } }).message ?? {},
-        parts,
-      );
-      return;
-    case 'dsh.tool.call': {
-      if (parts.length !== 1 || parts[0]?.type !== 'tool_call')
-        throw new Error('Invalid DSH tool call layout');
-      const {
-        id,
-        name,
-        arguments: args,
-      } = (parts[0] as { tool_call: { id: string; name: string; arguments: string } }).tool_call;
-      Object.assign(record.data, { callId: id, name, arguments: args });
-      return;
-    }
-    default:
-      throw new Error('Unsupported message layout');
-  }
-}
+// Keep both directions of each layout together. The row's event type selects
+// the layout before any stored projection is applied to its payload.
+const projections = new Map<string, Projection>([
+  ['dsh.user.content', contentProjection((data) => data)],
+  ['dsh.message.content', contentProjection(messageOf)],
+  [
+    'dsh.tool.result',
+    {
+      project: (data) => resultParts(messageOf(data)),
+      restore: (data, parts) => restoreResult(messageOf(data), parts),
+    },
+  ],
+  [
+    'dsh.tool.call',
+    {
+      project(data) {
+        const part = toolPart(data.callId, data.name, data.arguments);
+        if (!part) return undefined;
+        delete data.callId;
+        delete data.name;
+        delete data.arguments;
+        return [part];
+      },
+      restore(data, parts) {
+        if (parts.length !== 1 || parts[0]?.type !== 'tool_call')
+          throw new Error('Invalid DSH tool call layout');
+        const { id, name, arguments: args } = parts[0].tool_call;
+        Object.assign(data, { callId: id, name, arguments: args });
+      },
+    },
+  ],
+]);
 
 // `extractAllowed` marks an extract-enabled ordinary append: messageRow then
 // drops skip_extract only where the row fully qualifies. Every other caller —
@@ -147,15 +107,14 @@ function encodeMessageWith(
   return (event: DshEvent, offset: number, extractAllowed = false): MessageRow => {
     const payload = JSON.parse(JSON.stringify(event.payload)) as DshEvent['payload'];
     const rest = structuredClone(payload);
-    const [parts, layout] = project(rest);
+    const { layout } = eventMapping(payload.type);
+    const parts = layout && projections.get(layout)?.project(rest.data);
     return messageRow({
       codec: FORMAT,
       type: event.type,
       offset,
       payload,
-      projection: parts && { parts, layout, rest },
-      role: roleFor(payload),
-      dialogue: dialogue(payload, parts),
+      projection: layout && parts ? { parts, layout, rest } : undefined,
       extractAllowed,
       identity,
     });
@@ -164,10 +123,20 @@ function encodeMessageWith(
 
 function decodeMessage(row: MessageRow & { seq: number }): DecodedEvent {
   const { seq, type, payload, projection } = readMessageRow(row, FORMAT);
-  if (projection) restore(payload as DshEvent['payload'], projection);
   const typed = payload as DshEvent['payload'];
   if (typed.type !== type || typed.seq !== seq)
     throw new Error('Invalid runtime message payload identity');
+  const mapping = eventMapping(type);
+  if (row.role !== mapping.role) throw new Error('Invalid runtime message role');
+  if (projection) {
+    const handler = projections.get(projection.layout);
+    if (!handler || projection.layout !== mapping.layout)
+      throw new Error('Unsupported message layout');
+    handler.restore(typed.data, projection.parts);
+  }
+  if (typeof row.skip_extract !== 'boolean') throw new Error('Invalid skip_extract');
+  if ((!row.skip_extract || harnessMeta(row)?.extract !== undefined) && !extractableRow(row, typed))
+    throw new Error('Invalid runtime message extraction copy or skip_extract');
   return {
     id: 'dsh:' + seq,
     seq,

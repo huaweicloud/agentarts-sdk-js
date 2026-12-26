@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
 import {
-  extractableRow,
+  EXTRACT_EVENT_TYPES,
   messageId,
   foreignRow,
   harnessMeta,
@@ -10,7 +10,7 @@ import {
   type RowHarnessMeta,
 } from '../shared/message-parts.js';
 import { SessionStoreError } from '../shared/session-store-error.js';
-import type { DshCodec, DshEvent } from './message-codec.js';
+import type { DecodedEvent, DshCodec, DshEvent } from './message-codec.js';
 
 /** Messages per page / per batch, the data-plane maximum. */
 const MESSAGE_LIMIT = 100;
@@ -27,13 +27,7 @@ const MESSAGE_STORAGE = 'messages/v1';
 // requests. An explicit flush, read or close starts immediately.
 const APPEND_DEBOUNCE_MS = 10;
 
-/** Event types that may participate in memory extraction when selected by the instance's extract.types whitelist. */
-export const EXTRACT_EVENT_TYPES = [
-  'user/message',
-  'assistant/message',
-  'tool/call',
-  'tool/result',
-] as const;
+export { EXTRACT_EVENT_TYPES };
 
 /** Constructor options of {@link SessionJournal}. */
 export interface JournalOptions {
@@ -45,28 +39,9 @@ export interface JournalOptions {
   appendDebounceMs?: number;
 }
 
-/** The DSH event body carried inside a record's payload. */
-export interface DshEventBody {
-  type: string;
-  seq: number;
-  time: number;
-  surfaceOp?: string;
-  data: Record<string, unknown>;
-  [key: string]: unknown;
-}
-
-/** A journal record: one DSH event wrapped for the codec. */
-export interface JournalRecord {
-  id: string;
-  type: string;
-  timestamp: string;
-  payload: DshEventBody;
-}
-
-/** A decoded event read back from the journal. */
-export interface DecodedJournalEvent extends JournalRecord {
-  seq: number;
-}
+export type DshEventBody = DshEvent['payload'];
+export type JournalRecord = Omit<DecodedEvent, 'seq'>;
+export type DecodedJournalEvent = DecodedEvent;
 
 /** The store surface the journal needs (implemented by `AgentArtsMemoryClient`). */
 export interface MemoryStore {
@@ -188,6 +163,10 @@ export class SessionJournal {
     return [...this.#extractTypes];
   }
 
+  get actorId(): string | undefined {
+    return this.#codec.identity?.actorId;
+  }
+
   /** Whether ordinary appends of this event type may drop skip_extract. */
   extractFor(type: string | undefined): boolean {
     return this.#extractEnabled && type !== undefined && this.#extractTypes.has(type);
@@ -236,9 +215,7 @@ export class SessionJournal {
     const session = await this.#store.createSession({
       id,
       meta,
-      ...(this.#codec.identity?.actorId
-        ? { actor_id: this.#codec.identity.actorId }
-        : {}),
+      ...(this.#codec.identity?.actorId ? { actor_id: this.#codec.identity.actorId } : {}),
       ...(this.#codec.identity?.assistantId
         ? { assistant_id: this.#codec.identity.assistantId }
         : {}),
@@ -422,11 +399,7 @@ export class SessionJournal {
       }
       if (messageRow.seq !== start + index + 1)
         throw new Error('Invalid runtime message receipt position');
-      const decoded = this.#codec.decodeMessage(messageRow);
-      if (messageRow.skip_extract === false && !extractableRow(messageRow, decoded.payload)) {
-        throw new Error('AgentArts recorded an unextractable row with skip_extract=false');
-      }
-      return decoded;
+      return this.#codec.decodeMessage(messageRow);
     });
     return { events };
   }
@@ -561,14 +534,16 @@ export class SessionJournal {
     // The batch fits in one ordered page. Serialize recovery across sessions
     // and give the probe a single HTTP attempt, independent of the POST budget.
     const previous = this.#recoveryTail;
-    const slot = Promise.withResolvers<void>();
-    this.#recoveryTail = slot.promise;
+    let release!: () => void;
+    this.#recoveryTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     await previous;
     let page: { items: any[]; total: number; offset: number };
     try {
       page = await this.listMessages(id, start, records.length, undefined, true);
     } finally {
-      slot.resolve();
+      release();
     }
     const messages = page.items;
     if (page.total < start + records.length || messages.length !== records.length) {
@@ -699,6 +674,7 @@ class AppendQueue {
     expected?: number,
     batchId: string = randomUUID(),
     signal?: AbortSignal,
+    allowExtraction = true,
   ): Promise<{ events: DecodedJournalEvent[] }> {
     if (this.closed) throw new Error('Append queue closed');
     if (this.#failed || this.#overflow) return Promise.reject(this.failure ?? this.#overflow);
@@ -711,6 +687,7 @@ class AppendQueue {
     this.#pendingBytes += bytes;
     return this.#enqueue({
       records: captured,
+      allowExtraction,
       start: expected ?? this.#line,
       batchId,
       signal,
@@ -893,7 +870,7 @@ class AppendQueue {
         const { message, bytes: size } = this.#journal.encodeRecord(
           record,
           start + records.length,
-          this.#journal.extractFor(record.payload?.type),
+          entry.allowExtraction && this.#journal.extractFor(record.payload?.type),
         );
         if (bytes + size > MESSAGE_BATCH_BYTES) break;
         bytes += size;
@@ -1007,6 +984,7 @@ class AppendQueue {
 
 /** One queued write as `#enqueue` captured it. */
 interface QueueSpec {
+  allowExtraction?: boolean;
   records?: DshEvent[];
   batches?: DshEvent[][];
   start: number;

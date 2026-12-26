@@ -2,7 +2,7 @@
   "extends": "./tsconfig.base.json",
   "compilerOptions": {
     "noEmit": true,
-    "lib": ["ES2024"],
+    "lib": ["ES2022", "ES2024.String"],
     "types": [
       "node"
     ],

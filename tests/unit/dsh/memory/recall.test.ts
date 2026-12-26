@@ -81,7 +81,7 @@ test('createRecallMessage builds a frozen, identified user message', () => {
   assert.equal(message.role, 'user');
   assert.equal(typeof message.id, 'string');
   assert.ok(message.id.length >= 32);
-  assert.deepEqual(message.source, { kind: 'user' });
+  assert.deepEqual(message.source, { kind: 'agentarts-memory', form: 'recall' });
   assert.equal(message.content[0]!.type, 'text');
   assert.equal(message.content[0]!.text, 'ctx');
   assert.ok(Object.isFrozen(message));

@@ -77,10 +77,24 @@ export const messageId = (offset: number): string => 'hmsg-' + offset;
 // deterministic, and the read side recomputes exactly this for validation.
 export const EXTRACT_TEXT_LIMIT = 8000;
 const TRUNCATED_SUFFIX = '…[dsh:truncated]';
-const EXTRACT_KINDS: Readonly<Record<string, 'tool-call' | 'tool-result'>> = {
-  'tool/call': 'tool-call',
-  'tool/result': 'tool-result',
-};
+interface EventMapping {
+  role: 'user' | 'assistant' | 'tool' | 'system';
+  layout?: string;
+  extract?: RowHarnessMeta['extract'];
+}
+
+const eventMappings = new Map<string, EventMapping>([
+  ['user/message', { role: 'user', layout: 'dsh.user.content' }],
+  ['assistant/message', { role: 'assistant', layout: 'dsh.message.content' }],
+  ['tool/call', { role: 'tool', layout: 'dsh.tool.call', extract: 'tool-call' }],
+  ['tool/result', { role: 'tool', layout: 'dsh.tool.result', extract: 'tool-result' }],
+]);
+
+export const EXTRACT_EVENT_TYPES = Object.freeze([...eventMappings.keys()]);
+
+export function eventMapping(type: string): EventMapping {
+  return eventMappings.get(type) ?? { role: 'system' };
+}
 
 const show = (value: unknown): string =>
   typeof value === 'string' ? value : value === undefined ? '?' : JSON.stringify(value);
@@ -259,10 +273,8 @@ export interface MessageRowOptions {
   codec: string;
   type: string;
   offset: number;
-  payload: unknown;
+  payload: ExtractablePayload;
   projection?: { parts: MessagePart[]; layout: string; rest: unknown };
-  role: string;
-  dialogue: boolean;
   /** True only for an ordinary append the instance's whitelist selected. */
   extractAllowed?: boolean;
   /** Platform identity stamped on the row, when the writer carries one. */
@@ -271,51 +283,47 @@ export interface MessageRowOptions {
 
 /** The DSH event payload surface extraction decisions read. */
 interface ExtractablePayload {
-  type?: string;
+  type: string;
   surfaceOp?: string;
   data?: { source?: { kind?: string }; interrupted?: boolean; [key: string]: unknown };
 }
 
-/**
- * Whether a stored row may carry skip_extract=false: it must qualify again
- * today under the same rules the write side applied. Two row kinds qualify:
- * dialogue rows (projected, dialogue-visible, every native segment text) and
- * tool rows whose first part is exactly the recomputed extraction copy.
- *
- * @param row - one Message row
- * @param payload - the decoded DSH event payload of that row
- */
+function isDialogue(payload: ExtractablePayload, parts: MessagePart[]): boolean {
+  if (
+    payload.surfaceOp !== 'append' ||
+    !parts.some((part) => part.type === 'text' && part.text.trim())
+  )
+    return false;
+  const { role } = eventMapping(payload.type);
+  return (
+    (role === 'user' && payload.data?.source?.kind === 'user') ||
+    (role === 'assistant' && !payload.data?.interrupted)
+  );
+}
+
+/** Validate extraction eligibility without consulting current deployment switches. */
 export function extractableRow(
   row: MessageRow & { seq?: number },
   payload: ExtractablePayload,
 ): boolean {
   const harness = harnessMeta(row);
+  const mapping = eventMapping(payload.type);
+  if (row.role !== mapping.role) return false;
   if (harness?.extract !== undefined) {
-    if (
-      (harness.extract !== 'tool-call' && harness.extract !== 'tool-result') ||
-      harness.visibility !== 'runtime' ||
-      row.role !== 'tool' ||
-      payload.type !== (harness.extract === 'tool-call' ? 'tool/call' : 'tool/result')
-    ) {
-      return false;
-    }
     const copy = row.parts[0];
-    if (copy?.type !== 'text' || typeof copy.text !== 'string') return false;
-    return copy.text === deriveExtractText(payload as { data?: any }, harness.extract);
+    return (
+      harness.extract === mapping.extract &&
+      harness.visibility === 'runtime' &&
+      copy?.type === 'text' &&
+      copy.text === deriveExtractText(payload, harness.extract)
+    );
   }
-  if (harness?.encoding !== 'projected' || harness?.visibility !== 'dialogue') return false;
+  if (harness?.encoding !== 'projected' || harness.visibility !== 'dialogue') return false;
   const parts = row.parts.slice(
     0,
     row.parts.findIndex((part) => part.type === 'data'),
   );
-  return (
-    parts.length > 0 &&
-    parts.every((part) => part.type === 'text') &&
-    parts.some((part) => typeof part.text === 'string' && part.text.trim()) &&
-    payload.surfaceOp === 'append' &&
-    ((payload.type === 'user/message' && payload.data?.source?.kind === 'user') ||
-      (payload.type === 'assistant/message' && !payload.data?.interrupted))
-  );
+  return isDialogue(payload, parts) && parts.every((part) => part.type === 'text');
 }
 
 /** Build one message row, falling back to raw encoding when projection overflows. */
@@ -325,8 +333,6 @@ export function messageRow({
   offset,
   payload,
   projection,
-  role,
-  dialogue,
   extractAllowed = false,
   identity,
 }: MessageRowOptions): MessageRow {
@@ -339,12 +345,11 @@ export function messageRow({
   // An append allowed by extract.types may carry a marked extraction copy as
   // the first part: dialogue rows already own their native text, tool rows
   // need one so the extraction side never serializes the data parts.
-  const event = payload as { type?: string };
-  const kind =
-    extractAllowed && typeof event.type === 'string' ? EXTRACT_KINDS[event.type] : undefined;
+  const { role, extract } = eventMapping(type);
+  const kind = extractAllowed ? extract : undefined;
   const copy =
     kind !== undefined
-      ? { type: 'text' as const, text: deriveExtractText(payload as { data?: any }, kind) }
+      ? { type: 'text' as const, text: deriveExtractText(payload, kind) }
       : undefined;
   let parts: MessagePart[];
   if (projected) {
@@ -355,7 +360,7 @@ export function messageRow({
   }
   if (parts.length > PART_LIMIT) throw new Error('Runtime record exceeds message part limit');
   const marked = kind !== undefined && parts[0] === copy;
-  const visible = role !== 'tool' && projected && dialogue;
+  const visible = projected && isDialogue(payload, projection!.parts);
   const drops =
     marked ||
     (extractAllowed && visible && projection!.parts.every((part) => part.type === 'text'));
@@ -395,18 +400,14 @@ export function harnessMeta(row: { meta?: unknown }): RowHarnessMeta | undefined
  * The error for a row this codec does not own.
  *
  * Only this codec writes `hmsg-<offset>` rows with a `dsh/v1` harness marker.
- * A row without that marker was appended by another writer — the memory
- * features push plain dialogue rows into the same cloud Session when both are
- * pointed at one Space — and its encoding is not compatible with the runtime
- * codec, so the read stops instead of decoding a row that was never a runtime
- * event.
+ * A row without that marker belongs to another writer.
  *
  * @returns the foreign-row error
  */
 export function foreignRow(): Error {
   return new Error(
     'Invalid runtime message identity: the row does not carry the dsh/v1 harness metadata — ' +
-      'another writer (for example the memory features) appends to the same cloud session id',
+      'another writer appends to the same cloud session id',
   );
 }
 

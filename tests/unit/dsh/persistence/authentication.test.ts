@@ -17,7 +17,10 @@ function metadata(expiresAt: number, token = 'fixture-token') {
 }
 
 test('concurrent requests share metadata refresh and cancellation only stops one waiter', async () => {
-  const firstResponse = Promise.withResolvers<Response>();
+  let respond!: (response: Response) => void;
+  const firstResponse = new Promise<Response>((resolve) => {
+    respond = resolve;
+  });
   let now = Date.UTC(2026, 11, 11);
   let requests = 0;
   const provider = new CredentialProvider({
@@ -27,7 +30,7 @@ test('concurrent requests share metadata refresh and cancellation only stops one
       assert.equal(url, 'http://169.254.169.254/v1/metadata/securitykey');
       assert.equal(options?.redirect, 'error');
       requests++;
-      if (requests === 1) return firstResponse.promise;
+      if (requests === 1) return firstResponse;
       return Promise.resolve(Response.json(metadata(now + 300_000, 'refreshed-token')));
     },
   });
@@ -36,7 +39,7 @@ test('concurrent requests share metadata refresh and cancellation only stops one
   const second = provider.getCredentials();
   cancel.abort(new Error('request cancelled'));
   await assert.rejects(first, /request cancelled/);
-  firstResponse.resolve(Response.json(metadata(now + 300_000)));
+  respond(Response.json(metadata(now + 300_000)));
   assert.equal((await second).securityToken, 'fixture-token');
   assert.equal(requests, 1);
 

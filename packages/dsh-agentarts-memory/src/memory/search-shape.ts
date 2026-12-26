@@ -15,6 +15,8 @@
 export interface MemoryHit {
   /** Cloud memory record id, empty when absent. */
   id: string;
+  /** Canonical UTC record time, when supplied by the service. */
+  version?: string;
   /** The memory text. */
   content: string;
   /** Similarity score, 0 when absent. */
@@ -56,6 +58,19 @@ export function buildSearchBody(options: SearchBodyOptions): Record<string, unkn
   return body;
 }
 
+/** Keep sub-millisecond updates distinct and equivalent offsets comparable. */
+function recordTime(value: unknown): string | undefined {
+  if (typeof value !== 'string') return;
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/i.exec(
+    value,
+  );
+  if (!match) return;
+  const seconds = Date.parse(match[1] + match[3]);
+  if (!Number.isFinite(seconds)) return;
+  const fraction = (match[2] ?? '').slice(0, 9).padEnd(9, '0');
+  return new Date(seconds).toISOString().slice(0, 19) + '.' + fraction + 'Z';
+}
+
 /**
  * Pull our fields out of one search result, tolerating both wire shapes the
  * backend has been seen to use (`{record, score}` and a flat record).
@@ -82,21 +97,17 @@ export function normalizeHit(raw: unknown): MemoryHit {
           ? holderText
           : '';
 
-  const recordId = (record as { id?: unknown }).id;
-  const recordStrategy = (record as { strategy_type?: unknown; strategyType?: unknown })
-    .strategy_type;
-  const recordStrategyCamel = (record as { strategy_type?: unknown; strategyType?: unknown })
-    .strategyType;
+  const version =
+    recordTime(record.updated_at ?? record.updatedAt) ??
+    recordTime(record.created_at ?? record.createdAt);
+  const strategy =
+    typeof record.strategy_type === 'string' ? record.strategy_type : record.strategyType;
   return {
-    id: typeof recordId === 'string' ? recordId : '',
+    id: typeof record.id === 'string' ? record.id.trim() : '',
+    ...(version && { version }),
     content: content.replace(/\s+/g, ' ').trim(),
     score,
-    strategyType:
-      typeof recordStrategy === 'string'
-        ? recordStrategy
-        : typeof recordStrategyCamel === 'string'
-          ? recordStrategyCamel
-          : '',
+    strategyType: typeof strategy === 'string' ? strategy.replace(/\s+/g, ' ').trim() : '',
   };
 }
 
@@ -109,18 +120,10 @@ export function normalizeHit(raw: unknown): MemoryHit {
 export function normalizeSearchResponse(payload: unknown): MemoryHit[] {
   const data =
     payload !== null && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
-  let entries: unknown[] = [];
-  if (Array.isArray(data.records)) {
-    entries = data.records.map((record) =>
-      record !== null && typeof record === 'object'
-        ? {
-            record: (record as Record<string, unknown>).record,
-            score: (record as Record<string, unknown>).score,
-          }
-        : record,
-    );
-  } else if (Array.isArray(data.results)) {
-    entries = data.results;
-  }
+  const entries = Array.isArray(data.records)
+    ? data.records
+    : Array.isArray(data.results)
+      ? data.results
+      : [];
   return entries.map(normalizeHit).filter((hit) => hit.content !== '');
 }

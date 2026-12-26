@@ -13,9 +13,11 @@
  * @module dsh-agentarts-memory/memory/tools
  */
 
-import { MemoryError } from './failure.js';
+import type { Session } from '@deepseek-ai/dsh-session';
+import { memoryRef, renderMemory, type RecallContext } from './context.js';
+import { classifyFailure, MemoryError } from './failure.js';
 import type { ResolvedMemoryConfig } from './memory-config.js';
-import type { ActorResolver } from './actor.js';
+import { matchesSessionActor } from '../shared/actor.js';
 import { buildSearchBody, normalizeSearchResponse } from './search-shape.js';
 import type { AgentArtsMemoryClient } from '../shared/agentarts-memory-client.js';
 import type { ToolContext } from '../types.js';
@@ -40,50 +42,52 @@ function own(ctx: ToolContext, register: () => unknown): void {
 /** Tool guidance appended to the system prompt when the tools are on. */
 export const TOOLS_PROMPT = [
   'huawei_memory_search searches a shared cloud long-term memory (Huawei Cloud AgentArts) by meaning.',
-  'Search before asking the user to repeat context.',
+  'Search before asking the user to repeat context. Memories already in context are counted but omitted.',
   'huawei_memory_save is currently a no-op placeholder: it acknowledges durable facts',
   '(preferences, project decisions, corrections) but stores nothing until a dedicated memory-write interface lands.',
 ].join(' ');
 
-/**
- * Turn a memory-feature failure into the message a tool call should fail with.
- *
- * @param error - whatever the search call threw
- */
-export function toolFailure(error: unknown): Error {
-  if (error instanceof MemoryError) {
-    if (error.code === 'unconfigured') {
-      return new Error(
-        `AgentArts memory is not configured: ${error.message}. Export AGENTARTS_MEMORY_SPACE_ID and HUAWEICLOUD_SDK_MEMORY_API_KEY.`,
-      );
-    }
-    return new Error(error.message);
-  }
-  return error instanceof Error ? error : new Error(String(error));
-}
-
 /** Execution context of a tool call, carrying the current agent session. */
 interface ToolExec {
-  agent?: { session?: { id?: unknown } };
+  agent?: { session?: Session };
+}
+
+/** Validated canonical tool output is the input to both DSH projections. */
+function searchOutput(value: unknown) {
+  const result = value as {
+    already_in_context: number;
+    results: Array<{
+      id: string;
+      version: string;
+      score: number;
+      content: string;
+      strategy_type: string;
+    }>;
+  };
+  const hits = result.results.map(({ strategy_type, ...hit }) => ({
+    ...hit,
+    strategyType: strategy_type,
+  }));
+  return { hits, skipped: result.already_in_context };
 }
 
 /**
  * @param ctx - Cordis plugin context
  * @param client - the shared AgentArts data-plane client
  * @param config - resolved configuration
- * @param actorFor - exact-session actor resolver
+ * @param context - shared view of committed recall and search messages
  */
 export function applyTools(
   ctx: ToolContext,
   client: AgentArtsMemoryClient,
   config: ResolvedMemoryConfig,
-  actorFor: ActorResolver = () => config.actorId,
+  context: RecallContext,
 ): void {
   own(ctx, () =>
     ctx.tools.register({
       name: 'huawei_memory_search',
       description:
-        'Search the shared cloud long-term memory (Huawei Cloud AgentArts) by semantic similarity and return the best matching remembered facts with their scores.',
+        'Search the shared cloud long-term memory (Huawei Cloud AgentArts) by semantic similarity and return matching facts with their scores. Matches already in context are counted in already_in_context and omitted from results.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -108,35 +112,38 @@ export function applyTools(
         schema: {
           type: 'object',
           additionalProperties: false,
-          required: ['results', 'total'],
+          required: ['results', 'total', 'already_in_context'],
           properties: {
             total: { type: 'integer' },
+            already_in_context: { type: 'integer' },
             results: {
               type: 'array',
               items: {
                 type: 'object',
                 additionalProperties: false,
-                required: ['score', 'content', 'strategy_type', 'id'],
+                required: ['score', 'content', 'strategy_type', 'id', 'version'],
                 properties: {
                   score: { type: 'number' },
                   content: { type: 'string' },
                   strategy_type: { type: 'string' },
                   id: { type: 'string' },
+                  version: { type: 'string' },
                 },
               },
             },
           },
         },
         render(_args: unknown, value: unknown) {
-          const hits = Array.isArray((value as { results?: unknown })?.results)
-            ? ((value as { results: unknown[] }).results as Array<Record<string, unknown>>)
-            : [];
-          if (hits.length === 0) return [{ type: 'text', text: 'No matching memory found.' }];
-          const lines = hits.map((hit) => {
-            const type = hit.strategy_type === '' ? 'memory' : String(hit.strategy_type);
-            return `- [${Number(hit.score).toFixed(2)}] (${type}) ${hit.content}`;
-          });
-          return [{ type: 'text', text: lines.join('\n') }];
+          const { hits, skipped } = searchOutput(value);
+          const lines = hits.map(renderMemory);
+          if (skipped)
+            lines.unshift(
+              `${skipped} matching ${skipped === 1 ? 'memory is' : 'memories are'} already in the current context.`,
+            );
+          return [{ type: 'text', text: lines.join('\n') || 'No matching memory found.' }];
+        },
+        presentationMeta(_args: unknown, value: unknown) {
+          return { agentartsMemory: { memories: searchOutput(value).hits.map(memoryRef) } };
         },
       },
       async execute(args: unknown, exec: unknown) {
@@ -148,9 +155,13 @@ export function applyTools(
         const strategyType = typeof raw.strategy_type === 'string' ? raw.strategy_type : undefined;
 
         try {
-          const actorId = actorFor((exec as ToolExec | undefined)?.agent?.session);
-          if (actorId === null)
-            throw new Error('Memory actor is unavailable for this subagent session');
+          const session = (exec as ToolExec | undefined)?.agent?.session;
+          if (!matchesSessionActor(ctx, session, config.actorId)) {
+            throw new MemoryError(
+              'conflict',
+              'Session actor unavailable or different from the configured memory actor',
+            );
+          }
           // An explicit search is allowed the operator timeout: the short recall
           // deadline exists to protect an automatic step, not a call the model
           // (or the operator) decided to make.
@@ -159,15 +170,18 @@ export function applyTools(
             topK: topK ?? config.recall.topK,
             minScore: config.recall.minScore,
             strategyType,
-            actorId: actorId ?? config.actorId,
+            actorId: config.actorId,
             assistantId: config.assistantId,
             rerank: config.rerank,
           });
           const timeout = AbortSignal.timeout(config.timeoutMs);
           const hits = normalizeSearchResponse(await client.searchMemories(body, timeout));
+          const { total, fresh } = await context.select(session, hits);
           return {
-            total: hits.length,
-            results: hits.map((hit) => ({
+            total,
+            already_in_context: total - fresh.length,
+            results: fresh.map((hit) => ({
+              version: hit.version ?? '',
               score: hit.score,
               content: hit.content,
               strategy_type: hit.strategyType,
@@ -175,7 +189,7 @@ export function applyTools(
             })),
           };
         } catch (error) {
-          throw toolFailure(error);
+          throw classifyFailure(error, 'memory search');
         }
       },
     }),

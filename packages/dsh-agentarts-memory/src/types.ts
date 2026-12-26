@@ -36,6 +36,7 @@ export interface ToolDefinition {
   output?: {
     schema: Record<string, unknown>;
     render?(args: unknown, value: unknown): ToolRenderBlock[];
+    presentationMeta?(args: unknown, value: unknown): unknown;
   };
   execute(args: unknown, exec: unknown): Promise<unknown>;
 }

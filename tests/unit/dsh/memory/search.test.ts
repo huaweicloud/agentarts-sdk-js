@@ -6,7 +6,7 @@
 
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { RECORD, startStub } from './stub.js';
 
 import {
   buildSearchBody,
@@ -21,78 +21,6 @@ import {
   resolveMemoryEndpoint,
 } from '../../../../packages/dsh-agentarts-memory/src/shared/agentarts-memory-client.js';
 import { CredentialProvider } from '../../../../packages/dsh-agentarts-memory/src/shared/credential-provider.js';
-
-const RECORD = {
-  id: 'mem-1',
-  content: '用户偏好 TypeScript 做新项目',
-  strategy_type: 'user_preference',
-};
-
-/** One request recorded by the stub server. */
-interface RecordedRequest {
-  method: string | undefined;
-  url: string | undefined;
-  authorization: string | undefined;
-  contentType: string | undefined;
-  body: any;
-}
-
-/**
- * Start a stub server that records requests and answers with one canned body.
- *
- * @param options - status, body, delay, extra headers, and a per-request body
- *   override keyed by the request url
- */
-async function startStub(
-  options: {
-    status?: number;
-    body?: unknown;
-    delayMs?: number;
-    headers?: Record<string, string>;
-    responseFor?: (url: string | undefined) => unknown;
-  } = {},
-) {
-  const requests: RecordedRequest[] = [];
-  const status = options.status ?? 200;
-  const body = options.body ?? { records: [{ record: RECORD, score: 0.91 }] };
-
-  const server = createServer((request, response) => {
-    let raw = '';
-    request.on('data', (chunk) => {
-      raw += chunk;
-    });
-    request.on('end', () => {
-      requests.push({
-        method: request.method,
-        url: request.url,
-        authorization: request.headers.authorization,
-        contentType: request.headers['content-type'],
-        body: raw === '' ? undefined : JSON.parse(raw),
-      });
-      const send = () => {
-        response.writeHead(status, {
-          'content-type': 'application/json',
-          ...(options.headers ?? {}),
-        });
-        response.end(
-          status === 204
-            ? undefined
-            : JSON.stringify(options.responseFor?.(request.url) ?? body),
-        );
-      };
-      if (options.delayMs !== undefined) setTimeout(send, options.delayMs);
-      else send();
-    });
-  });
-
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address() as { port: number };
-  return {
-    url: `http://127.0.0.1:${port}`,
-    requests,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
-  };
-}
 
 // Empty config env keeps a developer's exported AGENTARTS_MEMORY_* out of the
 // assertions; the client below carries only the stub key.
@@ -178,7 +106,7 @@ test('normalizeSearchResponse accepts records and results envelopes', () => {
 test('searchMemories sends the Bearer header and the expected body', async () => {
   const stub = await startStub();
   try {
-    const config = resolveConfig({ spaceId: 'space-1', apiKeyEnv: 'STUB_KEY', endpoint: stub.url }, {});
+    const config = resolveConfig({}, {});
     const hits = normalizeSearchResponse(
       await clientFor(stub.url).searchMemories(
         buildSearchBody({
@@ -259,9 +187,15 @@ test('classifyFailure maps a severed connection (status 0) to network', async ()
 test('classifyFailure maps timeouts and aborts by name', () => {
   const timeout = classifyFailure(new Error('x', { cause: undefined }), 'memory search');
   assert.equal(timeout.code, 'network');
-  const named = classifyFailure(Object.assign(new Error('too slow'), { name: 'TimeoutError' }), 'memory search');
+  const named = classifyFailure(
+    Object.assign(new Error('too slow'), { name: 'TimeoutError' }),
+    'memory search',
+  );
   assert.equal(named.code, 'timeout');
-  const aborted = classifyFailure(Object.assign(new Error('stopped'), { name: 'AbortError' }), 'memory search');
+  const aborted = classifyFailure(
+    Object.assign(new Error('stopped'), { name: 'AbortError' }),
+    'memory search',
+  );
   assert.equal(aborted.code, 'aborted');
   const passthrough = classifyFailure(new MemoryError('unconfigured', 'no key'), 'memory search');
   assert.equal(passthrough.code, 'unconfigured');

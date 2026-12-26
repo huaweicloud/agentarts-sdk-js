@@ -29,13 +29,9 @@ DeepSeek Harness (DSH) 的 AgentArts 记忆插件：会话事件持久化到云�
 | 提取标记 | `skip_extract`（按行判定，见 EXTRACTION.md） |
 | 身份标记 | `actor_id` / `assistant_id`（创建 Session 与每行） |
 
-> 合并前的 `capture`（会话结束后重推对话供提取）已移除：它正是抽取开关要消除的
-> 重复上报路径。`huawei_memory_save` 曾走的独立 `memory-` 前缀命名空间也已移除：
-> 记忆写入将基于专门的接口重新实现。
-
 ## 安装与启动
 
-插件运行使用[工作区要求的 Node.js 版本](../../package.json)（Node 20+）。从源码构建
+插件支持 Node.js 20 及以上版本。使用 Node 20 时，当前依赖 `undici` 要求至少 20.18.1。从源码构建
 时在 `agentarts-sdk-js` 根目录运行 `pnpm install --frozen-lockfile`，再到本包目录
 运行 `pnpm build`。
 
@@ -98,10 +94,16 @@ dsh --profile tui
         enabled: true
 ```
 
-`actorId` / `assistantId` 是**平台身份**，提到顶层与 `spaceId`、`endpoint` 同级：
-持久化层创建 Session、上报每条消息行，以及记忆检索，都用这同一对身份。
+插件只从顶层配置和环境变量解析 `actorId`、`assistantId`、`spaceId` 和 `endpoint`。
+旧版 `memory` 下的同名字段会被忽略。创建 Session、上报消息和检索共用同一对平台身份。
 
-最简单的开关是 **Plugins** 列表里该行的 toggle——卸载插件而不改配置。
+Managed Chat 应为不同用户配置独立的插件实例。宿主提供的会话用户必须与该实例的
+`actorId` 一致。身份不匹配、子代理缺少归属或查询身份失败时，实时会话日志仍按实例身份
+持久化，相关事件跳过记忆提取，自动召回跳过，显式检索返回 `MemoryError`（`conflict`）。
+
+配置行 ID 保持为 `dsh-agentarts-memory`，已有的按 ID 配置无需迁移。
+如果同一 profile 还加载了旧包 `@agentarts/dsh-agentarts-memory`，即使旧行已禁用，
+两行同名也会使 **Plugins** 列表中的开关不可用。移除旧包的加载项后即可使用该开关。
 
 ## 记忆功能能做什么 / 不能做什么
 
@@ -110,14 +112,23 @@ dsh --profile tui
 | 记忆提取 | `extract.enabled` / `extract.types` | 开启后合格的新增行写 `skip_extract: false`，平台从会话日志提取；关闭时全部行保持 `true`。判定规则见 [EXTRACTION.md](EXTRACTION.md) |
 | 记忆功能整体 | `memory.enabled` | `false` 时什么都不注册，只有会话持久化（含提取开关） |
 | 工具 | `memory.tools.enabled` | `huawei_memory_search`（语义检索）。`huawei_memory_save` 当前为 no-op 占位：不写任何云路径，仅确认收到；记忆写入将改用专门接口 |
-| 召回 | `memory.recall.mode` | 默认 `tool`：不注入，告知模型记忆存在，由它决定何时搜索。`auto`：每轮第一步前搜索并前置注入最佳命中。`off`：无召回、无提示 |
+| 召回 | `memory.recall.mode` | 默认 `tool`：不注入，告知模型记忆存在，由它决定何时搜索。`auto`：仅在每轮第一步获准进入后搜索并前置注入最佳命中。`off`：无召回、无提示 |
 
 召回是尽力而为：所有失败路径静默放行（召回跳过），云服务故障永远不会打断对话。
 召回用独立的短截止时间（`recall.timeoutMs`，默认 1000ms，因为它挡在模型前面）；
 检索用 `timeoutMs`（5000ms）。开启提取后，工具参数与结果可能进入记忆，请先确认
 记忆库的敏感内容策略。
 
-不提供的：召回记忆无引用回溯；无平台合并/去重的控制；无删除工具；不是实时数据源。
+插件不提供来源回溯或删除工具，也不控制平台侧的记忆合并与去重。
+
+### 有效上下文内的召回去重
+
+自动召回和 `huawei_memory_search` 共享当前 DSH Session 的可见记忆。相同 ID 的记忆只在版本更新后补充，旧缓存命中不会覆盖已注入的新版本。检索仍然执行，自动召回的查询缓存仍按 `cacheMs` 生效。每次都用当前上下文过滤命中，再计算自动注入预算。
+
+- 版本取 `updated_at`，缺失或无法解析时取 `created_at`。两者都不可用时版本为空，按 ID 去重，有时间的版本优先。缺失 ID 时用归一化正文的摘要代替 ID。不同 ID 即使正文相同也独立处理。
+- 单次返回同一 ID 多条时保留最新版本，同版本取最高分。工具输出的 `total` 是合并后、按上下文过滤前的命中数，`already_in_context` 是已在上下文中的条数，`results` 只包含剩余条目，每项增加 `version`。例如命中 3 条且都已可见时，返回 `{"total":3,"already_in_context":3,"results":[]}`，模型会收到已在上下文中的提示。
+- 仅已提交且仍保留完整召回行的消息参与去重。预算截断、未提交或已被压缩移除的条目可以再次召回。摘要转述、旧版无引用消息、程序调用（PTC）中仅写入子调用日志的内容均不计入。程序自行打印或改写的结果若没有随最终消息保留引用，也无法按 ID 识别。
+- 会话恢复、插件重载和 fork 后，首次有命中时按有效上下文重建索引。未关联 Session 的独立工具调用只合并本次命中。
 
 ## 会话持久化要点
 
@@ -138,14 +149,14 @@ pnpm vitest run tests/unit/dsh
 
 ## 设计注记
 
-- **注入发生在 `agent/pre-step`，不在系统提示段**。段提供者是同步的，而 AgentArts
-  搜索是 HTTP；`agent/pre-step` 正是可以替换进入某步消息的瀑布。
-- **注入上下文是冻结的、带标识的 user 消息**；来源声明写在文本里。
-- **按 agent 去重**：多步轮次不会重复注入同一条记忆；被 token 预算截断的命中留在
-  后续步骤仍可用。
+- **自动召回**在 `agent/pre-step` 中等待后续插件的决定。拒绝或清空消息时不检索。
+  检索使用获准进入的用户文本，保留其他插件的消息改写和请求选项。
+- **注入消息**使用 `role=user`、`source.kind=agentarts-memory` 和 `source.form=recall`。
+  该消息可随会话恢复，但不作为用户输入再次提取。
+- **会话索引**由 `src/memory/context.ts` 按需维护。普通追加只读取新增事件，单节点替换撤销旧引用并核对新正文。范围压缩或无法定位的内容投影变化按当前有效节点分段重建。索引只驻留内存，引用随原消息保存。
 - **提取随日志，不再单独上报**：原 `capture` 路径（会话结束后重推对话）已移除，
   抽取完全由 `skip_extract` 行标记驱动；工具调用与结果通过带标记的提取文本段
-  进入记忆，shell 输出等非文本内容不进入提取副本。
+  进入记忆，非文本内容不进入提取副本。
 - **平台身份贯穿两层**：Session 创建与每条消息行都带 `actor_id` / `assistant_id`
   （顶层 `actorId` / `assistantId` 配置，env 优先），与原生 toolkit 的归属模型一致。
 - **`huawei_memory_save` 是 no-op 占位**：记忆写入不再走会话消息流（add_messages），
@@ -153,6 +164,6 @@ pnpm vitest run tests/unit/dsh
 - **一条传输贯穿两层**：会话持久化与记忆功能共用同一个数据面客户端
   （`src/shared/agentarts-memory-client.ts`，包装 AgentArts SDK：IAM 签名、重试、
   幂等对账）。记忆特性直接调它：请求/响应形状是纯函数
-  （`src/memory/search-shape.ts`），失败统一分类为 `MemoryError`
+  （`src/memory/search-shape.ts`），显式检索失败统一分类为 `MemoryError`
   （`src/memory/failure.ts`），召回短超时与检索超时由各自调用点显式持有。
 - **线上格式是转写而非导入**：请求形状复制自 SDK 源码；后端变化时改一个文件。

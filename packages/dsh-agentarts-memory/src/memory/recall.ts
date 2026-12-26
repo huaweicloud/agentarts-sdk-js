@@ -12,16 +12,18 @@
  *   every other plugin's rewrite.
  * - The `enter` decision carries a complete, identified, frozen message batch,
  *   so the injected message is built and frozen here.
- * - Every failure degrades to `next()`: memory recall must never be able to
+ * - Every recall failure preserves the downstream decision: memory recall must never be able to
  *   break a conversation.
  *
  * @module dsh-agentarts-memory/memory/recall
  */
 
 import { randomUUID } from 'node:crypto';
+import type { Session } from '@deepseek-ai/dsh-session';
+import { memoryRef, renderMemory, type MemoryRef, type RecallContext } from './context.js';
 
-import { effectiveActorId, type ActorResolver } from './actor.js';
-import type { Readiness, ResolvedMemoryConfig } from './memory-config.js';
+import { matchesSessionActor } from '../shared/actor.js';
+import type { ResolvedMemoryConfig } from './memory-config.js';
 import type { MemoryHit } from './search-shape.js';
 import { buildSearchBody, normalizeSearchResponse } from './search-shape.js';
 import type { AgentArtsMemoryClient } from '../shared/agentarts-memory-client.js';
@@ -35,18 +37,19 @@ export const RECALL_MARKER = '[AgentArts memory]';
 
 /** One message entering a step, as carried by the pre-step payload. */
 interface PendingMessage {
+  source?: { kind?: string };
   content?: unknown;
 }
 
 /** The agent of a pre-step payload, carrying its DSH session. */
 interface PreStepAgent {
-  session?: unknown;
+  session?: Session;
 }
 
 /** The pre-step waterfall payload. */
 interface PreStepPayload {
+  step: number;
   agent?: PreStepAgent;
-  messages?: readonly PendingMessage[];
 }
 
 /** The frozen user message carrying the recall block. */
@@ -54,7 +57,13 @@ export interface RecallMessage {
   id: string;
   role: 'user';
   content: Array<{ type: 'text'; text: string }>;
-  source: { kind: 'user' };
+  source: { kind: 'agentarts-memory'; form: 'recall'; memories?: readonly MemoryRef[] };
+}
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'agentarts-memory': RecallMessage['source'];
+  }
 }
 
 /** Result of {@link renderRecallBlock}: the text plus the hits it contains. */
@@ -96,7 +105,7 @@ export function extractQuery(messages: unknown): string {
  * Render the recall block, dropping low-score hits and respecting a token
  * budget. Returns the rendered text plus the exact hits written into it, so the
  * caller can mark only those as injected — a hit truncated by the budget stays
- * eligible for a later step.
+ * eligible for a later turn.
  *
  * @param hits - search hits to render
  * @param limits - budget and score floor
@@ -125,9 +134,7 @@ export function renderRecallBlock(
   let used = header.length;
 
   for (const hit of usable) {
-    const type =
-      hit.strategyType === undefined || hit.strategyType === '' ? 'memory' : hit.strategyType;
-    const line = `- [${(hit.score ?? 0).toFixed(2)}] (${type}) ${hit.content}`;
+    const line = renderMemory(hit);
     if (used + line.length + 1 > budgetChars) break;
     lines.push(line);
     included.push(hit);
@@ -141,25 +148,30 @@ export function renderRecallBlock(
 /**
  * Build one frozen, identified user message carrying plugin-injected context.
  *
- * `source.kind` is `user` because that is the only 4-value union this DSH build
- * declares for `MessageSource` (`user` / model / `tool` / `system-prompt`) and
- * the pre-step contract accepts `UserMessage`s only. Provenance is stated in
- * the text instead.
+ * DSH user-role messages carry a producer-specific source. The codec only
+ * admits real user input for extraction, including after replay.
  *
  * @param text - rendered context block
+ * @param included - only those hits that fit the budget
  * @returns frozen UserMessage
  */
-export function createRecallMessage(text: string): RecallMessage {
-  const message = {
+export function createRecallMessage(text: string, included: MemoryHit[] = []): RecallMessage {
+  const message: RecallMessage = {
     id: randomUUID(),
-    role: 'user' as const,
-    content: [{ type: 'text' as const, text }],
-    source: { kind: 'user' as const },
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: {
+      kind: 'agentarts-memory',
+      form: 'recall',
+      ...(included.length
+        ? { memories: Object.freeze(included.map((hit) => Object.freeze(memoryRef(hit)))) }
+        : {}),
+    },
   };
   Object.freeze(message.content[0]);
   Object.freeze(message.content);
   Object.freeze(message.source);
-  return Object.freeze(message) as RecallMessage;
+  return Object.freeze(message);
 }
 
 /**
@@ -168,18 +180,14 @@ export function createRecallMessage(text: string): RecallMessage {
  * @param ctx - Cordis plugin context
  * @param client - the shared AgentArts data-plane client
  * @param config - resolved configuration
- * @param readiness - result of `checkReady` at activation
- * @param actorFor - exact-session actor resolver
+ * @param context - shared view of committed recall and search messages
  */
 export function applyRecall(
   ctx: CordisContext,
   client: AgentArtsMemoryClient,
   config: ResolvedMemoryConfig,
-  readiness: Readiness,
-  actorFor: ActorResolver = () => undefined,
+  context: RecallContext,
 ): void {
-  /** Per-agent set of already-injected memory texts, so a multi-step turn does not repeat itself. */
-  const injected = new WeakMap<object, Set<string>>();
   /** Actor + query → hits cache. Results must never cross user boundaries. */
   const cache = new Map<string, { at: number; hits: MemoryHit[] }>();
 
@@ -211,41 +219,44 @@ export function applyRecall(
     return hits;
   };
 
-  ctx.on('agent/pre-step', async (payload: PreStepPayload, next: () => unknown) => {
-    if (!readiness.ok || !config.recall.enabled) return next();
+  type Decision =
+    | { kind: 'reject' }
+    | { kind: 'enter'; messages: readonly PendingMessage[]; startsRequestSeries?: true };
+
+  ctx.on('agent/pre-step', async (payload: PreStepPayload, next: () => Promise<Decision>) => {
+    // Admission belongs to the whole waterfall. Never retry or swallow a downstream error.
+    const decision = await next();
+    if (decision.kind !== 'enter' || payload.step !== 1 || !decision.messages.length)
+      return decision;
 
     try {
-      const agent = payload?.agent;
-      const actorId = effectiveActorId(actorFor(agent?.session), config);
-      if (actorId === null) return next();
-      const query = extractQuery(payload?.messages);
-      if (query.length < config.recall.minQueryChars) return next();
+      const { agent } = payload;
+      const { actorId } = config;
+      if (!matchesSessionActor(ctx, agent?.session, actorId)) return decision;
+      // Search the admitted user input only. Other listeners can redact text
+      // or append runtime context that must not become a search query.
+      const query = extractQuery(
+        decision.messages.filter(
+          (message) => message.source === undefined || message.source.kind === 'user',
+        ),
+      );
+      if (!query || query.length < config.recall.minQueryChars) return decision;
 
       const hits = await search(actorId, query);
-      let seen = agent === undefined ? undefined : injected.get(agent);
-      if (agent !== undefined && seen === undefined) {
-        seen = new Set<string>();
-        injected.set(agent, seen);
-      }
-
-      const fresh = (hits ?? []).filter((hit) => seen === undefined || !seen.has(hit.content));
+      const { fresh } = await context.select(agent?.session, hits);
       const { block, included } = renderRecallBlock(fresh, {
         tokenBudget: config.recall.tokenBudget,
         minScore: config.recall.minScore,
       });
-      if (block === '') return next();
-
-      // Only hits that really entered the block are considered injected; a hit
-      // dropped by the token budget stays eligible for a later step.
-      for (const hit of included) seen?.add(hit.content);
+      if (block === '') return decision;
 
       return {
-        kind: 'enter',
-        messages: [createRecallMessage(block), ...(payload.messages ?? [])],
+        ...decision,
+        messages: [createRecallMessage(block, included), ...decision.messages],
       };
     } catch {
       // Degrade silently: recall is an optimisation, never a dependency.
-      return next();
+      return decision;
     }
   });
 }

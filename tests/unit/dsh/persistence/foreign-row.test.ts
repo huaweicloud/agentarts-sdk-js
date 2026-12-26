@@ -11,7 +11,7 @@ import {
 } from '../../../../packages/dsh-agentarts-memory/src/persistence/journal.js';
 
 // A Message row that another writer appended to the same cloud Session must be
-// reported as a foreign row. The memory features push plain dialogue rows — no
+// reported as a foreign row. Other writers may push plain dialogue rows — no
 // harness metadata, no skip_extract — and the runtime codec cannot decode them.
 
 // What the session persistence layer writes.
@@ -32,7 +32,7 @@ const runtimeRow = {
   seq: 1,
 };
 
-// What the memory features write into the same Space.
+// What another writer might write into the same Space.
 const memoryRow = {
   role: 'user',
   parts: [{ type: 'text', text: '你好' }],

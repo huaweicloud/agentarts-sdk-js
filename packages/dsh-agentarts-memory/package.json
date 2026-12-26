@@ -17,6 +17,7 @@
     "README.md",
     "LICENSE",
     "CODEC.md",
+    "EXTRACTION.md",
     "cordis.patch.yml",
     "locale",
     "icon.svg"

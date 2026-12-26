@@ -1,3 +1,4 @@
+import { matchesSessionActor } from '../shared/actor.js';
 import { randomUUID } from 'node:crypto';
 import {
   SessionPersistence,
@@ -74,8 +75,11 @@ export class DshSessionPersistence extends SessionPersistence {
     ctx.on('session/event', (session: { id: string }, event: SessionEvent) => {
       const handle = this.writers.get(session.id);
       if (handle && !handle.closed) {
+        // Snapshot the binding before a queued event can outlive its turn.
+        const allowExtraction =
+          !journal.actorId || matchesSessionActor(ctx, session, journal.actorId);
         handle
-          .appendLive(event)
+          .appendLive(event, allowExtraction)
           .catch((error: unknown) =>
             ctx.logger.error(`Session persistence failed for ${session.id}: ${error}`),
           );
@@ -349,14 +353,15 @@ class DshSessionHandle implements SessionHandle {
   }
 
   /** One live event from the `session/event` listener; a synchronous failure latches the queue. */
-  async appendLive(event: SessionEvent): Promise<void> {
-    return this.#append([event], {}, true);
+  async appendLive(event: SessionEvent, allowExtraction = true): Promise<void> {
+    return this.#append([event], {}, true, allowExtraction);
   }
 
   async #append(
     events: readonly SessionEvent[],
     options: { signal?: AbortSignal },
     live: boolean,
+    allowExtraction = true,
   ): Promise<void> {
     this.check('append', true);
     options.signal?.throwIfAborted();
@@ -367,7 +372,13 @@ class DshSessionHandle implements SessionHandle {
       if (!batch.length) return;
       assertContiguous(this.id, batch, batch[0].seq);
       if (!this.deferredSeed)
-        pending = this.writer.append(records(batch), batch[0].seq, undefined, options.signal);
+        pending = this.writer.append(
+          records(batch),
+          batch[0].seq,
+          undefined,
+          options.signal,
+          allowExtraction,
+        );
     } catch (error) {
       // Record synchronous listener failures before a same-turn flush can run.
       if (live) this.writer.fail(error);

@@ -1,19 +1,14 @@
 import { test } from 'vitest';
+import { parse } from 'yaml';
 import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 
 import {
-  checkReady,
-  describeSwitches,
   ENV_ENDPOINT,
-  ENV_REGION,
-  ENV_REGION_ALT,
-  ENV_REGION_OS,
   ENV_RERANK,
   ENV_SPACE_ID,
   ENV_USER_ID,
   resolveConfig,
-  resolveRegion,
   resolveRerank,
   STRATEGY_TYPES,
   type RawMemoryConfig,
@@ -25,8 +20,6 @@ test('resolveConfig fills every default', () => {
   const config = resolveConfig(undefined, {});
   assert.equal(config.enabled, true);
   assert.equal(config.spaceId, '');
-  assert.equal(config.apiKeyEnv, 'HUAWEICLOUD_SDK_MEMORY_API_KEY');
-  assert.equal(config.region, 'cn-southwest-2');
   assert.equal(config.actorId, 'dsh-user');
   assert.equal(config.endpoint, '');
   assert.equal(config.rerank, true);
@@ -69,74 +62,52 @@ test('resolveConfig reads deployment coordinates from the environment', () => {
     {},
     {
       [ENV_SPACE_ID]: '  env-space  ',
-      [ENV_REGION]: 'cn-north-4',
       [ENV_ENDPOINT]: 'https://memory.internal.example',
       [ENV_USER_ID]: 'env-user',
       [ENV_RERANK]: 'false',
     },
   );
   assert.equal(config.spaceId, 'env-space');
-  assert.equal(config.region, 'cn-north-4');
   assert.equal(config.endpoint, 'https://memory.internal.example');
   assert.equal(config.actorId, 'env-user');
   assert.equal(config.rerank, false);
 });
 
-test('the environment wins over the patch row (hosted deployment contract)', () => {
-  const config = resolveConfig(
-    {
-      spaceId: 'row-space',
-      region: 'row-region',
-      endpoint: 'https://row.example',
-      actorId: 'row-user',
-      rerank: false,
-    },
+test('only the root row supplies coordinates and identity, with environment taking precedence', () => {
+  const root = {
+    spaceId: 'row-space',
+    endpoint: 'https://row.example',
+    actorId: 'row-user',
+    assistantId: 'row-bot',
+  };
+  const legacy = wrong({
+    spaceId: 'old',
+    actorId: 'old',
+    assistantId: 'old',
+    endpoint: 'old',
+    rerank: false,
+  });
+  const config = resolveConfig(legacy, {}, root);
+  assert.equal(config.spaceId, root.spaceId);
+  assert.equal(config.endpoint, root.endpoint);
+  assert.equal(config.actorId, root.actorId);
+  assert.equal(config.assistantId, root.assistantId);
+  assert.equal(config.rerank, false);
+  const hosted = resolveConfig(
+    legacy,
     {
       [ENV_SPACE_ID]: 'env-space',
-      [ENV_REGION]: 'env-region',
       [ENV_ENDPOINT]: 'https://env.example',
       [ENV_USER_ID]: 'env-user',
       [ENV_RERANK]: '1',
     },
+    root,
   );
-  assert.equal(config.spaceId, 'env-space');
-  assert.equal(config.region, 'env-region');
-  assert.equal(config.endpoint, 'https://env.example');
-  assert.equal(config.actorId, 'env-user');
-  assert.equal(config.rerank, true);
-});
-
-test('the patch row is the fallback when the environment is empty', () => {
-  const config = resolveConfig(
-    {
-      spaceId: 'row-space',
-      region: 'row-region',
-      actorId: 'row-user',
-      endpoint: 'https://row.example',
-    },
-    {},
-  );
-  assert.equal(config.spaceId, 'row-space');
-  assert.equal(config.region, 'row-region');
-  assert.equal(config.actorId, 'row-user');
-  assert.equal(config.endpoint, 'https://row.example');
-});
-
-test('resolveRegion follows the SDK chain and keeps the row as fallback', () => {
-  assert.equal(
-    resolveRegion(
-      { region: 'row' },
-      { [ENV_REGION]: 'a', [ENV_REGION_ALT]: 'b', [ENV_REGION_OS]: 'c' },
-    ),
-    'a',
-  );
-  assert.equal(
-    resolveRegion({ region: 'row' }, { [ENV_REGION_ALT]: 'b', [ENV_REGION_OS]: 'c' }),
-    'b',
-  );
-  assert.equal(resolveRegion({ region: 'row' }, { [ENV_REGION_OS]: 'c' }), 'c');
-  assert.equal(resolveRegion({ region: 'row' }, {}), 'row');
-  assert.equal(resolveRegion(undefined, {}), 'cn-southwest-2');
+  assert.equal(hosted.spaceId, 'env-space');
+  assert.equal(hosted.endpoint, 'https://env.example');
+  assert.equal(hosted.actorId, 'env-user');
+  assert.equal(hosted.assistantId, root.assistantId);
+  assert.equal(hosted.rerank, true);
 });
 
 test('resolveRerank accepts only the documented boolean spellings', () => {
@@ -153,14 +124,12 @@ test('resolveConfig keeps explicit switches and clamps numbers', () => {
   const config = resolveConfig(
     {
       enabled: false,
-      spaceId: '  sp-123  ',
       recall: { enabled: false, topK: 999, minScore: 9, cacheMs: -1, timeoutMs: 1 },
       tools: { enabled: false },
     },
     {},
   );
   assert.equal(config.enabled, false);
-  assert.equal(config.spaceId, 'sp-123');
   assert.equal(config.recall.enabled, false);
   assert.equal(config.recall.topK, 50);
   assert.equal(config.recall.minScore, 1);
@@ -177,36 +146,6 @@ test('resolveConfig ignores wrong types instead of throwing', () => {
   assert.equal(config.enabled, true);
   assert.equal(config.timeoutMs, 5000);
   assert.equal(config.recall.topK, 5);
-});
-
-test('checkReady reports the first missing piece', () => {
-  const env = { HUAWEICLOUD_SDK_MEMORY_API_KEY: 'k' };
-  assert.deepEqual(checkReady(resolveConfig({ spaceId: 'sp-1' }, env), env), { ok: true });
-  assert.equal(checkReady(resolveConfig({ enabled: false, spaceId: 'sp-1' }, env), env).ok, false);
-  assert.match(
-    (checkReady(resolveConfig({}, env), env) as { reason: string }).reason,
-    /AGENTARTS_MEMORY_SPACE_ID/,
-  );
-  assert.match(
-    (checkReady(resolveConfig({ spaceId: 'sp-1' }, {}), {}) as { reason: string }).reason,
-    /HUAWEICLOUD_SDK_MEMORY_API_KEY/,
-  );
-});
-
-test('checkReady honours a renamed apiKeyEnv', () => {
-  const config = resolveConfig({ spaceId: 'sp-1', apiKeyEnv: 'MY_KEY' }, {});
-  assert.equal(checkReady(config, { MY_KEY: 'v' }).ok, true);
-  assert.equal(checkReady(config, { HUAWEICLOUD_SDK_MEMORY_API_KEY: 'v' }).ok, false);
-});
-
-test('describeSwitches lists the switches', () => {
-  const text = describeSwitches(resolveConfig({ recall: { enabled: false } }, {}));
-  assert.match(text, /plugin on/);
-  assert.match(text, /tools on/);
-  assert.match(text, /recall off/);
-  assert.doesNotMatch(text, /capture/);
-  assert.match(describeSwitches(resolveConfig({ recall: { mode: 'tool' } }, {})), /recall tool/);
-  assert.match(describeSwitches(resolveConfig({ recall: { mode: 'off' } }, {})), /recall off/);
 });
 
 test('strategy types match the backend vocabulary', () => {
@@ -235,5 +174,24 @@ test('no absolute machine path is baked into the sources', async () => {
   for (const file of files) {
     const text = await readFile(file, 'utf8');
     assert.ok(!text.includes('/Users/'), `${file.pathname} must not contain an absolute home path`);
+  }
+});
+
+test('the bundle preserves the original row ID and ships the linked documentation', async () => {
+  const base = new URL('../../../../packages/dsh-agentarts-memory/', import.meta.url);
+  const read = (path: string) => readFile(new URL(path, base), 'utf8');
+  const patches = parse(await read('cordis.patch.yml'));
+  const disabled = patches
+    .filter((patch: { disabled?: boolean }) => patch.disabled)
+    .map((patch: { id: string }) => patch.id);
+  assert.ok(disabled.includes('dsh-agentarts-memory'));
+  const [row] = patches.flatMap((patch: { insert?: unknown[] }) => patch.insert ?? []);
+  const manifest = JSON.parse(await read('package.json'));
+  assert.equal(row.name, manifest.name);
+  assert.equal(row.id, 'dsh-agentarts-memory');
+  assert.ok((await read('README.md')).includes('- id: ' + row.id));
+  for (const path of ['README.md', 'CODEC.md', 'EXTRACTION.md']) {
+    assert.ok(manifest.files.includes(path));
+    assert.ok((await read(path)).length);
   }
 });

@@ -1,16 +1,10 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
-import { Context } from '@deepseek-ai/cordis';
+import { mountPersistence } from './mount.js';
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence';
 
-import { dshCodec } from '../../../../packages/dsh-agentarts-memory/src/persistence/message-codec.js';
-import { DshSessionPersistence } from '../../../../packages/dsh-agentarts-memory/src/persistence/session-persistence.js';
-import {
-  SessionJournal,
-  SessionSeedPendingError,
-  type MemoryStore,
-} from '../../../../packages/dsh-agentarts-memory/src/persistence/journal.js';
+import { SessionSeedPendingError } from '../../../../packages/dsh-agentarts-memory/src/persistence/journal.js';
 import { SessionStoreError } from '../../../../packages/dsh-agentarts-memory/src/shared/session-store-error.js';
 
 const id = 'fixture-session';
@@ -32,16 +26,6 @@ function session(initialCount = 0) {
 
 const notFound = (code: string) =>
   new SessionStoreError('not_found', 'Resource not found', { status: 404, code });
-
-/** Mount the persistence service on a fresh Cordis context over a fake store. */
-async function mountPersistence(store: unknown) {
-  const ctx = new Context();
-  await ctx.plugin(DshSessionPersistence, new SessionJournal(store as MemoryStore, dshCodec));
-  return {
-    persistence: ctx.sessionPersistence,
-    dispose: () => ctx.fiber.dispose(),
-  };
-}
 
 test('read open treats a confirmed missing Session as not found', async (t) => {
   const { persistence, dispose } = await mountPersistence({

@@ -1,4 +1,5 @@
 import { test } from 'vitest';
+import { createRecallMessage } from '../../../../packages/dsh-agentarts-memory/src/memory/recall.js';
 import assert from 'node:assert/strict';
 import { Context } from '@deepseek-ai/cordis';
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
@@ -9,6 +10,7 @@ import {
 } from '../../../../packages/dsh-agentarts-memory/src/persistence/journal.js';
 import {
   dshCodec,
+  createDshCodec,
   type DshEvent,
 } from '../../../../packages/dsh-agentarts-memory/src/persistence/message-codec.js';
 import { DshSessionPersistence } from '../../../../packages/dsh-agentarts-memory/src/persistence/session-persistence.js';
@@ -2071,4 +2073,54 @@ test('a close drains a running window immediately, sending the trickle as one ba
   await Promise.all([...pending, queue.close()]);
   assert.ok(Date.now() - begun < 30, 'close drives immediately instead of waiting for the window');
   assert.deepEqual(sent(store.line(id)), [[0, 6]], 'the whole trickle left as one request');
+});
+
+test('live extraction checks the exact session actor before batching', async (t) => {
+  const store = memoryStore({ header });
+  const ctx = new Context();
+  t.onTestFinished(() => ctx.fiber.dispose());
+  const session = { id };
+  let actor: string | null = 'different';
+  ctx.provide('agentartsMemoryActor', {
+    forSession: (current: unknown) => (current === session ? actor : null),
+  });
+  const codec = createDshCodec({ actorId: 'owner', assistantId: 'bot' });
+  await ctx.plugin(
+    DshSessionPersistence,
+    new SessionJournal(store, codec, { extractEnabled: true }),
+  );
+  const mounted = ctx as unknown as TestContext;
+  const handle = await mounted.sessionPersistence.create(header);
+  mounted.emit('session/event', session, liveUser(0));
+  actor = null;
+  mounted.emit('session/event', session, liveToolCall(1));
+  actor = 'owner';
+  mounted.emit('session/event', session, liveUser(2));
+  await handle.flush();
+  assert.deepEqual(rowFlags(store.line(id)), [true, true, false]);
+  assert.deepEqual(rowIds(store.line(id)), ['hmsg-0', 'hmsg-1', 'hmsg-2']);
+});
+
+test('a recalled block survives live DSH validation and replay without becoming user input', async (t) => {
+  const store = memoryStore({ header });
+  const ctx = await mount(t, store, { extractEnabled: true });
+  const handle = await ctx.sessionPersistence.create(header);
+  const recalled = createRecallMessage(
+    '[AgentArts memory]\n- [0.90] (semantic) a remembered fact',
+    [
+      {
+        id: 'm1',
+        version: '2026-12-26T00:00:00.000000000Z',
+        score: 0.9,
+        strategyType: 'semantic',
+        content: 'a remembered fact',
+      },
+    ],
+  );
+  ctx.emit('session/event', { id }, { ...liveUser(0), data: recalled });
+  ctx.emit('session/event', { id }, liveUser(1, '[AgentArts memory] literal user text'));
+  await handle.flush();
+  assert.deepEqual(rowFlags(store.line(id)), [true, false]);
+  const { events } = await handle.read();
+  assert.deepEqual(events[0].data, recalled);
 });

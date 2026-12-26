@@ -8,7 +8,7 @@
 - Message 行的 `id` 固定为 `hmsg-<offset>`，与事件 `seq` 一一对应。
 - 写入使用 POST `/messages`，批次带 `prev_seq`（批首事件的 `seq`）与 `idempotency_key`；读取按 `seq` 升序分页，每页最多 100 行，单批次字节上限 2 MiB。
 - 写入回执与范围回查逐行严格比较请求中的 `skip_extract` 布尔值；读取逐行校验 `seq` 连续性，要求 `skip_extract` 为布尔值，解码后再校验事件身份（见「解码与校验」）。
-- 云端 Session id 为 DSH session id 原样，会话持久化与记忆提取共用这一个流。同一 Space 内其他写入方（例如本插件的 `huawei_memory_save` 工具）必须使用带前缀的 Session id，两种编码不能混写同一个 Session。
+- 云端 Session id 为 DSH session id 原样，会话持久化与记忆提取共用这一个流。不同编码不能混写同一个 Session。`huawei_memory_save` 为占位工具，不创建 Session，也不写入消息。
 
 ## Message 行结构
 
@@ -16,6 +16,7 @@
 | --- | --- | --- |
 | `id` | `hmsg-<offset>` | 插件生成，与服务端 `seq` 一一对应 |
 | `role` | `user` / `assistant` / `tool` / `system` | 见「角色映射」 |
+| `actor_id` / `assistant_id` | 与创建 Session 时一致 | 由顶层配置和环境变量解析，兼容未携带身份的历史行 |
 | `parts` | 投影段 + 数据段 | 见「parts 编码」 |
 | `meta` | JSON 字符串 | `harness` 元数据，见下表 |
 | `skip_extract` | `true` / `false` | 是否阻止记忆库对行做语义提取，见「skip_extract 判定」 |
@@ -94,6 +95,16 @@ raw 行数据段超过 10 片（payload JSON 超过约 100 万字符）时，编
 - 事件 `surfaceOp === 'append'`；
 - `user/message` 的 `data.source.kind === 'user'`；`assistant/message` 的 `data.interrupted` 不为真。
 
+自动召回的 user 消息带有 `source.kind=agentarts-memory` 和 `source.form=recall`，其可见性为 `runtime`，保持 `skip_extract=true`。
+
+## 召回引用
+
+自动召回将实际写入的记忆引用放在 `user/message.data.source.memories`。原生搜索工具通过 `output.presentationMeta` 写入 `tool/result.data.meta.agentartsMemory.memories`。两处都是数组，随原事件的 `rest` 或 raw 数据保存，不增加事件、消息行或文本段，格式仍为 `dsh/v1`。
+
+每条引用包含 `id`、`version` 和 `digest`。版本为记录更新时间或创建时间，按 UTC 排序，保留九位小数，不可用时为空串。摘要为完整渲染行的 SHA-256（UTF-8 输入、Base64 输出）。缺失 ID 时另存归一化正文的 `contentDigest`。工具结果替换或投影后，即使原元数据仍在，也只采信仍能匹配当前正文的完整行。旧消息缺少引用仍可回放。
+
+去重索引和读取游标不写入日志。恢复与 fork 只从仍在 DSH surface 上的节点重建，跳过被替换的历史和仅供日志使用的事件。
+
 ## skip_extract 判定
 
 行级 `skip_extract` 由插件实例的抽取开关（`extract.enabled`，默认关闭）、事件类型白名单（`extract.types`，默认 user/message、assistant/message、tool/call、tool/result 四种全选，显式 `[]` 全部跳过）与单行条件共同决定，完整设计见 [EXTRACTION.md](EXTRACTION.md)：
@@ -123,12 +134,12 @@ raw 行数据段超过 10 片（payload JSON 超过约 100 万字符）时，编
 `decodeMessage(row)` 逐层校验，任何不一致都会抛错并中止恢复：
 
 1. 行身份：`meta.harness.codec === 'dsh/v1'`、`seq - 1` 为非负安全整数、`id === 'hmsg-' + (seq - 1)`、`parts` 是数组；
-   - 行缺少 `dsh/v1` 元数据时按「外部行」处理：报 `Invalid runtime message identity` 并提示同一云端 Session 还有其他写入方（见「云端 Session 命名空间」），不再误报为 `skip_extract` 丢失；
+   - 行缺少 `dsh/v1` 元数据时按「外部行」处理：报 `Invalid runtime message identity` 并提示同一云端 Session 还有其他写入方，不再误报为 `skip_extract` 丢失；
 2. 编码一致性：projected 行首个数据段位置必须大于 0（带提取段时大于 1）；raw 行首个数据段位置必须为 0（带提取段时为 1）；提取段必须是 `parts[0]` 的 text 段且 `meta.harness.extract` 与其种类一致；
 3. 数据段形状：每段 `type === 'data'`、`data.kind === 'custom'`、`data.content` 为字符串，拼接后 JSON 可解析；
-4. 事件身份：`payload.type === meta.harness.type` 且 `payload.seq === seq - 1`；
+4. 行角色及投影 layout 必须匹配事件类型。事件身份：`payload.type === meta.harness.type` 且 `payload.seq === seq - 1`；
 5. 投影还原：按 layout 把投影段写回 payload；段数与 `content` 块数不符、段类型不符时抛错，行首提取段不参与还原；
-6. 提取标志：`skip_extract` 必须为布尔值；`false` 行的实际投影与解码事件须满足「skip_extract 判定」的抽取条件，带提取文本段的行还须按同一函数重算并逐字一致，否则抛错并中止恢复。
+6. 提取标志：`skip_extract` 必须为布尔值；`false` 行的实际投影与解码事件须满足「skip_extract 判定」的抽取条件，无论标志为真或假，带提取文本段的行都须按同一函数重算并逐字一致，否则抛错并中止恢复。
 
 解码产物：`{ id: 'dsh:<seq>', seq, type, timestamp: ISO(payload.time), payload }`。
 

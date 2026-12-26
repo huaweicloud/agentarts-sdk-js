@@ -248,3 +248,16 @@ test('a stored false row must qualify again and a flipped runtime row does not',
     'a raw row never qualifies',
   );
 });
+
+test('decode checks the native role and verifies a marked copy even when extraction is skipped', () => {
+  const user = allowed(userEvent(0, [{ type: 'text', text: 'hello' }])).row;
+  for (const role of ['tool', 'system', 'assistant']) {
+    assert.throws(() => dshCodec.decodeMessage({ ...user, role, seq: 1 }), /role/);
+  }
+  const call = allowed(toolCallEvent(0, 'c1', 'run', '{}')).row;
+  for (const skip_extract of [false, true]) {
+    const row = { ...structuredClone(call), seq: 1, skip_extract };
+    row.parts[0] = { type: 'text', text: 'tampered' };
+    assert.throws(() => dshCodec.decodeMessage(row), /extraction copy/);
+  }
+});

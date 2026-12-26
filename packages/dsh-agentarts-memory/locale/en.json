@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "AgentArts memory",
-    "description": "One plugin giving DSH Huawei Cloud AgentArts: session persistence to the memory store, per-conversation memory extraction from the session log, and long-term memory recall with search/save tools. Each capability has its own switch.",
+    "description": "Persist DSH sessions to Huawei Cloud AgentArts with optional log-based memory extraction, automatic recall and search. The save tool currently stores nothing.",
     "detail": "README.md"
   }
 }
