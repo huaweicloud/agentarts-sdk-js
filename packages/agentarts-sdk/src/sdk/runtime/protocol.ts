@@ -25,6 +25,8 @@ export class ProtocolHttpError extends Error {
 export interface ProtocolRequest {
   readonly method: string;
   readonly path: string;
+  /** Full request target, including any query string, when the transport provides it. */
+  readonly url?: string;
   readonly headers: Readonly<IncomingHttpHeaders>;
   readonly signal: AbortSignal;
   json(maxBytes?: number, timeoutMs?: number, allowEmpty?: boolean): Promise<unknown>;
@@ -218,6 +220,7 @@ export function makeProtocolRequest(
   return {
     method: req.method ?? 'GET',
     path,
+    url: req.url ?? path,
     headers: Object.freeze({ ...req.headers }),
     signal,
     json(maxBytes = 1024 * 1024, timeoutMs = 10000, allowEmpty = false) {

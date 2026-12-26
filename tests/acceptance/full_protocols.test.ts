@@ -1,3 +1,4 @@
+import { AguiExecutionError } from '../../packages/agentarts-protocol-agui/src/index.js';
 import { RuntimeClient } from '@huaweicloud/agentarts-sdk/sdk/service';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, rm, readFile, readdir } from 'node:fs/promises';
@@ -320,6 +321,105 @@ it('full AGUI emits verified tools, state, reasoning, activity, subagents, custo
   for (const event of events) expect(schemas.EventSchema.safeParse(event).success).toBe(true);
   expect(events.at(-1)).toMatchObject({ type: 'RUN_FINISHED', outcome: { type: 'success' }, result: { done: true } });
   expect(events.some(event => event.type === 'SUBAGENT_FINISHED')).toBe(true);
+});
+
+it.each(['memory', 'file'])('AGUI replays a minimal failure when usage exceeds %s storage', async backend => {
+  const dir = await mkdtemp(join(tmpdir(), 'agui-small-'));
+  cleanup.push(() => rm(dir, { recursive: true, force: true }));
+  const limits = { maxRecordBytes: 1024 };
+  const store = backend === 'memory' ? new MemoryProtocolStorage(limits) : new FileProtocolStorage(dir, limits);
+  const execute = vi.fn(() => {
+    throw new AguiExecutionError({ code: 'MODEL_TIMEOUT', message: 'Too late',
+      usage: Array.from({ length: 64 }, () => ({ inputTokens: 1 })) });
+  });
+  const first = await aguiServer(execute, store);
+  const body = input('overflow');
+  const error = (await frames(await post(first.url, body))).at(-1);
+  expect(error).toEqual({ type: 'RUN_ERROR', code: 'EXECUTION_FAILED', message: 'Agent execution failed' });
+  await first.close();
+  const reopened = await aguiServer(execute, backend === 'memory' ? store : new FileProtocolStorage(dir, limits));
+  expect((await frames(await post(reopened.url, body))).at(-1)).toEqual(error);
+  expect(execute).toHaveBeenCalledTimes(1);
+});
+
+it('AGUI evicts old runs before dropping current usage at the thread node limit', async () => {
+  const usage = Array.from({ length: 9000 }, () => ({ inputTokens: 1 }));
+  const execute = vi.fn(() => { throw new AguiExecutionError({ code: 'MODEL_TIMEOUT', message: 'Timeout', usage }); });
+  const { url } = await aguiServer(execute);
+  for (const id of ['one', 'two', 'three', 'three', 'two']) {
+    const error = (await frames(await post(url, input(id)))).at(-1);
+    expect(error.code).toBe('MODEL_TIMEOUT');
+    expect(error.usage).toHaveLength(9000);
+  }
+  expect(execute).toHaveBeenCalledTimes(3);
+});
+
+it('AGUI records per-run usage across interrupt, resume and replay without recounting', async () => {
+  const usage = [{ model: 'alpha', inputTokens: 7, outputTokens: 4, totalTokens: 11,
+    reasoningTokens: 2, cachedInputTokens: 3, cacheWriteInputTokens: 1 }];
+  const execute = vi.fn<AguiAgentOptions['execute']>((_input, ctx) => {
+    if (!ctx.resume.length) return { ...ctx.interrupt([{ id: 'ask', reason: 'approval' }]), usage };
+    return { result: 'done', usage: [{ model: 'beta', outputTokens: 0 }, { model: 'alpha', inputTokens: 5 }] };
+  });
+  const { url } = await aguiServer(execute);
+  const paused = input('pause-usage');
+  const next = input('resume-usage', { resume: [{ interruptId: 'ask', status: 'resolved', payload: true }] });
+  const first = (await frames(await post(url, paused))).at(-1);
+  expect(first).toMatchObject({ type: 'RUN_FINISHED', outcome: { type: 'interrupt' }, usage });
+  const second = (await frames(await post(url, next))).at(-1);
+  expect(second).toMatchObject({ type: 'RUN_FINISHED', outcome: { type: 'success' }, result: 'done',
+    usage: [{ model: 'beta', outputTokens: 0 }, { model: 'alpha', inputTokens: 5 }] });
+  usage[0].inputTokens = 999;
+  expect((await frames(await post(url, paused))).at(-1)).toEqual(first);
+  expect((await frames(await post(url, next))).at(-1)).toEqual(second);
+  expect(execute).toHaveBeenCalledTimes(2);
+});
+
+it('AGUI persists only verified public failures and usage when replayed after restart', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'agui-failure-'));
+  cleanup.push(() => rm(directory, { recursive: true, force: true }));
+  const first = await aguiServer((_input, ctx) => {
+    ctx.emitText('partial');
+    const usage = [{ inputTokens: 8, secret: 'private-extension' }];
+    const error = new AguiExecutionError({ code: 'PROMPT_TIMEOUT', message: 'Request timed out.', usage });
+    usage[0].inputTokens = 999;
+    error.message = 'private-modification';
+    error.cause = new Error('private-upstream');
+    throw error;
+  }, new FileProtocolStorage(directory));
+  const body = input('public-error');
+  const stream = await frames(await post(first.url, body));
+  expect(stream.filter(e => ['RUN_ERROR', 'RUN_FINISHED'].includes(e.type))).toEqual([
+    { type: 'RUN_ERROR', code: 'PROMPT_TIMEOUT', message: 'Request timed out.', usage: [{ inputTokens: 8 }] },
+  ]);
+  await first.close();
+  const execute = vi.fn(() => {});
+  const second = await aguiServer(execute, new FileProtocolStorage(directory));
+  const replay = await frames(await post(second.url, body));
+  expect(replay.at(-1)).toEqual(stream.at(-1));
+  expect(JSON.stringify(replay)).not.toContain('private-');
+  expect(execute).not.toHaveBeenCalled();
+});
+
+it('AGUI keeps unknown errors private and validates terminal usage and public errors', async () => {
+  const { url } = await aguiServer(({ runId }) => {
+    if (runId === 'bad-count') return { usage: [{ inputTokens: -1 }] };
+    if (runId === 'bad-error') throw new AguiExecutionError({ code: 'bad code', message: 'secret' });
+    if (runId === 'old') return { result: true };
+    if (runId === 'cancel') return { outcome: { type: 'cancelled' }, usage: [{ outputTokens: 2 }] };
+    throw Object.assign(new Error('secret'), { code: 'FORGED', usage: [{ inputTokens: 1 }] });
+  });
+  for (const id of ['bad-count', 'bad-error', 'ordinary']) {
+    for (let i = 0; i < 2; i++) {
+      expect((await frames(await post(url, input(id)))).at(-1)).toEqual({
+        type: 'RUN_ERROR', code: 'EXECUTION_FAILED', message: 'Agent execution failed',
+      });
+    }
+  }
+  expect((await frames(await post(url, input('old')))).at(-1)).not.toHaveProperty('usage');
+  expect((await frames(await post(url, input('cancel')))).at(-1)).toMatchObject({
+    type: 'RUN_FINISHED', outcome: { type: 'cancelled' }, usage: [{ outputTokens: 2 }],
+  });
 });
 
 it('AGUI interrupt/checkpoint/state survives reopening storage and resumes on a new run', async () => {

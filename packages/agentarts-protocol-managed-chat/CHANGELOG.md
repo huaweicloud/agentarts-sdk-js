@@ -1,5 +1,29 @@
 # @huaweicloud/agentarts-protocol-managed-chat
 
+## 0.1.5
+
+### Patch Changes
+
+- agui history api
+- Updated dependencies [27b6c3d]
+- Updated dependencies
+  - @huaweicloud/agentarts-sdk@0.0.17
+
+## 0.1.4
+
+### Patch Changes
+
+- Updated dependencies
+  - @huaweicloud/agentarts-sdk@0.0.16
+
+## 0.1.3
+
+### Patch Changes
+
+- e99d4d6: Support unsigned Playground plugin archives and configurable per-host limits for skills, plugins, MCP servers and allowed tools. Expose the same request parser for other transports. Preserve dynamic MCP and plugin tool names in Managed Chat stream events and history.
+- Updated dependencies [e99d4d6]
+  - @huaweicloud/agentarts-sdk@0.0.15
+
 ## 0.1.2
 
 ### Patch Changes
