@@ -49,3 +49,5 @@ allow letters, digits, underscores, dots and hyphens (128 characters maximum). M
 must be nonblank, with no ASCII control characters (1024 UTF-16 code units maximum).
 Other exceptions produce the generic `EXECUTION_FAILED` response. Stored runs replay their
 terminal event with the original usage and public failure details without rerunning the agent.
+
+When storage is full the agent evicts older runs in the same thread first. If the failure details still exceed the budget, the agent stores a minimal failure and sends the same generic `EXECUTION_FAILED` on the live stream and replay. If storage is unavailable even for that record, the agent logs a warning and replay is not guaranteed.

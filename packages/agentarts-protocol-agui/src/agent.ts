@@ -4,7 +4,7 @@ import { EventType } from '@ag-ui/core';
 import type { Event, RunAgentInput, RunFinishedOutcome, Interrupt, ToolMessage, TokenUsage, RunErrorEvent } from '@ag-ui/core';
 import { InterruptSchema } from '@ag-ui/core/schemas';
 import {
-  MemoryProtocolStorage, ProtocolEventJournal, ProtocolHttpError, Response, StreamingResponse,
+  ExecutionError, MemoryProtocolStorage, ProtocolEventJournal, ProtocolHttpError, Response, StreamingResponse,
   authenticateProtocolSession, protocolAllowedHeaders, type ProtocolSessionOptions, protocolCors, protocolFailure, protocolOrigins, protocolSnapshot, requireIdentifier,
   protocolFingerprint, boundedInteger,
   type ProtocolAuthenticator, type ProtocolStorage, type RuntimeProtocol, type ExecutionPrincipal,
@@ -57,6 +57,29 @@ function compact(record: ThreadRecord): ThreadRecord {
   const snapshot = { ...record, runs: [...record.runs] };
   while (snapshot.runs.length > 1 && Buffer.byteLength(JSON.stringify(snapshot)) > 3 * 1024 * 1024) snapshot.runs.shift();
   return snapshot;
+}
+function overBudget(error: unknown): boolean {
+  return error instanceof ExecutionError && (error.code === 'INPUT_LIMIT' || error.code === 'CAPACITY');
+}
+
+// Storage limits include node count and backend-specific byte budgets. Retry
+// atomic writes with fewer old runs, never removing the current claim.
+async function writeThread(storage: ProtocolStorage, scope: string, key: string,
+  change: (previous: ThreadRecord | undefined) => ThreadRecord): Promise<void> {
+  let keep = 8;
+  for (;;) {
+    try {
+      await storage.update<ThreadRecord>(scope, key, previous => {
+        const next = change(previous);
+        keep = Math.min(keep, next.runs.length);
+        return { ...next, runs: next.runs.slice(-keep) };
+      });
+      return;
+    } catch (error) {
+      if (!overBudget(error) || keep <= 1) throw error;
+      keep--;
+    }
+  }
 }
 const eventWindowBytes = 512 * 1024;
 const instances = new Map<string, Set<string>>();
@@ -136,7 +159,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
         const claim = new Promise<void>(resolve => { releaseClaim = resolve; });
         claims.add(claim);
         try {
-          await storage.update<ThreadRecord>(scope, key, record => {
+          await writeThread(storage, scope, key, record => {
             if ((record?.owner && instances.has(record.owner) && !instances.get(record.owner)!.has(local)) || live.has(local)) throw new ProtocolHttpError(409, 'RUN_ALREADY_ACTIVE', 'Thread already active');
             if (record?.runs.some(run => run.id === input.runId)) throw new ProtocolHttpError(409, 'RUN_ALREADY_EXISTS', 'Run id already claimed');
             for (const pending of record?.interrupts ?? []) {
@@ -213,7 +236,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
             const usageFields = terminalUsage(result?.usage);
             await session.finish(outcome, outcome.type !== 'cancelled' ? resultValue : undefined, usageFields.usage);
             final = { id: input.runId, fingerprint, status: 'finished', outcome, ...usageFields, ...(resultValue !== undefined && outcome.type !== 'cancelled' ? { result: resultValue } : {}), messages: session.messages, state: session.state };
-            await storage.update<ThreadRecord>(scope, key, record => {
+            await writeThread(storage, scope, key, record => {
               if (!record || record.owner !== instance) throw new Error('Lost thread ownership');
               return compact({ ...record, owner: undefined, checkpoint, interrupts: skippedExecution ? record.interrupts : outcome.type === 'interrupt' ? outcome.interrupts : [], runs: record.runs.map(run => run.id === input.runId ? final : run) });
             });
@@ -222,9 +245,29 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
             instances.get(instance)?.add(local);
             await session?.fail(executionFailure(error)).catch(() => {});
             // Only expose a verified, size-checked failure. Never reuse a buffered success.
-            const failure = terminal?.type === EventType.RUN_ERROR ? terminal : executionFailure();
-            final = { id: input.runId, fingerprint, status: 'failed', failure, messages: session?.messages ?? input.messages, state: session?.state ?? input.state ?? {} };
-            await storage.update<ThreadRecord>(scope, key, record => record ? compact({ ...record, owner: undefined, checkpoint, runs: record.runs.map(run => run.id === input.runId ? final : run) }) : undefined).catch(() => {});
+            let failure = terminal?.type === EventType.RUN_ERROR ? terminal : executionFailure();
+            const saveFailure = (minimal: boolean) => writeThread(storage, scope, key, record => {
+              if (!record || record.owner !== instance) throw new Error('Lost thread ownership');
+              const runs = record.runs.map(run => {
+                if (run.id !== input.runId) return run;
+                // The original running record already fit, even if no optional detail can fit now.
+                if (minimal) return { ...run, status: 'failed' as const };
+                return { ...run, status: 'failed' as const, failure,
+                  messages: session?.messages ?? input.messages, state: session?.state ?? input.state ?? {} };
+              });
+              return compact({ ...record, owner: undefined, ...(minimal ? {} : { checkpoint }), runs });
+            });
+            try {
+              await saveFailure(false);
+            } catch (writeError) {
+              failure = executionFailure();
+              try {
+                if (!overBudget(writeError)) throw writeError;
+                await saveFailure(true);
+              } catch {
+                host.logger.warn('AG-UI failure could not be persisted');
+              }
+            }
             journal.publish(failure);
           } finally {
             session?.dispose(); clearTimeout(timeout); request.signal.removeEventListener('abort', cancel);

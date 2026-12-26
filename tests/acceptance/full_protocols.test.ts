@@ -323,6 +323,37 @@ it('full AGUI emits verified tools, state, reasoning, activity, subagents, custo
   expect(events.some(event => event.type === 'SUBAGENT_FINISHED')).toBe(true);
 });
 
+it.each(['memory', 'file'])('AGUI replays a minimal failure when usage exceeds %s storage', async backend => {
+  const dir = await mkdtemp(join(tmpdir(), 'agui-small-'));
+  cleanup.push(() => rm(dir, { recursive: true, force: true }));
+  const limits = { maxRecordBytes: 1024 };
+  const store = backend === 'memory' ? new MemoryProtocolStorage(limits) : new FileProtocolStorage(dir, limits);
+  const execute = vi.fn(() => {
+    throw new AguiExecutionError({ code: 'MODEL_TIMEOUT', message: 'Too late',
+      usage: Array.from({ length: 64 }, () => ({ inputTokens: 1 })) });
+  });
+  const first = await aguiServer(execute, store);
+  const body = input('overflow');
+  const error = (await frames(await post(first.url, body))).at(-1);
+  expect(error).toEqual({ type: 'RUN_ERROR', code: 'EXECUTION_FAILED', message: 'Agent execution failed' });
+  await first.close();
+  const reopened = await aguiServer(execute, backend === 'memory' ? store : new FileProtocolStorage(dir, limits));
+  expect((await frames(await post(reopened.url, body))).at(-1)).toEqual(error);
+  expect(execute).toHaveBeenCalledTimes(1);
+});
+
+it('AGUI evicts old runs before dropping current usage at the thread node limit', async () => {
+  const usage = Array.from({ length: 9000 }, () => ({ inputTokens: 1 }));
+  const execute = vi.fn(() => { throw new AguiExecutionError({ code: 'MODEL_TIMEOUT', message: 'Timeout', usage }); });
+  const { url } = await aguiServer(execute);
+  for (const id of ['one', 'two', 'three', 'three', 'two']) {
+    const error = (await frames(await post(url, input(id)))).at(-1);
+    expect(error.code).toBe('MODEL_TIMEOUT');
+    expect(error.usage).toHaveLength(9000);
+  }
+  expect(execute).toHaveBeenCalledTimes(3);
+});
+
 it('AGUI records per-run usage across interrupt, resume and replay without recounting', async () => {
   const usage = [{ model: 'alpha', inputTokens: 7, outputTokens: 4, totalTokens: 11,
     reasoningTokens: 2, cachedInputTokens: 3, cacheWriteInputTokens: 1 }];
