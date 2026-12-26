@@ -6,6 +6,9 @@ importers:
   .:
     configDependencies: {}
     packageManagerDependencies:
+      '@pnpm/exe':
+        specifier: 12.21.0
+        version: 12.21.0
       pnpm:
         specifier: 12.21.0
         version: 12.21.0
@@ -94,6 +97,11 @@ packages:
     cpu: [x64]
     os: [win32]
 
+  '@pnpm/exe@12.21.0':
+    resolution: {integrity: sha512-aZvcLcn/p8AM+1atTtszeX6pAEj1MCkaLXExskB0oSsl9+RpgYsBjCBZQuO2rknwcMWzooJ6O8Ejv4nhej7ZpA==}
+    engines: {node: '>=18'}
+    hasBin: true
+
   pnpm@12.21.0:
     resolution: {integrity: sha512-Zv2CeO4ok1zpUXktNDZ/869cQyonVkRYIwKVM4NbjaUpu+C+UTCv1W7QcT+4eJ5Hutgtk71a4v5UsVVi1idu8A==}
     engines: {node: '>=18'}
@@ -146,6 +154,24 @@ snapshots:
   '@pnpm/exe.win32-x64@12.21.0':
     optional: true
 
+  '@pnpm/exe@12.21.0':
+    optionalDependencies:
+      '@pnpm/exe.android-arm64': 12.21.0
+      '@pnpm/exe.android-x64': 12.21.0
+      '@pnpm/exe.darwin-arm64': 12.21.0
+      '@pnpm/exe.darwin-x64': 12.21.0
+      '@pnpm/exe.freebsd-x64': 12.21.0
+      '@pnpm/exe.linux-arm64': 12.21.0
+      '@pnpm/exe.linux-arm64-musl': 12.21.0
+      '@pnpm/exe.linux-ppc64': 12.21.0
+      '@pnpm/exe.linux-riscv64': 12.21.0
+      '@pnpm/exe.linux-s390x': 12.21.0
+      '@pnpm/exe.linux-x64': 12.21.0
+      '@pnpm/exe.linux-x64-musl': 12.21.0
+      '@pnpm/exe.netbsd-x64': 12.21.0
+      '@pnpm/exe.win32-arm64': 12.21.0
+      '@pnpm/exe.win32-x64': 12.21.0
+
   pnpm@12.21.0:
     optionalDependencies:
       '@pnpm/exe.android-arm64': 12.21.0
@@ -180,6 +206,21 @@ importers:
       '@changesets/cli':
         specifier: ^3.0.3
         version: 3.0.3
+      '@deepseek-ai/cordis':
+        specifier: ^4.1.0
+        version: 4.2.1
+      '@deepseek-ai/dsh-llm':
+        specifier: '>=0.2.2-rc.3 || >=0.2.3-0'
+        version: 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1))
+      '@deepseek-ai/dsh-session':
+        specifier: '>=0.2.2-rc.3 || >=0.2.3-0'
+        version: 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)))
+      '@deepseek-ai/dsh-session-persistence':
+        specifier: '>=0.2.2-rc.3 || >=0.2.3-0'
+        version: 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-session@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1))))(@deepseek-ai/dsh-timeout@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1))
+      '@deepseek-ai/schemastery':
+        specifier: ^3.19.0
+        version: 3.20.1
       '@huaweicloud/huaweicloud-sdk-core':
         specifier: 3.1.222
         version: 3.1.222(debug@4.4.3)
@@ -191,10 +232,10 @@ importers:
         version: 3.1.222(debug@4.4.3)
       '@langchain/core':
         specifier: ^1.4.1
-        version: 1.4.2(openai@7.60.0(undici@7.30.2)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0)
+        version: 1.4.2(openai@7.60.0(undici@7.30.5)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0)
       '@langchain/langgraph':
         specifier: ^1.7.5
-        version: 1.7.5(@langchain/core@1.4.2(openai@7.60.0(undici@7.30.2)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0))(zod@4.6.7)
+        version: 1.7.5(@langchain/core@1.4.2(openai@7.60.0(undici@7.30.5)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0))(zod@4.6.7)
       '@modelcontextprotocol/sdk':
         specifier: ^1.32.2
         version: 1.32.2(@cfworker/json-schema@4.1.6)(zod@4.6.7)
@@ -213,6 +254,9 @@ importers:
       typescript:
         specifier: 5.9.3
         version: 5.9.3
+      undici:
+        specifier: ^7.30.3
+        version: 7.30.5
       vite:
         specifier: ^7.3.8
         version: 7.3.8(@types/node@22.20.5)(tsx@4.23.15)(yaml@2.9.1)
@@ -331,6 +375,30 @@ importers:
       '@modelcontextprotocol/sdk':
         specifier: ^1.32.2
         version: 1.32.2(@cfworker/json-schema@4.1.6)(zod@4.6.7)
+
+  packages/dsh-agentarts-memory:
+    dependencies:
+      '@deepseek-ai/cordis':
+        specifier: ^4.1.0
+        version: 4.2.1
+      '@deepseek-ai/dsh-llm':
+        specifier: '>=0.2.2-rc.3 || >=0.2.3-0'
+        version: 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1))
+      '@deepseek-ai/dsh-session':
+        specifier: '>=0.2.2-rc.3 || >=0.2.3-0'
+        version: 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)))
+      '@deepseek-ai/dsh-session-persistence':
+        specifier: '>=0.2.2-rc.3 || >=0.2.3-0'
+        version: 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-session@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1))))(@deepseek-ai/dsh-timeout@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1))
+      '@deepseek-ai/schemastery':
+        specifier: ^3.19.0
+        version: 3.20.1
+      '@huaweicloud/agentarts-sdk':
+        specifier: workspace:^
+        version: link:../agentarts-sdk
+      '@huaweicloud/huaweicloud-sdk-core':
+        specifier: 3.1.222
+        version: 3.1.222(debug@4.4.3)
 
   packages/huaweicloud-sdk-agentidentity:
     dependencies:
@@ -468,6 +536,74 @@ packages:
   '@clack/prompts@1.9.0':
     resolution: {integrity: sha512-tEj8X2No2A1c9NDnZECxiiJ8TP3vmFlN9tLlLeSaMqVW4tUmVG2R4qpv/eP4zymWxnymYLkLcIYVV0VcWj3RCQ==}
     engines: {node: '>= 20.12.0'}
+
+  '@deepseek-ai/cordis@4.2.1':
+    resolution: {integrity: sha512-Rjk4v00CUpqyKhH9jdvK+Y8nPLQs249EiCz363d+rApBuGsPGTreV6zP3UAsS+7D2MAmwhT4S6kk20S2Pv8Irw==}
+    hasBin: true
+    peerDependencies:
+      '@deepseek-ai/cordis-plugin-include': ~1.2.1
+      '@deepseek-ai/cordis-plugin-loader': ~1.2.1
+    peerDependenciesMeta:
+      '@deepseek-ai/cordis-plugin-include':
+        optional: true
+      '@deepseek-ai/cordis-plugin-loader':
+        optional: true
+
+  '@deepseek-ai/cosmokit@1.10.1':
+    resolution: {integrity: sha512-Bt+qKeTm3T+07KAgycJ4CovtSOBeb3XVxqDGa6tKj/UR7qaw2qFeXvGEzdfziQ2pBNSEO21myoREMI6Yy4XyxA==}
+
+  '@deepseek-ai/dsh-brand@0.2.3-alpha.4':
+    resolution: {integrity: sha512-eLlNVAegZDPLjMTuDY/txDK9maozHqnjuwO8TMgVvw3lHZSFE5NWJHV6SjTMMTvAO5miAa0GM/QxUfQcLsHb0g==}
+    peerDependencies:
+      '@deepseek-ai/cordis': ~4.2.0-alpha.3
+
+  '@deepseek-ai/dsh-error@0.2.3-alpha.4':
+    resolution: {integrity: sha512-9yQ8vcF3/v18sktMOrrzWVdzcI3p7iaQlrVs4sHzzmN5QuRIobi3Qnz+VmJUugsJ56cI+YobgmoHItvKPoACCw==}
+    peerDependencies:
+      '@deepseek-ai/cordis': ~4.2.0-alpha.3
+
+  '@deepseek-ai/dsh-llm@0.2.3-alpha.4':
+    resolution: {integrity: sha512-DJLyGVMR6B14/9w8rINi1C19OK1gSNRx/KQHkAL7HmxpmWj8w3495rnptNmQUhcu3OrFq0/unyai03IxbHiDFw==}
+    peerDependencies:
+      '@deepseek-ai/cordis': ~4.2.0-alpha.3
+      '@deepseek-ai/dsh-error': 0.2.3-alpha.4
+
+  '@deepseek-ai/dsh-session-persistence@0.2.3-alpha.4':
+    resolution: {integrity: sha512-/RLtUUnqscJZvuPx+z5kZKIh5RzkxRDcicvZnV74MwasNXKt9oTly8Qu515d/ZYx2fGvjxjEAZHYmY9kmrJFgQ==}
+    peerDependencies:
+      '@deepseek-ai/cordis': ~4.2.0-alpha.3
+      '@deepseek-ai/dsh-session': 0.2.3-alpha.4
+      '@deepseek-ai/dsh-timeout': 0.2.3-alpha.4
+
+  '@deepseek-ai/dsh-session@0.2.3-alpha.4':
+    resolution: {integrity: sha512-Fwd/0C2Qs0ubn/RF9Pm1TcXfb4IvbVVz4uC/o4LrBocddsN3NcrAqUceHSZxsNWNX8LyuOUCgsL8tE98drskHw==}
+    peerDependencies:
+      '@deepseek-ai/cordis': ~4.2.0-alpha.3
+      '@deepseek-ai/dsh-llm': 0.2.3-alpha.4
+
+  '@deepseek-ai/dsh-timeout@0.2.3-alpha.4':
+    resolution: {integrity: sha512-uLbCxowL4R7L35yuLx364RWUTY1+I1bXfjAxANqWcMu0EUInfSdtqajYMWEJ0P5zFajU0AU7nHSVF5v4seJAVA==}
+    peerDependencies:
+      '@deepseek-ai/cordis': ~4.2.0-alpha.3
+
+  '@deepseek-ai/dsh-typert-protocol@0.2.3-alpha.4':
+    resolution: {integrity: sha512-tov0Q1Ay2/KR2cZRKqBs0vLRR9/hfYlhc7Bb5ATXd32LTzRARto7s9j4WVg1kSctUcV110YjX0i3DLIbphxpRQ==}
+    peerDependencies:
+      '@deepseek-ai/cordis': ~4.2.0-alpha.3
+      '@deepseek-ai/dsh-error': 0.2.3-alpha.4
+
+  '@deepseek-ai/dsh-util-crypto@0.2.3-alpha.4':
+    resolution: {integrity: sha512-jT3Wam1sgcZGSmjn91E98jSLgSXd7bjveUVTuAqiqCos6QceUlwijJHTbAORo6I1t9pyf3CyeLAnLaLIEZVFNQ==}
+    peerDependencies:
+      '@deepseek-ai/cordis': ~4.2.0-alpha.3
+
+  '@deepseek-ai/dsh-util-values@0.2.3-alpha.4':
+    resolution: {integrity: sha512-nSZaMhzVoKspe/vuE3BCHa+LgvT074YIhgYFK4ZlEGeWQaF6pWBzV4yEFFTyGDiN06syt4lnhDYALKdBEry1WQ==}
+    peerDependencies:
+      '@deepseek-ai/cordis': ~4.2.0-alpha.3
+
+  '@deepseek-ai/schemastery@3.20.1':
+    resolution: {integrity: sha512-VO/7ZNkNYFUgyZu/ncJBvBmSI6K9WIdUbPByaFxHHANPS+89XTOYBNffU3MWJv6V9ZT0LfmaQDHzW8G8zrxZOQ==}
 
   '@esbuild/aix-ppc64@0.28.2':
     resolution: {integrity: sha512-XExcO+dvLKvVtNTibSTBej1NCAbaGhWn9Ww1ZPx80qsahhPFe/8jgWP0IchNe0F3HwkU7n8ejhH8bjonqht8mQ==}
@@ -1721,6 +1857,10 @@ packages:
     resolution: {integrity: sha512-mLyPQnHwUxaM/rideoK/+KL8DaAJLRl4aBCfmX444aCSLnIaomqPLtNRe2jdCYcsk5wZzXrDIQC8ZeYNRAYyIA==}
     engines: {node: '>=20.18.1'}
 
+  undici@7.30.5:
+    resolution: {integrity: sha512-i3Q7zyqV+qOwVSWUtILr0mXTQt0oUevFobbyCKiQ2MZKgYufbel4+RtdTcfvFt89g0kIaLkTzuYsNZNrUNnwHA==}
+    engines: {node: '>=20.18.1'}
+
   universalify@0.1.2:
     resolution: {integrity: sha512-rBJeI5CXAlmy1pV+617WB9J63U6XcazHHF2f2dbJix4XzpUF0RS3Zbj0FGIOCAva5P/d/GBOYaACQ1w+0azUkg==}
     engines: {node: '>= 4.0.0'}
@@ -1875,6 +2015,9 @@ packages:
     resolution: {integrity: sha512-O/PgfnpT1xKSDeQYSCfRI5Gy3hPf91mKVDuYLUHZJMiDFptvP41MSnWofm8dnCm0256ZNfZIM7DSzuSMAFnjHA==}
     peerDependencies:
       zod: ^3.25.28 || ^4
+
+  zod@4.6.6:
+    resolution: {integrity: sha512-4UmzQUF5fxvfcYHlbjBmejU+w+hbDnWFx4aS8kBx7nPBHcO2SqPbpAG8snbdg+Xse4pRefR98hgjFgIMCI/UhA==}
 
   zod@4.6.7:
     resolution: {integrity: sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==}
@@ -2040,6 +2183,72 @@ snapshots:
       fast-wrap-ansi: 0.2.2
       sisteransi: 2.0.0
 
+  '@deepseek-ai/cordis@4.2.1':
+    dependencies:
+      '@deepseek-ai/cosmokit': 1.10.1
+      '@standard-schema/spec': 1.1.0
+
+  '@deepseek-ai/cosmokit@1.10.1': {}
+
+  '@deepseek-ai/dsh-brand@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)':
+    dependencies:
+      '@deepseek-ai/cordis': 4.2.1
+
+  '@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)':
+    dependencies:
+      '@deepseek-ai/cordis': 4.2.1
+
+  '@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1))':
+    dependencies:
+      '@deepseek-ai/cordis': 4.2.1
+      '@deepseek-ai/dsh-brand': 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)
+      '@deepseek-ai/dsh-error': 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)
+      '@deepseek-ai/dsh-timeout': 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)
+      '@deepseek-ai/dsh-typert-protocol': 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1))
+      '@deepseek-ai/dsh-util-crypto': 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)
+      '@deepseek-ai/dsh-util-values': 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)
+      '@deepseek-ai/schemastery': 3.20.1
+      zod: 4.6.6
+
+  '@deepseek-ai/dsh-session-persistence@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-session@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1))))(@deepseek-ai/dsh-timeout@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1))':
+    dependencies:
+      '@deepseek-ai/cordis': 4.2.1
+      '@deepseek-ai/dsh-session': 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)))
+      '@deepseek-ai/dsh-timeout': 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)
+      '@deepseek-ai/dsh-util-values': 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)
+
+  '@deepseek-ai/dsh-session@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-llm@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)))':
+    dependencies:
+      '@deepseek-ai/cordis': 4.2.1
+      '@deepseek-ai/dsh-brand': 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)
+      '@deepseek-ai/dsh-llm': 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1))
+      '@deepseek-ai/dsh-util-values': 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)
+
+  '@deepseek-ai/dsh-timeout@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)':
+    dependencies:
+      '@deepseek-ai/cordis': 4.2.1
+
+  '@deepseek-ai/dsh-typert-protocol@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1))':
+    dependencies:
+      '@deepseek-ai/cordis': 4.2.1
+      '@deepseek-ai/dsh-brand': 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)
+      '@deepseek-ai/dsh-error': 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)
+      '@deepseek-ai/dsh-util-values': 0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)
+      zod: 4.6.6
+
+  '@deepseek-ai/dsh-util-crypto@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)':
+    dependencies:
+      '@deepseek-ai/cordis': 4.2.1
+
+  '@deepseek-ai/dsh-util-values@0.2.3-alpha.4(@deepseek-ai/cordis@4.2.1)':
+    dependencies:
+      '@deepseek-ai/cordis': 4.2.1
+
+  '@deepseek-ai/schemastery@3.20.1':
+    dependencies:
+      '@deepseek-ai/cosmokit': 1.10.1
+      '@standard-schema/spec': 1.1.0
+
   '@esbuild/aix-ppc64@0.28.2':
     optional: true
 
@@ -2184,13 +2393,41 @@ snapshots:
       - openai
       - ws
 
+  '@langchain/core@1.4.2(openai@7.60.0(undici@7.30.5)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0)':
+    dependencies:
+      '@cfworker/json-schema': 4.1.6
+      '@standard-schema/spec': 1.1.0
+      js-tiktoken: 1.0.21
+      langsmith: 0.13.1(openai@7.60.0(undici@7.30.5)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0)
+      mustache: 4.2.0
+      p-queue: 6.6.2
+      zod: 4.6.7
+    transitivePeerDependencies:
+      - '@opentelemetry/api'
+      - '@opentelemetry/exporter-trace-otlp-proto'
+      - '@opentelemetry/sdk-trace-base'
+      - openai
+      - ws
+
   '@langchain/langgraph-checkpoint@1.2.3(@langchain/core@1.4.2(openai@7.60.0(undici@7.30.2)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0))':
     dependencies:
       '@langchain/core': 1.4.2(openai@7.60.0(undici@7.30.2)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0)
 
+  '@langchain/langgraph-checkpoint@1.2.3(@langchain/core@1.4.2(openai@7.60.0(undici@7.30.5)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0))':
+    dependencies:
+      '@langchain/core': 1.4.2(openai@7.60.0(undici@7.30.5)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0)
+
   '@langchain/langgraph-sdk@1.17.0(@langchain/core@1.4.2(openai@7.60.0(undici@7.30.2)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0))':
     dependencies:
       '@langchain/core': 1.4.2(openai@7.60.0(undici@7.30.2)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0)
+      '@langchain/protocol': 0.0.21
+      '@types/json-schema': 7.0.15
+      p-queue: 9.3.5
+      p-retry: 7.1.1
+
+  '@langchain/langgraph-sdk@1.17.0(@langchain/core@1.4.2(openai@7.60.0(undici@7.30.5)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0))':
+    dependencies:
+      '@langchain/core': 1.4.2(openai@7.60.0(undici@7.30.5)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0)
       '@langchain/protocol': 0.0.21
       '@types/json-schema': 7.0.15
       p-queue: 9.3.5
@@ -2201,6 +2438,18 @@ snapshots:
       '@langchain/core': 1.4.2(openai@7.60.0(undici@7.30.2)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0)
       '@langchain/langgraph-checkpoint': 1.2.3(@langchain/core@1.4.2(openai@7.60.0(undici@7.30.2)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0))
       '@langchain/langgraph-sdk': 1.17.0(@langchain/core@1.4.2(openai@7.60.0(undici@7.30.2)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0))
+      '@langchain/protocol': 0.0.21
+      '@standard-schema/spec': 1.1.0
+      zod: 4.6.7
+    transitivePeerDependencies:
+      - react
+      - react-dom
+
+  '@langchain/langgraph@1.7.5(@langchain/core@1.4.2(openai@7.60.0(undici@7.30.5)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0))(zod@4.6.7)':
+    dependencies:
+      '@langchain/core': 1.4.2(openai@7.60.0(undici@7.30.5)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0)
+      '@langchain/langgraph-checkpoint': 1.2.3(@langchain/core@1.4.2(openai@7.60.0(undici@7.30.5)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0))
+      '@langchain/langgraph-sdk': 1.17.0(@langchain/core@1.4.2(openai@7.60.0(undici@7.30.5)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0))
       '@langchain/protocol': 0.0.21
       '@standard-schema/spec': 1.1.0
       zod: 4.6.7
@@ -2859,6 +3108,13 @@ snapshots:
       openai: 7.60.0(undici@7.30.2)(ws@8.23.0)(zod@4.6.7)
       ws: 8.23.0
 
+  langsmith@0.13.1(openai@7.60.0(undici@7.30.5)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0):
+    dependencies:
+      p-queue: 6.6.2
+    optionalDependencies:
+      openai: 7.60.0(undici@7.30.5)(ws@8.23.0)(zod@4.6.7)
+      ws: 8.23.0
+
   launch-editor@2.14.2:
     dependencies:
       picocolors: 1.1.1
@@ -2935,6 +3191,13 @@ snapshots:
   openai@7.60.0(undici@7.30.2)(ws@8.23.0)(zod@4.6.7):
     optionalDependencies:
       undici: 7.30.2
+      ws: 8.23.0
+      zod: 4.6.7
+    optional: true
+
+  openai@7.60.0(undici@7.30.5)(ws@8.23.0)(zod@4.6.7):
+    optionalDependencies:
+      undici: 7.30.5
       ws: 8.23.0
       zod: 4.6.7
     optional: true
@@ -3203,6 +3466,8 @@ snapshots:
 
   undici@7.30.2: {}
 
+  undici@7.30.5: {}
+
   universalify@0.1.2: {}
 
   unpipe@1.0.0: {}
@@ -3294,5 +3559,7 @@ snapshots:
   zod-to-json-schema@3.25.2(zod@4.6.7):
     dependencies:
       zod: 4.6.7
+
+  zod@4.6.6: {}
 
   zod@4.6.7: {}

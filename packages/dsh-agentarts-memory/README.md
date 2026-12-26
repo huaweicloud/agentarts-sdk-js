@@ -1,0 +1,138 @@
+# AgentArts 记忆插件
+
+`@huaweicloud/dsh-agentarts-memory` 将 DeepSeek Harness（DSH）的会话日志保存到华为云 AgentArts 记忆库。你可以在重启后恢复会话、列出会话或从已有会话创建分支。插件还提供长期记忆检索，支持按需开启记忆提取和自动召回。
+
+**启用前请确认存储位置。** 插件会禁用当前 DSH 配置中的 `session-persistence-jsonl`，将新会话日志写入云端。关闭记忆提取或检索后，插件仍会上传会话日志。切回本地持久化时，DSH 不会自动将云端日志复制到本地。
+
+## 安装和启动
+
+使用 Node.js 20.x 时，最低版本为 20.19.0。使用更新的 Node.js 时，请选择 22.12.0 或以上版本，并满足所用 DSH 的版本要求。
+
+准备好 DSH、记忆库的 Space ID、数据面地址和 API Key。如果多个用户共用一个 DSH 实例，请先阅读[按会话设置用户身份](#按会话设置用户身份)。
+
+在 DSH Desktop 的 **Settings → Plugins → Add Plugin → Install third-party plugin** 中选择本地 `.tgz` 文件。使用命令行时，在 `tui` 配置中安装插件，将下面的路径替换为插件包的绝对路径。
+
+```bash
+dsh plugin --profile tui add /absolute/path/to/huaweicloud-dsh-agentarts-memory-0.1.0.tgz
+```
+
+首次安装需要从 npm 下载依赖。默认使用 API Key 认证。在启动 DSH 的进程环境中设置以下变量。将示例值替换为你的记忆库配置，数据面地址使用记忆库所在区域的 HTTPS 地址。
+
+```bash
+export AGENTARTS_MEMORY_SPACE_ID='your-space-id'
+export AGENTARTS_MEMORY_DATA_ENDPOINT='https://memory.cn-southwest-2.huaweicloud-agentarts.com'
+export HUAWEICLOUD_SDK_MEMORY_API_KEY='your-api-key'
+export AGENTARTS_MEMORY_USER_ID='your-user-id'
+dsh --profile tui
+```
+
+默认的 `static` 模式为所有会话使用同一个用户和助手。用户 ID 依次取非空的 `AGENTARTS_MEMORY_USER_ID`、`actorId` 和默认值 `dsh-user`。助手 ID 取 `assistantId`，默认为 `dsh`。检索已有记忆时，请使用写入记忆时的身份。
+
+### 验证安装
+
+1. 检查 DSH 的插件列表，确认 `dsh-agentarts-memory` 正在运行。若启动失败，请检查 Space ID、数据面地址和认证配置。
+2. 新建会话并发送消息。在记忆库中按 DSH 会话 ID 查看会话和消息，重启 DSH 后重新打开该会话。
+3. 如果记忆库中已有该用户的长期记忆，请让模型调用 `huawei_memory_search` 查询相关内容。默认配置下，发送消息只会保存会话日志，不会触发记忆提取。
+
+## 配置插件
+
+命令行用户可以编辑 `$DSH_HOME/profiles/tui/cordis.patch.yml`（默认在 `~/.dsh/profiles/tui/` 下）。将下列条目加入 YAML 列表。如果文件只有 `[]`，用下列内容替换它。如果已有相同 ID 的条目，修改其中的 `config`。保存后重启 DSH。
+
+以下示例开启用户和助手消息的记忆提取及自动召回。
+
+```yaml
+- id: dsh-agentarts-memory
+  config:
+    extract:
+      enabled: true
+      types: [user/message, assistant/message]
+    memory:
+      recall:
+        mode: auto
+```
+
+### 认证和部署参数
+
+| 环境变量 | 配置项 | 用途 |
+| --- | --- | --- |
+| `AGENTARTS_MEMORY_SPACE_ID` | `spaceId` | 必填，记忆库 Space ID |
+| `AGENTARTS_MEMORY_DATA_ENDPOINT` | `endpoint` | 必填，数据面 HTTPS 地址或域名 |
+| `HUAWEICLOUD_SDK_MEMORY_API_KEY` | `apiKey` | `authType: API_KEY` 时必填，建议通过环境变量提供 |
+| `HUAWEICLOUD_SDK_REGION` | — | IAM 签名区域，未设置时依次读取 `HUAWEICLOUD_REGION`、`OS_REGION_NAME`，默认 `cn-southwest-2` |
+| `AGENTARTS_MEMORY_USER_ID` | `actorId` | 仅在 `static` 模式下指定用户 |
+| `AGENTARTS_MEMORY_RERANK` | `memory.rerank` | 开启或关闭检索重排，默认开启 |
+| `DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED` | `extract.enabled` | 开启或关闭记忆提取，默认关闭 |
+| `DSH_AGENTARTS_MEMORY_EXTRACT_TYPES` | `extract.types` | 用英文逗号分隔的事件类型 |
+
+非空环境变量优先于对应配置项，只有 API Key 优先使用非空的 `apiKey`。开关类环境变量接受 `true`、`false`、`1` 和 `0`。
+
+在 AgentArts 运行时使用 IAM 认证时，将 `config.authType` 设为 `IAM`，使用 HTTPS 数据面地址。插件从[运行时元数据服务](https://support.huaweicloud.com/highcode-agentarts/agentarts_10_226.html)获取临时凭据，无需提供 API Key。授权项和委托配置见[记忆库身份策略参考](https://support.huaweicloud.com/api-agentarts/Permission5_0.html)。
+
+### 记忆提取
+
+将 `extract.enabled` 设为 `true` 后，记忆库按策略从符合条件的新消息中提取记忆。修改配置不会重新处理历史消息。
+
+`extract.types` 可包含 `user/message`、`assistant/message`、`tool/call` 和 `tool/result`。省略时选择全部四种类型，空列表 `[]` 跳过全部类型。未知类型会导致插件启动失败。**工具参数和结果可能包含敏感信息**，如只需提取对话，请使用上面的两种消息类型。具体条件见 [EXTRACTION.md](EXTRACTION.md)。
+
+### 检索和召回
+
+`memory.enabled` 默认为 `true`。设为 `false` 会关闭记忆工具和自动召回，不影响会话持久化和 `extract.enabled`。
+
+| `memory.recall.mode` | 行为 |
+| --- | --- |
+| `tool`（默认） | 提示模型可用检索工具，由模型决定何时检索 |
+| `auto` | 每轮对话开始时根据用户输入检索，将匹配的记忆加入上下文。检索失败时跳过本次召回 |
+| `off` | 关闭自动召回和记忆提示，已启用的工具仍可调用 |
+
+`memory.tools.enabled` 默认为 `true`。关闭工具后，`auto` 模式仍可自动召回。检索工具 `huawei_memory_search` 返回命中总数 `total`、当前上下文已有的条数 `already_in_context` 和剩余结果 `results`。自动召回和检索都会跳过上下文中已有的同版本记忆。`huawei_memory_save` 返回 `saved: false`，不会保存记忆。
+
+| 配置项 | 默认值 | 用途 |
+| --- | --- | --- |
+| `memory.timeoutMs` | 5000 | 检索工具的超时时间（毫秒） |
+| `memory.recall.timeoutMs` | 1000 | 自动召回的搜索超时时间（毫秒） |
+| `memory.recall.minQueryChars` | 8 | 自动召回所需的最短查询长度 |
+| `memory.recall.topK` | 5 | 自动召回的最大命中条数 |
+| `memory.recall.minScore` | 0.35 | 自动召回的最低匹配分数 |
+| `memory.recall.tokenBudget` | 600 | 加入上下文的记忆文本预算（估算 token 数） |
+| `memory.recall.cacheMs` | 60000 | 自动召回的查询缓存时间（毫秒） |
+
+## 按会话设置用户身份
+
+多用户宿主应将 `config.identity.mode` 设为 `provider`，在插件初始化前注册 Cordis 服务 `memoryIdentity`。此模式忽略 `actorId` 和 `AGENTARTS_MEMORY_USER_ID`。缺少服务或 `resolve` 方法时，插件启动失败。
+
+以下示例中，`ctx` 是宿主的 Cordis 上下文，`bindings` 按 DSH 原始会话 ID 保存宿主已授权的身份。
+
+```ts
+import { MEMORY_IDENTITY_SERVICE, type MemoryIdentityProvider } from '@huaweicloud/dsh-agentarts-memory'
+
+const provider: MemoryIdentityProvider = {
+  async resolve(sessionId) {
+    return bindings.get(sessionId)
+  },
+}
+ctx.provide(MEMORY_IDENTITY_SERVICE, provider)
+```
+
+- 在首次检查、创建或恢复会话前提供绑定。返回值应包含非空的 `actorId`，可选的 `assistantId` 缺省时使用插件配置。为外部查询设置超时。
+- 宿主负责校验调用者权限，复用会话前须重新确认归属。插件的 `list` 会列出能确认绑定的会话，宿主还需按调用者限制访问。
+- 打开会话时，插件校验已存储的身份。无法解析绑定、会话缺少用户或身份不匹配时，分别返回 `SESSION_IDENTITY_UNBOUND`、`SESSION_IDENTITY_UNATTRIBUTED` 或 `SESSION_IDENTITY_CONFLICT`。
+- 会话打开后，日志按打开时的身份写入。如果绑定被撤销、发生变化或查询失败，未通过身份检查的新事件会跳过提取，检索工具返回 `conflict`，自动召回跳过。已排队事件沿用入队时的检查结果。
+- 创建分支或子代理会话时，只有新 ID 的查询明确返回 `undefined` 才能继承父会话身份。再次打开派生会话前，宿主须为其自身 ID 提供绑定。
+
+## 会话写入要求
+
+记忆库端点需支持 `prev_seq`。多进程共用一个记忆库时，每个会话只允许一个进程写入。首次写入分支历史失败时，插件会尝试清理本次创建的会话，需要 `agentarts:memorySpace:deleteCoreSpaceSession` 权限。如果清理结果不确定，请按报错中的会话 ID 核实云端状态。会话和消息字段映射见 [CODEC.md](CODEC.md)。
+
+## 从源码构建和测试
+
+已取得插件包的用户可跳过此步骤。请使用满足 DSH 和仓库构建工具要求的 Node.js 版本。
+
+在包含插件源码的 `agentarts-sdk-js` 仓库根目录运行以下命令。生成的 `.tgz` 文件位于 `packages/dsh-agentarts-memory` 下。
+
+```bash
+pnpm install --frozen-lockfile
+pnpm build
+pnpm vitest run tests/unit/dsh
+cd packages/dsh-agentarts-memory
+pnpm pack
+```

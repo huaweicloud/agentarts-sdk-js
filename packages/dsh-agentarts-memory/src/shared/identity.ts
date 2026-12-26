@@ -1,0 +1,221 @@
+import type { SessionIdentity } from './message-parts.js';
+import { SessionStoreError } from './session-store-error.js';
+
+/**
+ * The Cordis service name for the host's
+ * {@link MemoryIdentityProvider}, consumed with `ctx.get('memoryIdentity')`.
+ */
+export const MEMORY_IDENTITY_SERVICE = 'memoryIdentity';
+
+/**
+ * The platform identity one DSH session acts under: `actor_id` and optional
+ * `assistant_id` on the AgentArts wire. A host that serves many platform
+ * actors from one process binds one identity per DSH session id.
+ */
+export interface MemoryIdentity {
+  /** Platform actor the session's rows, extraction and searches are attributed to. */
+  actorId: string;
+  /**
+   * Platform assistant attributed alongside the actor. When the provider
+   * leaves it unset, the plugin's configured `assistantId` applies.
+   */
+  assistantId?: string;
+}
+
+/**
+ * The host-supplied binding of DSH session ids to {@link MemoryIdentity}.
+ *
+ * `resolve` answers "which platform identity owns this DSH session id" — it
+ * is a property of the session, not of the caller. Return `undefined` for a
+ * new child to inherit its parent binding. Throw to reject even inheritance.
+ */
+export interface MemoryIdentityProvider {
+  resolve(sessionId: string): Promise<MemoryIdentity | undefined>;
+}
+
+/** How the plugin resolves the identity of a session. */
+export type IdentityMode = 'static' | 'provider';
+
+/** Stable error codes of {@link SessionIdentityError}. */
+export type SessionIdentityErrorCode =
+  'SESSION_IDENTITY_UNBOUND' | 'SESSION_IDENTITY_CONFLICT' | 'SESSION_IDENTITY_UNATTRIBUTED';
+
+/**
+ * Refusal of an operation whose session identity cannot be confirmed: the
+ * provider has no binding, the stored Session belongs to another actor, or a
+ * Session has no stored actor. Never falls back to a shared
+ * default actor.
+ */
+export class SessionIdentityError extends SessionStoreError {
+  constructor(message: string, code: SessionIdentityErrorCode) {
+    super('conflict', message, { code });
+    this.name = 'SessionIdentityError';
+  }
+}
+
+/**
+ * Validate one provider result. A non-empty string `actorId` is required;
+ * a blank or missing `assistantId` falls back to `fallbackAssistantId`.
+ * Anything else (null, junk, empty actor) is unusable and yields `undefined`.
+ *
+ * @param raw - whatever the provider resolved
+ * @param fallbackAssistantId - configured assistant applied when unset
+ */
+export function normalizeIdentity(
+  raw: unknown,
+  fallbackAssistantId?: string,
+): MemoryIdentity | undefined {
+  if (raw === null || typeof raw !== 'object') return undefined;
+  const holder = raw as { actorId?: unknown; assistantId?: unknown };
+  const actorId = typeof holder.actorId === 'string' ? holder.actorId.trim() : '';
+  if (!actorId || (holder.assistantId !== undefined && typeof holder.assistantId !== 'string'))
+    return undefined;
+  const assistant = typeof holder.assistantId === 'string' ? holder.assistantId.trim() : '';
+  const fallback = typeof fallbackAssistantId === 'string' ? fallbackAssistantId.trim() : '';
+  const assistantId = assistant !== '' ? assistant : fallback;
+  return assistantId !== '' ? { actorId, assistantId } : { actorId };
+}
+
+/** Constructor options of {@link SessionIdentities}. */
+export interface SessionIdentitiesOptions {
+  /** `static` keeps one configured identity; `provider` resolves per session. */
+  mode: IdentityMode;
+  /** The static identity's actor (already defaulted for standalone runs). */
+  actorId: string;
+  /** The configured assistant used when an identity leaves it unset. */
+  assistantId: string;
+  /** Required in provider mode; looked up from the Cordis service before this. */
+  provider?: MemoryIdentityProvider;
+}
+
+/**
+ * One plugin instance's platform-identity policy.
+ *
+ * Static mode answers every question with the configured actor/assistant
+ * pair. Provider mode trusts the host's {@link MemoryIdentityProvider}
+ * binding per DSH session id: writers
+ * resolve once and keep a fixed identity for their lifetime, and operations
+ * that cannot confirm an identity are refused instead of falling back.
+ *
+ * The open writer identity constrains subsequent provider answers, including
+ * before a search can use its cache.
+ */
+export class SessionIdentities {
+  #mode: IdentityMode;
+  #staticIdentity: MemoryIdentity;
+  #provider?: MemoryIdentityProvider;
+  #assistantId: string;
+  #writers = new Map<string, MemoryIdentity>();
+  // Only a newly created, explicitly unbound child may inherit. Remember its
+  // source for the lifetime of that writer, never across unrelated reopens.
+  #inherited = new WeakMap<MemoryIdentity, string>();
+
+  constructor({ mode, actorId, assistantId, provider }: SessionIdentitiesOptions) {
+    this.#mode = mode;
+    this.#assistantId = assistantId;
+    if (actorId.trim() === '') throw new Error('A static memory identity requires an actorId');
+    this.#staticIdentity = assistantId.trim() !== '' ? { actorId, assistantId } : { actorId };
+    this.#provider = provider;
+    if (mode === 'provider' && provider === undefined) {
+      throw new Error('Provider identity mode requires a memoryIdentity service');
+    }
+  }
+
+  get mode(): IdentityMode {
+    return this.#mode;
+  }
+
+  /** Record the fixed identity of a writer this process opened. */
+  bindWriter(sessionId: string, identity: MemoryIdentity): void {
+    this.#writers.set(sessionId, identity);
+  }
+
+  /** Drop a writer's registration; a newer binding for the id survives. */
+  unbindWriter(sessionId: string, identity: MemoryIdentity): void {
+    if (this.#writers.get(sessionId) === identity) this.#writers.delete(sessionId);
+  }
+
+  /** Verify the current binding even when a writer or a recall cache is warm. */
+  async searchIdentity(sessionId: string | undefined): Promise<MemoryIdentity | undefined> {
+    if (this.#mode === 'static') return this.#staticIdentity;
+    if (!sessionId) return undefined;
+    try {
+      return await this.resolveWriter(sessionId);
+    } catch {
+      return undefined;
+    }
+  }
+
+  async resolveWriter(
+    sessionId: string,
+    parent?: { sessionId: string },
+    visited = new Set<string>(),
+  ): Promise<MemoryIdentity> {
+    if (this.#mode === 'static') return this.#staticIdentity;
+    if (visited.has(sessionId))
+      throw new SessionIdentityError('Circular session ancestry', 'SESSION_IDENTITY_UNBOUND');
+    visited.add(sessionId);
+    const writer = this.#writers.get(sessionId);
+    const parentId = parent?.sessionId ?? (writer && this.#inherited.get(writer));
+    let bound: MemoryIdentity | undefined;
+    try {
+      const raw = await this.#provider!.resolve(sessionId);
+      if (raw === undefined && parentId && parentId !== sessionId) {
+        // An error or malformed answer is never permission to inherit.
+        const owner = await this.resolveWriter(parentId, undefined, visited);
+        bound = { ...owner };
+        this.#inherited.set(bound, parentId);
+      } else {
+        bound = normalizeIdentity(raw, this.#assistantId);
+      }
+    } catch {
+      bound = undefined;
+    }
+    if (!bound) {
+      throw new SessionIdentityError(
+        `No confirmed memory identity for DSH session ${sessionId}`,
+        'SESSION_IDENTITY_UNBOUND',
+      );
+    }
+    if (writer && (writer.actorId !== bound.actorId || writer.assistantId !== bound.assistantId)) {
+      throw new SessionIdentityError(
+        `Session ${sessionId} identity changed while its writer was open`,
+        'SESSION_IDENTITY_CONFLICT',
+      );
+    }
+    return bound;
+  }
+
+  async allowExtraction(sessionId: string, writer: SessionIdentity | undefined): Promise<boolean> {
+    const bound = await this.searchIdentity(sessionId);
+    return !!bound && bound.actorId === writer?.actorId && bound.assistantId === writer.assistantId;
+  }
+
+  /** Check ownership before requesting any part of the message stream. */
+  assertOwnership(
+    session: {
+      actor_id?: unknown;
+      assistant_id?: unknown;
+      actorId?: unknown;
+      assistantId?: unknown;
+    },
+    identity: SessionIdentity,
+    id: string,
+  ): void {
+    if (this.#mode === 'static') return;
+    const actor = session.actor_id ?? session.actorId;
+    const assistant = session.assistant_id ?? session.assistantId;
+    if (typeof actor !== 'string' || !actor.trim()) {
+      throw new SessionIdentityError(
+        `Session ${id} has no stored owner`,
+        'SESSION_IDENTITY_UNATTRIBUTED',
+      );
+    }
+    if (actor !== identity.actorId || assistant !== identity.assistantId) {
+      throw new SessionIdentityError(
+        `Session ${id} identity mismatch`,
+        'SESSION_IDENTITY_CONFLICT',
+      );
+    }
+  }
+}

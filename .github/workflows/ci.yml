@@ -28,6 +28,27 @@ jobs:
           # Python: pip install pytest && pytest
           # JS: npm test
           # Go: go test ./...
+
+  dsh-memory-smoke:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['20.19.0', '22.12.0', '24', '26']
+    steps:
+      - uses: actions/checkout@v7
+      # Build with the workspace toolchain, then test the emitted JS on the host runtime.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v6
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter '@huaweicloud/dsh-agentarts-memory...' build
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+      - run: node --test tests/smoke/dsh-memory-http.test.mjs
+
   build:
     needs: test
     runs-on: ubuntu-latest

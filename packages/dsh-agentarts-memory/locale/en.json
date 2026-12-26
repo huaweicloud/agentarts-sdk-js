@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "AgentArts memory",
+    "description": "Persist DSH sessions to Huawei Cloud AgentArts with optional log-based memory extraction, automatic recall and search.",
+    "detail": "README.md"
+  }
+}

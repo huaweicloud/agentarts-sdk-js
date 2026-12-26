@@ -1,0 +1,129 @@
+/**
+ * The memory-search wire shapes: request construction and response
+ * normalization, as pure functions. No transport, no state — the calls live
+ * with their callers (the search tool and the recall listener), who each own
+ * their deadline policy explicitly.
+ *
+ * The wire format is transcribed from the SDK's `MemorySearchFilter`, not
+ * guessed; the response normalization tolerates both envelope shapes the
+ * backend has been seen to use.
+ *
+ * @module dsh-agentarts-memory/memory/search-shape
+ */
+
+/** One normalized memory search hit. */
+export interface MemoryHit {
+  /** Cloud memory record id, empty when absent. */
+  id: string;
+  /** Canonical UTC record time, when supplied by the service. */
+  version?: string;
+  /** The memory text. */
+  content: string;
+  /** Similarity score, 0 when absent. */
+  score: number;
+  /** Builtin strategy name, empty when absent. */
+  strategyType: string;
+}
+
+/** Options accepted by {@link buildSearchBody}. */
+export interface SearchBodyOptions {
+  query: string;
+  topK?: number;
+  minScore?: number;
+  strategyType?: string;
+  actorId?: string;
+  assistantId?: string;
+  rerank?: boolean;
+}
+
+/**
+ * Build the search request body. Field names and the always-present
+ * `only_actived` / `rerank` pair mirror the SDK's `MemorySearchFilter`.
+ *
+ * @param options - search parameters
+ * @returns the request body
+ */
+export function buildSearchBody(options: SearchBodyOptions): Record<string, unknown> {
+  const body: Record<string, unknown> = { query: options.query };
+  if (options.strategyType !== undefined && options.strategyType !== '')
+    body.strategy_type = options.strategyType;
+  if (options.actorId !== undefined && options.actorId !== '') body.actor_id = options.actorId;
+  if (options.assistantId !== undefined && options.assistantId !== '')
+    body.assistant_id = options.assistantId;
+  if (options.topK !== undefined) body.top_k = options.topK;
+  if (options.minScore !== undefined) body.min_score = options.minScore;
+  body.only_actived = false;
+  // Operator-controlled via AGENTARTS_MEMORY_RERANK; the backend default is on.
+  body.rerank = options.rerank === undefined ? true : options.rerank;
+  return body;
+}
+
+/** Keep sub-millisecond updates distinct and equivalent offsets comparable. */
+function recordTime(value: unknown): string | undefined {
+  if (typeof value !== 'string') return;
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/i.exec(
+    value,
+  );
+  if (!match) return;
+  const seconds = Date.parse(match[1] + match[3]);
+  if (!Number.isFinite(seconds)) return;
+  const fraction = (match[2] ?? '').slice(0, 9).padEnd(9, '0');
+  return new Date(seconds).toISOString().slice(0, 19) + '.' + fraction + 'Z';
+}
+
+/**
+ * Pull our fields out of one search result, tolerating both wire shapes the
+ * backend has been seen to use (`{record, score}` and a flat record).
+ *
+ * @param raw - one entry of the search response
+ */
+export function normalizeHit(raw: unknown): MemoryHit {
+  const holder = raw !== null && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const record =
+    holder.record !== null && typeof holder.record === 'object'
+      ? (holder.record as Record<string, unknown>)
+      : holder;
+  const score =
+    typeof holder.score === 'number' && Number.isFinite(holder.score) ? holder.score : 0;
+
+  const recordText = (record as { content?: unknown; text?: unknown }).content;
+  const holderText = (holder as { content?: unknown }).content;
+  const content =
+    typeof recordText === 'string'
+      ? recordText
+      : typeof (record as { text?: unknown }).text === 'string'
+        ? ((record as { text?: string }).text as string)
+        : typeof holderText === 'string'
+          ? holderText
+          : '';
+
+  const version =
+    recordTime(record.updated_at ?? record.updatedAt) ??
+    recordTime(record.created_at ?? record.createdAt);
+  const strategy =
+    typeof record.strategy_type === 'string' ? record.strategy_type : record.strategyType;
+  return {
+    id: typeof record.id === 'string' ? record.id.trim() : '',
+    ...(version && { version }),
+    content: content.replace(/\s+/g, ' ').trim(),
+    score,
+    strategyType: typeof strategy === 'string' ? strategy.replace(/\s+/g, ' ').trim() : '',
+  };
+}
+
+/**
+ * Normalise a search response envelope (`{records:[{record,score}]}` or
+ * `{results:[…]}`) into hits, dropping entries with no text.
+ *
+ * @param payload - parsed response body
+ */
+export function normalizeSearchResponse(payload: unknown): MemoryHit[] {
+  const data =
+    payload !== null && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
+  const entries = Array.isArray(data.records)
+    ? data.records
+    : Array.isArray(data.results)
+      ? data.results
+      : [];
+  return entries.map(normalizeHit).filter((hit) => hit.content !== '');
+}

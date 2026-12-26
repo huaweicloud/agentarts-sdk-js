@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "AgentArts 记忆",
+    "description": "将 DSH 会话持久化到华为云 AgentArts，支持按会话日志提取记忆、自动召回和主动检索。",
+    "detail": "README.md"
+  }
+}

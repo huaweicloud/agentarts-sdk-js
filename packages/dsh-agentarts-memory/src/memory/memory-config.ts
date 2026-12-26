@@ -1,0 +1,163 @@
+/** How recall participates in a turn. */
+export type RecallMode = 'auto' | 'tool' | 'off';
+
+/** Resolved recall limits and mode. */
+export interface RecallConfig {
+  mode: RecallMode;
+  timeoutMs: number;
+  topK: number;
+  minScore: number;
+  tokenBudget: number;
+  cacheMs: number;
+  minQueryChars: number;
+}
+
+/** Tools switch. */
+export interface ToolsConfig {
+  enabled: boolean;
+}
+
+/** Only the plugin root can supply deployment coordinates and platform identity. */
+export interface DeploymentConfig {
+  spaceId?: string;
+  endpoint?: string;
+  actorId?: string;
+  assistantId?: string;
+}
+
+export interface ResolvedMemoryConfig extends Required<DeploymentConfig> {
+  enabled: boolean;
+  timeoutMs: number;
+  rerank: boolean;
+  recall: RecallConfig;
+  tools: ToolsConfig;
+}
+
+/** Builtin memory strategies accepted by the AgentArts memory backend. */
+export const STRATEGY_TYPES = ['semantic', 'episodic', 'user_preference', 'summary', 'procedural'];
+
+/**
+ * How recall participates in a turn.
+ *
+ * - `auto`: search before each turn's first step and prepend the best hits.
+ * - `tool`: no injection; the model is told the memory exists and decides
+ *   whether to call `huawei_memory_search`.
+ * - `off`: no injection and no hint; the tools stay available if enabled.
+ */
+export const RECALL_MODES: readonly RecallMode[] = ['auto', 'tool', 'off'];
+
+/** Memory space id. Required for any cloud call. */
+export const ENV_SPACE_ID = 'AGENTARTS_MEMORY_SPACE_ID';
+
+/** Data-plane base URL override. */
+export const ENV_ENDPOINT = 'AGENTARTS_MEMORY_DATA_ENDPOINT';
+
+/** `actor_id` used for storage and recall; must equal the writer's actor id. */
+export const ENV_USER_ID = 'AGENTARTS_MEMORY_USER_ID';
+
+/** Search reranking toggle (`1`/`true` on, `0`/`false` off). */
+export const ENV_RERANK = 'AGENTARTS_MEMORY_RERANK';
+
+/** Default actor id when neither the environment nor the config sets one. */
+export const DEFAULT_ACTOR_ID = 'dsh-user';
+
+/** Raw, unvalidated config row shape accepted by {@link resolveConfig}. */
+export interface RawMemoryConfig {
+  enabled?: boolean;
+  timeoutMs?: number;
+  rerank?: boolean;
+  recall?: {
+    mode?: string;
+    timeoutMs?: number;
+    topK?: number;
+    minScore?: number;
+    tokenBudget?: number;
+    cacheMs?: number;
+    minQueryChars?: number;
+  };
+  tools?: { enabled?: boolean };
+}
+
+function asString(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value.trim() : fallback;
+}
+
+function asBool(value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback;
+}
+
+function asNumber(
+  value: unknown,
+  fallback: number,
+  { min = Number.NEGATIVE_INFINITY, max = Number.POSITIVE_INFINITY } = {},
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
+
+/**
+ * Parse `AGENTARTS_MEMORY_RERANK`. Unset/unknown values fall back to `fallback`.
+ *
+ * @param env - environment source
+ * @param fallback - value when the variable is absent or not boolean-like
+ */
+export function resolveRerank(env: Record<string, string | undefined>, fallback = true): boolean {
+  const value = asString(env[ENV_RERANK]).toLowerCase();
+  if (value === '1' || value === 'true') return true;
+  if (value === '0' || value === 'false') return false;
+  return fallback;
+}
+
+/**
+ * Resolve a raw bundle config into a fully defaulted configuration.
+ *
+ * Precedence is environment first, then the patch row, then the built-in
+ * default. A hosted process is configured purely by exports; the row only
+ * matters for a local run without them.
+ *
+ * @param raw - memory feature switches and limits
+ * @param deployment - top-level plugin row
+ * @param env - environment source
+ * @returns resolved configuration
+ */
+export function resolveConfig(
+  raw: RawMemoryConfig | undefined,
+  env: Record<string, string | undefined>,
+  deployment: DeploymentConfig = {},
+): ResolvedMemoryConfig {
+  const r = raw ?? {};
+  const recall = r.recall ?? {};
+  const tools = r.tools ?? {};
+
+  // `recall.mode` is the switch. With no mode set the default is `tool`: no
+  // injection, and the model decides whether to search. An unknown mode
+  // string falls back the same way as "no mode set".
+  const modeRaw = asString(recall.mode).toLowerCase();
+  const recallMode: RecallMode = RECALL_MODES.includes(modeRaw as RecallMode)
+    ? (modeRaw as RecallMode)
+    : 'tool';
+
+  return {
+    enabled: asBool(r.enabled, true),
+    spaceId: asString(env[ENV_SPACE_ID]) || asString(deployment.spaceId),
+    endpoint: asString(env[ENV_ENDPOINT]) || asString(deployment.endpoint),
+    actorId: asString(env[ENV_USER_ID]) || asString(deployment.actorId) || DEFAULT_ACTOR_ID,
+    assistantId: asString(deployment.assistantId) || 'dsh',
+    timeoutMs: Math.round(asNumber(r.timeoutMs, 5000, { min: 100, max: 120000 })),
+    rerank: resolveRerank(env, asBool(r.rerank, true)),
+    recall: {
+      mode: recallMode,
+      // Recall sits on the critical path of a turn, so it gets its own short
+      // deadline instead of the explicit search timeout.
+      timeoutMs: Math.round(asNumber(recall.timeoutMs, 1000, { min: 100, max: 120000 })),
+      topK: Math.round(asNumber(recall.topK, 5, { min: 1, max: 50 })),
+      minScore: asNumber(recall.minScore, 0.35, { min: 0, max: 1 }),
+      tokenBudget: Math.round(asNumber(recall.tokenBudget, 600, { min: 50, max: 8000 })),
+      cacheMs: asNumber(recall.cacheMs, 60000, { min: 0, max: 3600000 }),
+      minQueryChars: Math.round(asNumber(recall.minQueryChars, 8, { min: 0, max: 2000 })),
+    },
+    tools: {
+      enabled: asBool(tools.enabled, true),
+    },
+  };
+}

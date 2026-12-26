@@ -1,0 +1,38 @@
+# Use AgentArts instead of local JSONL persistence.
+# Set AGENTARTS_MEMORY_SPACE_ID and AGENTARTS_MEMORY_DATA_ENDPOINT.
+# API_KEY authentication also needs HUAWEICLOUD_SDK_MEMORY_API_KEY.
+# For IAM and per-session identity configuration, see README.md.
+- id: session-persistence-jsonl
+  disabled: true
+- insert:
+    - id: dsh-agentarts-memory
+      name: '@huaweicloud/dsh-agentarts-memory'
+      config:
+        authType: API_KEY
+        identity:
+          mode: static              # static: one configured actor for all sessions;
+                                    # provider: resolve per DSH session id from the
+                                    # memoryIdentity Cordis service (see README)
+        actorId: ''                  # overridden by AGENTARTS_MEMORY_USER_ID in static mode
+        assistantId: dsh             # also used when the provider omits assistantId
+        extract:
+          enabled: false               # false: every row keeps skip_extract
+          # types:                     # unset: all four event types;
+          #  - user/message            # []: skip everything; unknown types
+          #  - assistant/message       #     fail startup
+          #  - tool/call
+          #  - tool/result
+        memory:
+          enabled: true
+          timeoutMs: 5000
+          rerank: true               # overridden by AGENTARTS_MEMORY_RERANK
+          recall:
+            mode: tool               # auto | tool | off (default: tool)
+            timeoutMs: 1000          # search deadline in front of the model
+            topK: 5
+            minScore: 0.35
+            tokenBudget: 600
+            cacheMs: 60000
+            minQueryChars: 8
+          tools:
+            enabled: true
