@@ -25,6 +25,76 @@ Authentication is required; identities are derived from verified credentials, no
 
 `createAguiAdapter()` remains the legacy text-only convenience profile. Use createAguiAgent for the full producer. Example: `pnpm --filter agentarts-protocol-example start:full` after building and configuring AGENTARTS_PROTOCOL_TOKEN. See docs/cn/sdk_user_guide/runtime_protocols.md for limits and contracts. Packages are not yet published; cloud gateway and multi-instance deployment are unverified.
 
+## History (AgentArts extension)
+
+`createAguiAgent` also mounts `GET {path}/history`. This endpoint is an AgentArts
+extension, not part of the AG-UI 1.0 standard, and returns validated AG-UI
+`Message` objects in the same shape used by `MESSAGES_SNAPSHOT`. A client can use
+one renderer for live events and replayed history.
+
+```http
+GET /ag-ui/history?threadId=<id>&pageIdx=1&pageSize=20
+Authorization: Bearer <token>
+```
+
+```json
+{
+  "messages": [
+    { "id": "...", "role": "user", "content": "..." },
+    { "id": "...", "role": "assistant", "content": "...", "toolCalls": [] }
+  ],
+  "pageIdx": 1,
+  "pageSize": 20,
+  "totalPages": 3
+}
+```
+
+- `threadId` is required. `pageIdx` is 1-based and defaults to 1; `pageSize`
+  defaults to 50 and accepts 1 to 1000. `totalPages` is between 1 and 10000, and
+  an empty thread is one empty page.
+- Pages are chronological from oldest to newest. Fetch the pages in order to
+  rebuild the conversation.
+- The same `authenticate` and `resolveSessionScope` checks as runs protect the
+  endpoint. Transcripts are isolated by verified identity, platform session and
+  `threadId`; query parameters never select an identity.
+- The built-in transcript stores the server-validated conversation of runs in a
+  separate storage scope, independent of the run retention window. It uses
+  `storage` by default; pass `historyStorage` to give it a separate quota. A
+  history write is best-effort and never changes the outcome of a run. History
+  records count against the record limit of the selected storage, so give
+  history its own storage when many threads must not affect run retention.
+- One transcript is one storage record. `maxHistoryMessages` (default 1000) and
+  `maxHistoryBytes` (default 2 MiB) drop the oldest turns when the transcript
+  outgrows its budget; 0 keeps every message. Trimming keeps the newest turns
+  readable instead of losing the endpoint.
+- Pass `readHistory` (or its alias `history`) to read authoritative history from
+  another service, such as a host session store. The callback receives the
+  validated query and the verified identity/session context and returns either a
+  page `{ messages, totalPages }` or the complete ordered message list for the
+  thread; the protocol validates and paginates the result. A page must not
+  contain more messages than the requested `pageSize`, and invalid provider
+  output is rejected.
+- The endpoint is read-only and does not participate in run or resume state. It
+  does not provide active-run reconnect.
+
+```ts
+import { AgentArtsRuntimeContext } from '@huaweicloud/agentarts-sdk/sdk/runtime';
+
+createAguiAgent({
+  authenticate,
+  execute,
+  async readHistory({ threadId, pageIdx, pageSize }, ctx) {
+    // ctx.principal is the verified tenant and subject.
+    // ctx.session is an opaque scope hash, not the platform session id.
+    const platformSessionId = AgentArtsRuntimeContext.getSessionId();
+    return hostSessionStore.read(ctx.principal, platformSessionId, threadId, {
+      pageIdx,
+      pageSize,
+    });
+  },
+});
+```
+
 ## Terminal usage and public errors
 
 With `createAguiAgent`, return an optional `usage: TokenUsage[]` alongside `result` or

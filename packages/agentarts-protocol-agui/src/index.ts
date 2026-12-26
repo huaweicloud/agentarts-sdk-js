@@ -8,6 +8,10 @@ export { createAguiAgent } from './agent.js';
 export { EventType } from '@ag-ui/core';
 export type { Event, RunAgentInput, Message, Tool, Interrupt, RunFinishedOutcome } from '@ag-ui/core';
 export type { AguiAgentOptions, AguiAgentContext, AguiAgentResult } from './agent.js';
+export {
+  aguiHistoryDefaultPageSize, aguiHistoryMaxPageSize, aguiHistoryMaxPages,
+  type AguiHistoryContext, type AguiHistoryPage, type AguiHistoryProvider, type AguiHistoryRequest, type AguiHistoryResult,
+} from './history.js';
 import {
   protocolFailure,
   protocolOrigins,
