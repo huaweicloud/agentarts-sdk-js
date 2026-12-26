@@ -162,8 +162,8 @@ function decodeMessage(row: MessageRow & { seq: number }): DecodedEvent {
 
 /**
  * Build a codec whose rows carry the platform identity, so the Sessions it
- * reports are attributed on the platform side. The default instance writes
- * the same rows as before the identity existed; decode never reads the fields.
+ * reports are attributed on the platform side. The identity-free instance
+ * writes rows without `actor_id`/`assistant_id`; decode never reads the fields.
  *
  * @param identity - actor/assistant stamped on every encoded row
  */

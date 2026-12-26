@@ -16,7 +16,7 @@
 | --- | --- | --- |
 | `id` | `hmsg-<offset>` | 插件生成，与服务端 `seq` 一一对应 |
 | `role` | `user` / `assistant` / `tool` / `system` | 见「角色映射」 |
-| `actor_id` / `assistant_id` | 与创建 Session 时一致 | static 模式由顶层配置和环境变量解析；provider 模式按 DSH 会话 id 从 `memoryIdentity` 服务解析（每个 writer 固定）。provider 模式校验写入回执和回查行的两项身份。读历史时允许没有这两个字段的旧消息行，但 Session 必须有匹配的身份 |
+| `actor_id` / `assistant_id` | 与创建 Session 时一致 | static 模式由顶层配置和环境变量解析；provider 模式按 DSH 会话 id 从 `memoryIdentity` 服务解析（每个 writer 固定）。provider 模式校验写入回执和回查行的两项身份。读历史时允许没有这两个字段的消息行，但 Session 必须有匹配的身份 |
 | `parts` | 投影段 + 数据段 | 见「parts 编码」 |
 | `meta` | JSON 字符串 | `harness` 元数据，见下表 |
 | `skip_extract` | `true` / `false` | 是否阻止记忆库对行做语义提取，见「skip_extract 判定」 |
@@ -101,7 +101,7 @@ raw 行数据段超过 10 片（payload JSON 超过约 100 万字符）时，编
 
 自动召回将实际写入的记忆引用放在 `user/message.data.source.memories`。原生搜索工具通过 `output.presentationMeta` 写入 `tool/result.data.meta.agentartsMemory.memories`。两处都是数组，随原事件的 `rest` 或 raw 数据保存，不增加事件、消息行或文本段，格式仍为 `dsh/v1`。
 
-每条引用包含 `id`、`version` 和 `digest`。版本为记录更新时间或创建时间，按 UTC 排序，保留九位小数，不可用时为空串。摘要为完整渲染行的 SHA-256（UTF-8 输入、Base64 输出）。缺失 ID 时另存归一化正文的 `contentDigest`。工具结果替换或投影后，即使原元数据仍在，也只采信仍能匹配当前正文的完整行。旧消息缺少引用仍可回放。
+每条引用包含 `id`、`version` 和 `digest`。版本为记录更新时间或创建时间，按 UTC 排序，保留九位小数，不可用时为空串。摘要为完整渲染行的 SHA-256（UTF-8 输入、Base64 输出）。缺失 ID 时另存归一化正文的 `contentDigest`。工具结果替换或投影后，即使原元数据仍在，也只采信仍能匹配当前正文的完整行。消息缺少引用仍可回放。
 
 去重索引和读取游标不写入日志。恢复与 fork 只从仍在 DSH surface 上的节点重建，跳过被替换的历史和仅供日志使用的事件。
 
@@ -116,7 +116,7 @@ raw 行数据段超过 10 片（payload JSON 超过约 100 万字符）时，编
 | 开启且类型选中，独立的 `tool/call` / `tool/result` 行附带合格的提取文本段 | `false`（`role=tool`、`visibility=runtime` 不变，不要求 `surfaceOp`） |
 | 其他所有行 | `true` |
 
-`false` 行允许记忆库做语义提取，提取端应仅消费 text 投影段。user/assistant 行含推理、多模态或回退 raw 的保持 `true`；assistant/message 混合行（含工具调用块）保持 `true`，独立工具事件是同一调用的权威来源，避免重复提取。判定只在写入时进行：读取不依据当前配置重算，兼容旧的全 `true` 与新旧混写日志；切换或关闭配置不影响读取，也不会撤销已提交的 `false`。
+`false` 行允许记忆库做语义提取，提取端应仅消费 text 投影段。user/assistant 行含推理、多模态或回退 raw 的保持 `true`；assistant/message 混合行（含工具调用块）保持 `true`，独立工具事件是同一调用的权威来源，避免重复提取。判定只在写入时进行：读取不依据当前配置重算，兼容已有的 `true` 与 `false` 混写日志；切换或关闭配置不影响读取，也不会撤销已提交的 `false`。
 
 ### 提取文本段
 
@@ -127,7 +127,7 @@ raw 行数据段超过 10 片（payload JSON 超过约 100 万字符）时，编
 
 段内不含整个事件、内部 data、推理或二进制内容。文本先删除 NUL、把孤立代理对替换为 U+FFFD，再按码点截断：截断的段在末尾追加 `…[dsh:truncated]` 后缀，整段（含后缀）不超过 8000 个码点；只截断提取副本，持久化内容不受影响。读取按同一函数从解码后的事件重算并要求与存储段完全一致（含截断副本）；标记未知、段型不符、内容不一致的行不能作为 `false` 行恢复。带提取段的 raw 行首个数据段位置为 1，带提取段的 projected 行首个数据段位置大于 1。提取段放不下（parts 上限 10）时丢弃该段，行保持 `true`。
 
-写入回执与范围回查逐行严格比较原请求的布尔值，标志不符不能确认成功。读取时每行 `skip_extract` 必须为布尔值；`false` 行的实际投影与解码事件须满足上述抽取条件，否则拒绝恢复。旧版本插件只写入 `true`，本文格式与其完全兼容。
+写入回执与范围回查逐行严格比较原请求的布尔值，标志不符不能确认成功。读取时每行 `skip_extract` 必须为布尔值；`false` 行的实际投影与解码事件须满足上述抽取条件，否则拒绝恢复。
 
 ## 解码与校验
 
@@ -146,4 +146,4 @@ raw 行数据段超过 10 片（payload JSON 超过约 100 万字符）时，编
 ## 演进约定
 
 - 修改映射规则时同步修改本文与 `tests/unit/dsh/persistence/message-codec.test.ts`；已写入的历史行不做迁移，只按上述规则兼容读取。
-- 不兼容变更递增格式标识（`dsh/v2` …）：Session `meta.harness.format` 与行 `meta.harness.codec` 同步更换。旧版本插件读取新格式 Session 时按 `Unsupported AgentArts runtime format` 拒绝。
+- 不兼容变更递增格式标识（`dsh/v2` …）：Session `meta.harness.format` 与行 `meta.harness.codec` 同步更换。读取新格式 Session 的旧实现按 `Unsupported AgentArts runtime format` 拒绝。

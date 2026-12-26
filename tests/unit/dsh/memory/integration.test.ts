@@ -294,7 +294,7 @@ test('recall degrades to next() when the data plane errors', async () => {
     await apply(
       ctx,
       configured(stub.url, {
-        recall: { enabled: true, minQueryChars: 1 },
+        recall: { mode: 'auto', minQueryChars: 1 },
         tools: { enabled: false },
       }),
     );
@@ -325,7 +325,7 @@ test('recall short-circuits a query below minQueryChars without calling the clou
     await apply(
       ctx,
       configured(stub.url, {
-        recall: { enabled: true, minQueryChars: 50 },
+        recall: { mode: 'auto', minQueryChars: 50 },
         tools: { enabled: false },
       }),
     );
@@ -345,10 +345,7 @@ test('the tools are registered and render hits', async () => {
   const stub = await startStub({ body: { records: [{ record: RECORD, score: 0.77 }] } });
   try {
     const { ctx, log } = makeCtx();
-    await apply(
-      ctx,
-      configured(stub.url, { recall: { enabled: false }, tools: { enabled: true } }),
-    );
+    await apply(ctx, configured(stub.url, { recall: { mode: 'off' }, tools: { enabled: true } }));
 
     assert.deepEqual(
       log.tools.map((tool) => tool.name),
@@ -440,7 +437,7 @@ test('recall honors rejection, empty rewrites, errors, and later steps without i
   assert.equal(stub.requests.length, 0);
 });
 
-test('one static identity owns the session, messages, search and recall despite legacy nested keys', async (t) => {
+test('one static identity owns the session, messages, search and recall', async (t) => {
   const stub = await startStub({
     responseFor(url, body) {
       if (url?.endsWith('/sessions')) return body;
@@ -455,7 +452,7 @@ test('one static identity owns the session, messages, search and recall despite 
     spaceId: 'space-1',
     actorId: 'A',
     assistantId: 'AA',
-    memory: { actorId: 'B', assistantId: 'BB', recall: { mode: 'auto' } },
+    memory: { recall: { mode: 'auto' } },
   });
   await apply(ctx, row as DshConfig);
   const session = { id: 'session-42' };

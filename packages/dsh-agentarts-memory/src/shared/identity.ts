@@ -92,8 +92,8 @@ export interface SessionIdentitiesOptions {
  * One plugin instance's platform-identity policy.
  *
  * Static mode answers every question with the configured actor/assistant
- * pair, exactly as the pre-provider plugin did. Provider mode trusts the
- * host's {@link MemoryIdentityProvider} binding per DSH session id: writers
+ * pair. Provider mode trusts the host's {@link MemoryIdentityProvider}
+ * binding per DSH session id: writers
  * resolve once and keep a fixed identity for their lifetime, and operations
  * that cannot confirm an identity are refused instead of falling back.
  *

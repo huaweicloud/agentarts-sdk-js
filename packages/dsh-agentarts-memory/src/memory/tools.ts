@@ -244,9 +244,10 @@ export function applyTools(
           args !== null && typeof args === 'object' ? (args as Record<string, unknown>) : {};
         const content = String(raw.content ?? '').trim();
         if (content === '') throw new Error('content must not be empty');
-        // Noop by design: the former path pushed the fact through the session
-        // message stream (add_messages). Writing memories will return on a
-        // dedicated memory interface; until then the tool only acknowledges.
+        // Noop by design: writing memories would go through the session
+        // message stream (add_messages), which the journal's position
+        // discipline cannot host. A dedicated memory interface will replace
+        // this placeholder; until then the tool only acknowledges.
         return {
           saved: false,
           content,

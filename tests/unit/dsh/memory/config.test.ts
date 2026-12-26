@@ -27,7 +27,6 @@ test('resolveConfig fills every default', () => {
     { ...config.recall },
     {
       mode: 'tool',
-      enabled: true,
       timeoutMs: 1000,
       topK: 5,
       minScore: 0.35,
@@ -45,16 +44,10 @@ test('recall.mode selects the recall strategy and defaults to tool', () => {
   assert.equal(resolveConfig({ recall: { mode: 'auto' } }, {}).recall.mode, 'auto');
   assert.equal(resolveConfig({ recall: { mode: 'tool' } }, {}).recall.mode, 'tool');
   assert.equal(resolveConfig({ recall: { mode: ' OFF ' } }, {}).recall.mode, 'off');
-  // Unknown strings fall back to the default (tool), or to the legacy boolean.
+  // Unknown strings fall back to the default (tool).
   assert.equal(resolveConfig({ recall: { mode: 'bogus' } }, {}).recall.mode, 'tool');
-  assert.equal(resolveConfig({ recall: { mode: 'bogus', enabled: false } }, {}).recall.mode, 'off');
-  assert.equal(resolveConfig({ recall: { mode: 'bogus', enabled: true } }, {}).recall.mode, 'auto');
-  // Legacy booleans: true -> auto (explicit opt-in), false -> off.
-  assert.equal(resolveConfig({ recall: { enabled: false } }, {}).recall.mode, 'off');
-  assert.equal(resolveConfig({ recall: { enabled: true } }, {}).recall.mode, 'auto');
-  // `enabled` stays derived from the mode for older readers.
-  assert.equal(resolveConfig({ recall: { mode: 'tool' } }, {}).recall.enabled, true);
-  assert.equal(resolveConfig({ recall: { mode: 'off' } }, {}).recall.enabled, false);
+  // The mode is the only recall switch; an unknown key changes nothing.
+  assert.equal(resolveConfig(wrong({ recall: { enabled: false } }), {}).recall.mode, 'tool');
 });
 
 test('resolveConfig reads deployment coordinates from the environment', () => {
@@ -80,21 +73,21 @@ test('only the root row supplies coordinates and identity, with environment taki
     actorId: 'row-user',
     assistantId: 'row-bot',
   };
-  const legacy = wrong({
-    spaceId: 'old',
-    actorId: 'old',
-    assistantId: 'old',
-    endpoint: 'old',
+  const memory = wrong({
+    spaceId: 'nested',
+    actorId: 'nested',
+    assistantId: 'nested',
+    endpoint: 'nested',
     rerank: false,
   });
-  const config = resolveConfig(legacy, {}, root);
+  const config = resolveConfig(memory, {}, root);
   assert.equal(config.spaceId, root.spaceId);
   assert.equal(config.endpoint, root.endpoint);
   assert.equal(config.actorId, root.actorId);
   assert.equal(config.assistantId, root.assistantId);
   assert.equal(config.rerank, false);
   const hosted = resolveConfig(
-    legacy,
+    memory,
     {
       [ENV_SPACE_ID]: 'env-space',
       [ENV_ENDPOINT]: 'https://env.example',
@@ -124,13 +117,13 @@ test('resolveConfig keeps explicit switches and clamps numbers', () => {
   const config = resolveConfig(
     {
       enabled: false,
-      recall: { enabled: false, topK: 999, minScore: 9, cacheMs: -1, timeoutMs: 1 },
+      recall: { mode: 'off', topK: 999, minScore: 9, cacheMs: -1, timeoutMs: 1 },
       tools: { enabled: false },
     },
     {},
   );
   assert.equal(config.enabled, false);
-  assert.equal(config.recall.enabled, false);
+  assert.equal(config.recall.mode, 'off');
   assert.equal(config.recall.topK, 50);
   assert.equal(config.recall.minScore, 1);
   assert.equal(config.recall.cacheMs, 0);
@@ -177,19 +170,19 @@ test('no absolute machine path is baked into the sources', async () => {
   }
 });
 
-test('the bundle preserves the original row ID and ships the linked documentation', async () => {
+test('the bundle takes over local persistence and ships the linked documentation', async () => {
   const base = new URL('../../../../packages/dsh-agentarts-memory/', import.meta.url);
   const read = (path: string) => readFile(new URL(path, base), 'utf8');
   const patches = parse(await read('cordis.patch.yml'));
   const disabled = patches
     .filter((patch: { disabled?: boolean }) => patch.disabled)
     .map((patch: { id: string }) => patch.id);
-  assert.ok(disabled.includes('dsh-agentarts-memory'));
+  // The cloud store replaces the local JSONL persistence; no other row is touched.
+  assert.deepEqual(disabled, ['session-persistence-jsonl']);
   const [row] = patches.flatMap((patch: { insert?: unknown[] }) => patch.insert ?? []);
   const manifest = JSON.parse(await read('package.json'));
   assert.equal(row.name, manifest.name);
   assert.equal(row.id, 'dsh-agentarts-memory');
-  assert.ok((await read('README.md')).includes('- id: ' + row.id));
   for (const path of ['README.md', 'CODEC.md', 'EXTRACTION.md']) {
     assert.ok(manifest.files.includes(path));
     assert.ok((await read(path)).length);

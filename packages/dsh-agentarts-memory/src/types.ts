@@ -2,7 +2,7 @@
  * Minimal structural types for the DSH Cordis plugin context this package
  * touches.
  *
- * The original plugins intentionally import no `@deepseek-ai/*` package beyond
+ * This plugin intentionally imports no `@deepseek-ai/*` package beyond
  * what the session persistence layer needs, so the context is described by the
  * surface actually used: event listeners (`on`), scoped disposables
  * (`effect`), optional service lookups (`get` / `reflect.get`), the logger and

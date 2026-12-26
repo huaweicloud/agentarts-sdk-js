@@ -4,7 +4,6 @@ export type RecallMode = 'auto' | 'tool' | 'off';
 /** Resolved recall limits and mode. */
 export interface RecallConfig {
   mode: RecallMode;
-  enabled: boolean;
   timeoutMs: number;
   topK: number;
   minScore: number;
@@ -69,7 +68,6 @@ export interface RawMemoryConfig {
   rerank?: boolean;
   recall?: {
     mode?: string;
-    enabled?: boolean;
     timeoutMs?: number;
     topK?: number;
     minScore?: number;
@@ -132,18 +130,12 @@ export function resolveConfig(
   const tools = r.tools ?? {};
 
   // `recall.mode` is the switch. With no mode set the default is `tool`: no
-  // injection, and the model decides whether to search. The older boolean still
-  // works: `enabled: true` means `auto`, `enabled: false` means `off`. An
-  // unknown mode string falls back the same way as "no mode set".
+  // injection, and the model decides whether to search. An unknown mode
+  // string falls back the same way as "no mode set".
   const modeRaw = asString(recall.mode).toLowerCase();
-  const legacyEnabled = typeof recall.enabled === 'boolean' ? recall.enabled : undefined;
   const recallMode: RecallMode = RECALL_MODES.includes(modeRaw as RecallMode)
     ? (modeRaw as RecallMode)
-    : legacyEnabled === undefined
-      ? 'tool'
-      : legacyEnabled
-        ? 'auto'
-        : 'off';
+    : 'tool';
 
   return {
     enabled: asBool(r.enabled, true),
@@ -155,7 +147,6 @@ export function resolveConfig(
     rerank: resolveRerank(env, asBool(r.rerank, true)),
     recall: {
       mode: recallMode,
-      enabled: recallMode !== 'off',
       // Recall sits on the critical path of a turn, so it gets its own short
       // deadline instead of the explicit search timeout.
       timeoutMs: Math.round(asNumber(recall.timeoutMs, 1000, { min: 100, max: 120000 })),

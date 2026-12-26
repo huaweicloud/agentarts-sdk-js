@@ -2,7 +2,9 @@
 #
 # One row, three capabilities: AgentArts-backed DSH session persistence (always
 # mounted by this plugin), session-log memory extraction (extract.*) and the
-# switchable long-term memory features (memory.*).
+# switchable long-term memory features (memory.*). Enabling this bundle takes
+# session persistence over from the local JSONL plugin, which the row below
+# disables.
 #
 # Deployment coordinates come from the environment, not from this row:
 #   AGENTARTS_MEMORY_SPACE_ID          (required)
@@ -36,8 +38,6 @@
 #
 # You can also flip the single row off in Plugins instead of editing this file.
 - id: session-persistence-jsonl
-  disabled: true
-- id: dsh-agentarts-memory
   disabled: true
 - insert:
     - id: dsh-agentarts-memory

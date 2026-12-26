@@ -191,7 +191,6 @@ export const Config = Schema.object({
     rerank: Schema.boolean(),
     recall: Schema.object({
       mode: Schema.union(['auto', 'tool', 'off']),
-      enabled: Schema.boolean(),
       timeoutMs: Schema.number(),
       topK: Schema.number(),
       minScore: Schema.number(),
