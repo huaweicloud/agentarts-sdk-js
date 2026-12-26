@@ -1,6 +1,6 @@
 {
   "name": "@huaweicloud/agentarts-sdk",
-  "version": "0.0.13",
+  "version": "0.0.16",
   "description": "Huawei Cloud AgentArts SDK - Build, deploy and manage AI agents with cloud capabilities",
   "type": "module",
   "main": "./dist/index.js",
@@ -114,6 +114,10 @@
       "types": "./dist/toolkit/cli/index.d.ts",
       "import": "./dist/toolkit/cli/index.js"
     },
+    "./sdk/knowledge_base": {
+      "types": "./dist/sdk/knowledge_base/index.d.ts",
+      "import": "./dist/sdk/knowledge_base/index.js"
+    },
     "./sdk/memory": {
       "types": "./dist/sdk/memory/index.d.ts",
       "import": "./dist/sdk/memory/index.js"
@@ -209,6 +213,7 @@
     "langgraph"
   ],
   "dependencies": {
+    "@ag-ui/core": "1.0.5",
     "@huaweicloud/huaweicloud-sdk-core": "3.1.222",
     "@huaweicloud/huaweicloud-sdk-iam": "3.1.222",
     "@huaweicloud/huaweicloud-sdk-swr": "3.1.222",
@@ -218,7 +223,8 @@
     "undici": "^7.16.0",
     "uuid": "^14.0.0",
     "ws": "^8.23.0",
-    "yaml": "^2.9.1"
+    "yaml": "^2.9.1",
+    "zod": "4.6.7"
   },
   "optionalDependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2"

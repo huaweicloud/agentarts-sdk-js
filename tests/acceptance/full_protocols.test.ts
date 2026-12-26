@@ -1,3 +1,5 @@
+import { AguiExecutionError } from '../../packages/agentarts-protocol-agui/src/index.js';
+import { RuntimeClient } from '@huaweicloud/agentarts-sdk/sdk/service';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, rm, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -67,8 +69,15 @@ function testCard(url: string, grpcUrl?: string) {
 }
 function message(id = 'm', extra: Record<string, unknown> = {}) { return { messageId: id, role: 'ROLE_USER', parts: [{ text: 'hello' }], ...extra }; }
 
-it('serves A2A discovery, RPC, REST and AG-UI behind a PREFIX_MATCH gateway', async () => {
-  const { app, url } = await aguiServer(() => {});
+async function prefixGateway() {
+  const { app, url } = await aguiServer((_input, context) => {
+    context.emitText('hello');
+  });
+  const requests: Array<{
+    method?: string;
+    url?: string;
+    headers: import('node:http').IncomingHttpHeaders;
+  }> = [];
   const origin = new URL(url).origin;
   const prefix = '/runtimes/demo/invocations';
   const gateway = createServer((req, res) => {
@@ -76,11 +85,12 @@ it('serves A2A discovery, RPC, REST and AG-UI behind a PREFIX_MATCH gateway', as
       res.writeHead(404).end();
       return;
     }
+    requests.push({ method: req.method, url: req.url, headers: req.headers });
     // Model PREFIX_MATCH by forwarding only the portion after the configured prefix.
     const upstream = proxyRequest(
       origin + req.url.slice(prefix.length),
       { method: req.method, headers: req.headers },
-      response => {
+      (response) => {
         res.writeHead(response.statusCode!, response.headers);
         response.pipe(res);
       },
@@ -90,11 +100,112 @@ it('serves A2A discovery, RPC, REST and AG-UI behind a PREFIX_MATCH gateway', as
   });
   gateway.listen(0, '127.0.0.1');
   await once(gateway, 'listening');
-  cleanup.push(() => new Promise<void>(resolve => {
-    gateway.closeAllConnections();
-    gateway.close(() => resolve());
-  }));
+  cleanup.push(
+    () =>
+      new Promise<void>((resolve) => {
+        gateway.closeAllConnections();
+        gateway.close(() => resolve());
+      }),
+  );
   const publicBase = `http://127.0.0.1:${(gateway.address() as AddressInfo).port}${prefix}`;
+  return { app, publicBase, prefix, origin, requests };
+}
+
+it.each(['JSONRPC', 'HTTP+JSON'] as const)(
+  'RuntimeClient interoperates with the mounted %s and AG-UI services',
+  async (binding) => {
+    const { app, publicBase, prefix, requests } = await prefixGateway();
+    mountA2aHttp(app, {
+      authenticate,
+      agentCard: testCard(publicBase),
+      publicPathPrefix: prefix,
+      execute: () => ({ state: sdk.TaskState.TASK_STATE_INPUT_REQUIRED }),
+    });
+    const client = new RuntimeClient({
+      dataEndpoint: new URL(publicBase).origin,
+      accessToken: 'alice',
+    });
+    const args = ['demo', 'platform-session'] as const;
+    const options = { binding, endpoint: 'blue' };
+    const card = await client.getA2aAgentCard(...args, options);
+    expect(card.supportedInterfaces[0]?.url).toBe(publicBase + '/a2a');
+    const params = {
+      message: { messageId: 'm', role: 'ROLE_USER' as const, parts: [{ text: 'hello' }] },
+    };
+    const sent = await client.invokeA2a(...args, { method: 'SendMessage', params }, options);
+    const id = sent.task!.id;
+    const task = await client.invokeA2a(...args, { method: 'GetTask', params: { id } }, options);
+    expect(task.status.state).toBe('TASK_STATE_INPUT_REQUIRED');
+    const page = await client.invokeA2a(...args, { method: 'ListTasks', params: {} }, options);
+    expect(page.tasks).toContainEqual(expect.objectContaining({ id }));
+    const canceled = await client.invokeA2a(
+      ...args,
+      { method: 'CancelTask', params: { id } },
+      options,
+    );
+    expect(canceled.status.state).toBe('TASK_STATE_CANCELED');
+    const events = await client.invokeA2a(
+      ...args,
+      {
+        method: 'SendStreamingMessage',
+        params: { message: { ...params.message, messageId: 'stream' } },
+      },
+      options,
+    );
+    const updates = [];
+    for await (const event of events) updates.push(event);
+    expect(updates.at(-1)).toMatchObject({
+      statusUpdate: { status: { state: 'TASK_STATE_INPUT_REQUIRED' } },
+    });
+    const run = await client.invokeAgui(
+      ...args,
+      {
+        threadId: 'thread',
+        runId: 'run',
+        tools: [],
+        context: [],
+        messages: [{ id: 'u', role: 'user', content: 'hello' }],
+      },
+      options,
+    );
+    const output = [];
+    for await (const event of run) output.push(event);
+    expect(output).toContainEqual(
+      expect.objectContaining({ type: 'TEXT_MESSAGE_CONTENT', delta: 'hello' }),
+    );
+    expect(output.at(-1)).toMatchObject({ type: 'RUN_FINISHED', threadId: 'thread', runId: 'run' });
+    const routes =
+      binding === 'JSONRPC'
+        ? Array(5).fill('POST /a2a')
+        : [
+            'POST /a2a/rest/message:send',
+            'GET /a2a/rest/tasks/' + id,
+            'GET /a2a/rest/tasks',
+            'POST /a2a/rest/tasks/' + id + ':cancel',
+            'POST /a2a/rest/message:stream',
+          ];
+    expect(requests.map((r) => r.method + ' ' + r.url)).toEqual(
+      ['GET /.well-known/agent-card.json', ...routes, 'POST /ag-ui'].map(
+        (route) => route.replace(' /', ' /runtimes/demo/invocations/') + '?endpoint=blue',
+      ),
+    );
+    const media = binding === 'JSONRPC' ? 'application/json' : 'application/a2a+json';
+    for (const { headers } of requests) {
+      expect(headers.authorization).toBe('Bearer alice');
+      expect(headers['x-hw-agentarts-session-id']).toBe('platform-session');
+    }
+    for (const { headers } of requests.slice(0, -1)) expect(headers['a2a-version']).toBe('1.0');
+    expect(requests.map(({ headers }) => headers.accept)).toEqual([
+      'application/json', media, media, media, media, 'text/event-stream', 'text/event-stream',
+    ]);
+    expect(requests[1]!.headers['content-type']).toBe(media);
+    expect(requests.at(-2)!.headers['content-type']).toBe(media);
+    expect(requests.at(-1)!.headers['content-type']).toBe('application/json');
+  },
+);
+
+it('serves A2A discovery, RPC, REST and AG-UI behind a PREFIX_MATCH gateway', async () => {
+  const { app, publicBase, prefix, origin } = await prefixGateway();
   const rpcPath = '/agent/rpc';
   const restPath = '/agent/rest';
   const agentCard = testCard(publicBase);
@@ -210,6 +321,105 @@ it('full AGUI emits verified tools, state, reasoning, activity, subagents, custo
   for (const event of events) expect(schemas.EventSchema.safeParse(event).success).toBe(true);
   expect(events.at(-1)).toMatchObject({ type: 'RUN_FINISHED', outcome: { type: 'success' }, result: { done: true } });
   expect(events.some(event => event.type === 'SUBAGENT_FINISHED')).toBe(true);
+});
+
+it.each(['memory', 'file'])('AGUI replays a minimal failure when usage exceeds %s storage', async backend => {
+  const dir = await mkdtemp(join(tmpdir(), 'agui-small-'));
+  cleanup.push(() => rm(dir, { recursive: true, force: true }));
+  const limits = { maxRecordBytes: 1024 };
+  const store = backend === 'memory' ? new MemoryProtocolStorage(limits) : new FileProtocolStorage(dir, limits);
+  const execute = vi.fn(() => {
+    throw new AguiExecutionError({ code: 'MODEL_TIMEOUT', message: 'Too late',
+      usage: Array.from({ length: 64 }, () => ({ inputTokens: 1 })) });
+  });
+  const first = await aguiServer(execute, store);
+  const body = input('overflow');
+  const error = (await frames(await post(first.url, body))).at(-1);
+  expect(error).toEqual({ type: 'RUN_ERROR', code: 'EXECUTION_FAILED', message: 'Agent execution failed' });
+  await first.close();
+  const reopened = await aguiServer(execute, backend === 'memory' ? store : new FileProtocolStorage(dir, limits));
+  expect((await frames(await post(reopened.url, body))).at(-1)).toEqual(error);
+  expect(execute).toHaveBeenCalledTimes(1);
+});
+
+it('AGUI evicts old runs before dropping current usage at the thread node limit', async () => {
+  const usage = Array.from({ length: 9000 }, () => ({ inputTokens: 1 }));
+  const execute = vi.fn(() => { throw new AguiExecutionError({ code: 'MODEL_TIMEOUT', message: 'Timeout', usage }); });
+  const { url } = await aguiServer(execute);
+  for (const id of ['one', 'two', 'three', 'three', 'two']) {
+    const error = (await frames(await post(url, input(id)))).at(-1);
+    expect(error.code).toBe('MODEL_TIMEOUT');
+    expect(error.usage).toHaveLength(9000);
+  }
+  expect(execute).toHaveBeenCalledTimes(3);
+});
+
+it('AGUI records per-run usage across interrupt, resume and replay without recounting', async () => {
+  const usage = [{ model: 'alpha', inputTokens: 7, outputTokens: 4, totalTokens: 11,
+    reasoningTokens: 2, cachedInputTokens: 3, cacheWriteInputTokens: 1 }];
+  const execute = vi.fn<AguiAgentOptions['execute']>((_input, ctx) => {
+    if (!ctx.resume.length) return { ...ctx.interrupt([{ id: 'ask', reason: 'approval' }]), usage };
+    return { result: 'done', usage: [{ model: 'beta', outputTokens: 0 }, { model: 'alpha', inputTokens: 5 }] };
+  });
+  const { url } = await aguiServer(execute);
+  const paused = input('pause-usage');
+  const next = input('resume-usage', { resume: [{ interruptId: 'ask', status: 'resolved', payload: true }] });
+  const first = (await frames(await post(url, paused))).at(-1);
+  expect(first).toMatchObject({ type: 'RUN_FINISHED', outcome: { type: 'interrupt' }, usage });
+  const second = (await frames(await post(url, next))).at(-1);
+  expect(second).toMatchObject({ type: 'RUN_FINISHED', outcome: { type: 'success' }, result: 'done',
+    usage: [{ model: 'beta', outputTokens: 0 }, { model: 'alpha', inputTokens: 5 }] });
+  usage[0].inputTokens = 999;
+  expect((await frames(await post(url, paused))).at(-1)).toEqual(first);
+  expect((await frames(await post(url, next))).at(-1)).toEqual(second);
+  expect(execute).toHaveBeenCalledTimes(2);
+});
+
+it('AGUI persists only verified public failures and usage when replayed after restart', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'agui-failure-'));
+  cleanup.push(() => rm(directory, { recursive: true, force: true }));
+  const first = await aguiServer((_input, ctx) => {
+    ctx.emitText('partial');
+    const usage = [{ inputTokens: 8, secret: 'private-extension' }];
+    const error = new AguiExecutionError({ code: 'PROMPT_TIMEOUT', message: 'Request timed out.', usage });
+    usage[0].inputTokens = 999;
+    error.message = 'private-modification';
+    error.cause = new Error('private-upstream');
+    throw error;
+  }, new FileProtocolStorage(directory));
+  const body = input('public-error');
+  const stream = await frames(await post(first.url, body));
+  expect(stream.filter(e => ['RUN_ERROR', 'RUN_FINISHED'].includes(e.type))).toEqual([
+    { type: 'RUN_ERROR', code: 'PROMPT_TIMEOUT', message: 'Request timed out.', usage: [{ inputTokens: 8 }] },
+  ]);
+  await first.close();
+  const execute = vi.fn(() => {});
+  const second = await aguiServer(execute, new FileProtocolStorage(directory));
+  const replay = await frames(await post(second.url, body));
+  expect(replay.at(-1)).toEqual(stream.at(-1));
+  expect(JSON.stringify(replay)).not.toContain('private-');
+  expect(execute).not.toHaveBeenCalled();
+});
+
+it('AGUI keeps unknown errors private and validates terminal usage and public errors', async () => {
+  const { url } = await aguiServer(({ runId }) => {
+    if (runId === 'bad-count') return { usage: [{ inputTokens: -1 }] };
+    if (runId === 'bad-error') throw new AguiExecutionError({ code: 'bad code', message: 'secret' });
+    if (runId === 'old') return { result: true };
+    if (runId === 'cancel') return { outcome: { type: 'cancelled' }, usage: [{ outputTokens: 2 }] };
+    throw Object.assign(new Error('secret'), { code: 'FORGED', usage: [{ inputTokens: 1 }] });
+  });
+  for (const id of ['bad-count', 'bad-error', 'ordinary']) {
+    for (let i = 0; i < 2; i++) {
+      expect((await frames(await post(url, input(id)))).at(-1)).toEqual({
+        type: 'RUN_ERROR', code: 'EXECUTION_FAILED', message: 'Agent execution failed',
+      });
+    }
+  }
+  expect((await frames(await post(url, input('old')))).at(-1)).not.toHaveProperty('usage');
+  expect((await frames(await post(url, input('cancel')))).at(-1)).toMatchObject({
+    type: 'RUN_FINISHED', outcome: { type: 'cancelled' }, usage: [{ outputTokens: 2 }],
+  });
 });
 
 it('AGUI interrupt/checkpoint/state survives reopening storage and resumes on a new run', async () => {

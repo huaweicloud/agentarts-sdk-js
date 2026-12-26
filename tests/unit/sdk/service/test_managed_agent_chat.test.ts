@@ -104,6 +104,7 @@ describe('Managed Agent dialogue', () => {
     const body: ManagedAgentPlaygroundRequest = {
       query: 'review',
       system_prompt: 'Review the files',
+      plugins: [{ name: 'review', obs_url: 'https://bucket.example/plugin.zip' }],
       model_config: {
         name: 'demo-model',
         base_url: 'https://model.example.test/v1',
@@ -140,6 +141,23 @@ describe('Managed Agent dialogue', () => {
     expect(timeout).toHaveBeenCalledWith(900_000);
     expect(await collect(events)).toEqual([
       { id: 'turn-1', event: 'chat.delta', data: { content: 'hello' } },
+    ]);
+  });
+
+  it('rejects signed plugin URLs before sending credentials and preserves reasoning events', async () => {
+    const fetch = serve(
+      sse('id: r\nevent: chat.reasoning\ndata: {"content":"Checking files"}\n\n'),
+    );
+    await expect(
+      client.invokeChatPlayground(runtime, session, {
+        query: 'test',
+        plugins: [{ name: 'review', obs_url: 'https://bucket.example/p.zip?Signature=secret' }],
+      }),
+    ).rejects.toThrow(/unsigned HTTPS/);
+    expect(fetch).not.toHaveBeenCalled();
+    const events = await client.invokeChatPlayground(runtime, session, { query: 'test' });
+    expect(await collect(events)).toEqual([
+      { id: 'r', event: 'chat.reasoning', data: { content: 'Checking files' } },
     ]);
   });
 

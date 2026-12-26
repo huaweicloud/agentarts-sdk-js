@@ -117,6 +117,8 @@ SDK 支持自定义服务端点，适用于私有化部署或测试环境。
 | 环境变量 | 说明 | 默认值 |
 |----------|------|--------|
 | `AGENTARTS_CONTROL_ENDPOINT` | AgentArts 控制面端点 | `https://agentarts.{region}.myhuaweicloud.com` |
+| `AGENTARTS_KNOWLEDGE_BASE_ENDPOINT` | [知识库](knowledge_base_user_guide.md)专用端点，独立于 `AGENTARTS_CONTROL_ENDPOINT`，构造参数 `endpoint` 优先 | `https://knowledge-base.{region}.huaweicloud-agentarts.com` |
+| `KB_SIGN_MODE` | [知识库](knowledge_base_user_guide.md)签名模式，可选 `v11`、`sdk`，构造参数 `signMode` 优先 | `v11` |
 
 **配置示例：**
 

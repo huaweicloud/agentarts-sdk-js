@@ -1,16 +1,22 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEncoder } from '@ag-ui/encoder';
 import { EventType } from '@ag-ui/core';
-import type { Event, RunAgentInput, RunFinishedOutcome, Interrupt, ToolMessage } from '@ag-ui/core';
+import type { Event, RunAgentInput, RunFinishedOutcome, Interrupt, ToolMessage, TokenUsage, RunErrorEvent, Message } from '@ag-ui/core';
 import { InterruptSchema } from '@ag-ui/core/schemas';
 import {
-  MemoryProtocolStorage, ProtocolEventJournal, ProtocolHttpError, Response, StreamingResponse,
+  ExecutionError, JsonResponse, MemoryProtocolStorage, ProtocolEventJournal, ProtocolHttpError, Response, StreamingResponse,
   authenticateProtocolSession, protocolAllowedHeaders, type ProtocolSessionOptions, protocolCors, protocolFailure, protocolOrigins, protocolSnapshot, requireIdentifier,
   protocolFingerprint, boundedInteger,
-  type ProtocolAuthenticator, type ProtocolStorage, type RuntimeProtocol, type ExecutionPrincipal,
+  type ProtocolAuthenticator, type ProtocolStorage, type RuntimeProtocol, type ExecutionPrincipal, type ProtocolHost,
 } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 import { textInput } from './input.js';
+import { executionFailure, terminalUsage } from './terminal.js';
 import { AguiSession, runStartedEvent } from './session.js';
+import {
+  mergeHistoryMessages, paginateHistory, parseHistoryPageIndex, parseHistoryPageSize, resolveHistoryPage,
+  trimHistoryMessages, validateHistoryMessages, type AguiHistoryContext, type AguiHistoryPage, type AguiHistoryProvider,
+  type AguiHistoryRequest,
+} from './history.js';
 
 export interface AguiAgentContext {
   readonly principal: ExecutionPrincipal;
@@ -25,7 +31,7 @@ export interface AguiAgentContext {
   toolResult(id: string, content: ToolMessage['content']): void;
   interrupt(interrupts: Interrupt[], checkpoint?: unknown): AguiAgentResult;
 }
-export interface AguiAgentResult { result?: unknown; outcome?: RunFinishedOutcome }
+export interface AguiAgentResult { result?: unknown; outcome?: RunFinishedOutcome; usage?: TokenUsage[] }
 export interface AguiAgentOptions extends ProtocolSessionOptions {
   /** Independent HTTP request limit, including open event streams. */
   maxRequests?: number;
@@ -33,6 +39,20 @@ export interface AguiAgentOptions extends ProtocolSessionOptions {
   allowedOrigins?: readonly string[];
   execute: (input: RunAgentInput, context: AguiAgentContext) => AguiAgentResult | void | Promise<AguiAgentResult | void>;
   storage?: ProtocolStorage;
+  /**
+   * Server-authoritative history source for the AgentArts extension
+   * `GET {path}/history`. When omitted, the agent keeps its own per-thread
+   * transcript of completed runs in `historyStorage` (or `storage`).
+   */
+  readHistory?: AguiHistoryProvider;
+  /** Alias for `readHistory`. */
+  history?: AguiHistoryProvider;
+  /** Storage for the built-in transcript; defaults to `storage`. */
+  historyStorage?: ProtocolStorage;
+  /** Maximum messages kept in the built-in transcript; 0 keeps every message. Defaults to 1000. */
+  maxHistoryMessages?: number;
+  /** Maximum encoded size of the built-in transcript; 0 keeps every message. Defaults to 2 MiB. */
+  maxHistoryBytes?: number;
   path?: string;
   namespace?: string;
   maxBodyBytes?: number;
@@ -40,15 +60,57 @@ export interface AguiAgentOptions extends ProtocolSessionOptions {
   executionTimeoutMs?: number;
   maxOutputBytes?: number;
 }
-interface RunRecord { id: string; fingerprint: string; status: 'running' | 'finished' | 'failed'; outcome?: RunFinishedOutcome; result?: unknown; messages: RunAgentInput['messages']; state: unknown }
+interface RunRecord {
+  id: string;
+  fingerprint: string;
+  status: 'running' | 'finished' | 'failed';
+  outcome?: RunFinishedOutcome;
+  result?: unknown;
+  usage?: TokenUsage[];
+  failure?: RunErrorEvent;
+  messages: RunAgentInput['messages'];
+  state: unknown;
+}
 interface ThreadRecord { owner?: string; checkpoint?: unknown; interrupts: Interrupt[]; runs: RunRecord[] }
+interface HistoryRecord { messages: Message[] }
 function compact(record: ThreadRecord): ThreadRecord {
   const snapshot = { ...record, runs: [...record.runs] };
   while (snapshot.runs.length > 1 && Buffer.byteLength(JSON.stringify(snapshot)) > 3 * 1024 * 1024) snapshot.runs.shift();
   return snapshot;
 }
+function overBudget(error: unknown): boolean {
+  return error instanceof ExecutionError && (error.code === 'INPUT_LIMIT' || error.code === 'CAPACITY');
+}
+
+// Storage limits include node count and backend-specific byte budgets. Retry
+// atomic writes with fewer old runs, never removing the current claim.
+async function writeThread(storage: ProtocolStorage, scope: string, key: string,
+  change: (previous: ThreadRecord | undefined) => ThreadRecord): Promise<void> {
+  let keep = 8;
+  for (;;) {
+    try {
+      await storage.update<ThreadRecord>(scope, key, previous => {
+        const next = change(previous);
+        keep = Math.min(keep, next.runs.length);
+        return { ...next, runs: next.runs.slice(-keep) };
+      });
+      return;
+    } catch (error) {
+      if (!overBudget(error) || keep <= 1) throw error;
+      keep--;
+    }
+  }
+}
 const eventWindowBytes = 512 * 1024;
 const instances = new Map<string, Set<string>>();
+
+/** A retention budget of 0 disables the limit; other values must be bounded. */
+function historyLimit(value: number | undefined, fallback: number, name: string): number {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value) || value < 0 || value > 64 * 1024 * 1024)
+    throw new RangeError(`${name} must be a bounded non-negative integer`);
+  return value;
+}
 
 /** Full AG-UI producer: official event verification plus persisted, identity-scoped thread checkpoints. */
 export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
@@ -66,8 +128,41 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
   boundedInteger(options.executionTimeoutMs ?? 120000, 'executionTimeoutMs', 2147483647);
   boundedInteger(options.maxOutputBytes ?? 1024 * 1024, 'maxOutputBytes', 16 * 1024 * 1024);
   if (typeof options.authenticate !== 'function' || typeof options.execute !== 'function') throw new TypeError('authenticate and execute are required');
+  const historyPath = `${path}/history`;
+  const readHistory = options.readHistory ?? options.history;
+  if (readHistory !== undefined && typeof readHistory !== 'function') throw new TypeError('readHistory must be a function');
+  const historyStorage = options.historyStorage ?? storage;
+  // One transcript lives in one storage record. Without a retention budget a
+  // long conversation would exceed the record size limit and stop being
+  // readable, so the oldest turns are dropped instead.
+  const maxHistoryMessages = historyLimit(options.maxHistoryMessages, 1000, 'maxHistoryMessages');
+  const maxHistoryBytes = historyLimit(options.maxHistoryBytes, 2 * 1024 * 1024, 'maxHistoryBytes');
+  const historyLimits = { maxMessages: maxHistoryMessages, maxBytes: maxHistoryBytes };
+  const scopeFor = (principal: ExecutionPrincipal, session: string | undefined) =>
+    createHash('sha256').update(JSON.stringify([namespace, principal.tenantId, principal.subject, ...(session ? [session] : [])])).digest('hex');
+  const historyScopeFor = (principal: ExecutionPrincipal, session: string | undefined) =>
+    createHash('sha256').update(JSON.stringify([namespace, 'history', principal.tenantId, principal.subject, ...(session ? [session] : [])])).digest('hex');
+  async function readStoredHistory(principal: ExecutionPrincipal, session: string | undefined,
+    query: AguiHistoryRequest): Promise<AguiHistoryPage> {
+    const record = await historyStorage.get<HistoryRecord>(historyScopeFor(principal, session), query.threadId);
+    return paginateHistory(validateHistoryMessages(record?.messages ?? []), query);
+  }
+  // The built-in transcript is separate from run retention, so deleting old
+  // runs for size never truncates the conversation. It is also best-effort:
+  // failing to update history must not change the outcome of a completed run.
+  async function saveHistory(logger: ProtocolHost['logger'], principal: ExecutionPrincipal, session: string | undefined,
+    threadId: string, messages: readonly Message[]): Promise<void> {
+    if (readHistory || !messages.length) return;
+    try {
+      await historyStorage.update<HistoryRecord>(historyScopeFor(principal, session), threadId, previous => ({
+        messages: trimHistoryMessages(mergeHistoryMessages(previous?.messages ?? [], messages), historyLimits),
+      }));
+    } catch {
+      logger.warn('AG-UI history could not be persisted');
+    }
+  }
   return {
-    routes: [{ path, methods: ['POST', 'OPTIONS'] }],
+    routes: [{ path, methods: ['POST', 'OPTIONS'] }, { path: historyPath, methods: ['GET', 'OPTIONS'] }],
     authentication: { authenticate: options.authenticate, protocol: 'ag-ui' },
     maxRequests: options.maxRequests,
     async shutdown() {
@@ -79,13 +174,42 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
     async handle(request, host) {
       let cors: Record<string, string> = {};
       try {
-        cors = protocolCors(request, origins, ['POST'], allowedHeaders);
+        const historyRequest = request.path === historyPath;
+        cors = protocolCors(request, origins, historyRequest ? ['GET'] : ['POST'], allowedHeaders);
         if (request.method === 'OPTIONS') return new Response({ statusCode: 204, headers: cors });
         if (stopping) throw new ProtocolHttpError(503, 'SHUTTING_DOWN', 'Agent is shutting down');
-        const { principal, session } = await authenticateProtocolSession(request, options.authenticate, options.resolveSessionScope, 'ag-ui');
+        const { principal, session: sessionScope } = await authenticateProtocolSession(request, options.authenticate, options.resolveSessionScope, 'ag-ui');
+        if (historyRequest) {
+          const url = new URL(request.url ?? request.path, 'http://localhost');
+          const threadIds = url.searchParams.getAll('threadId');
+          if (threadIds.length !== 1) throw new ProtocolHttpError(400, 'INVALID_INPUT', 'Invalid threadId');
+          const threadId = requireIdentifier(threadIds[0], 'threadId');
+          const pageIndices = url.searchParams.getAll('pageIdx');
+          if (pageIndices.length > 1) throw new ProtocolHttpError(400, 'INVALID_PAGE', 'Duplicate pageIdx');
+          const pageSizes = url.searchParams.getAll('pageSize');
+          if (pageSizes.length > 1) throw new ProtocolHttpError(400, 'INVALID_PAGE_SIZE', 'Duplicate pageSize');
+          const query: AguiHistoryRequest = {
+            threadId, pageIdx: parseHistoryPageIndex(pageIndices[0] ?? null),
+            pageSize: parseHistoryPageSize(pageSizes[0] ?? null),
+          };
+          const context: AguiHistoryContext = { principal, signal: request.signal, ...(sessionScope ? { session: sessionScope } : {}) };
+          if (request.signal.aborted) throw new ProtocolHttpError(408, 'REQUEST_ABORTED', 'Request aborted');
+          let result;
+          try {
+            result = readHistory ? await readHistory(query, context) : await readStoredHistory(principal, sessionScope, query);
+          } catch (error) {
+            if (request.signal.aborted) throw new ProtocolHttpError(408, 'REQUEST_ABORTED', 'Request aborted');
+            throw error;
+          }
+          const page = resolveHistoryPage(result, query);
+          return new JsonResponse({
+            content: { messages: page.messages, pageIdx: query.pageIdx, pageSize: query.pageSize, totalPages: page.totalPages },
+            headers: { ...cors, 'cache-control': 'no-store' },
+          });
+        }
         const input = textInput(await request.json(options.maxBodyBytes, options.bodyTimeoutMs), message => host.logger.warn(message), true);
         requireIdentifier(input.threadId, 'threadId'); requireIdentifier(input.runId, 'runId');
-        const scope = createHash('sha256').update(JSON.stringify([namespace, principal.tenantId, principal.subject, ...(session ? [session] : [])])).digest('hex');
+        const scope = scopeFor(principal, sessionScope);
         const key = input.threadId;
         const local = `${scope}:${key}`;
         if (live.has(local)) throw new ProtocolHttpError(409, 'RUN_ALREADY_ACTIVE', 'Thread already has an active run');
@@ -99,8 +223,8 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
             runStartedEvent(input),
             { type: EventType.MESSAGES_SNAPSHOT, messages: old.messages },
             { type: EventType.STATE_SNAPSHOT, snapshot: old.state },
-            old.status === 'failed' ? { type: EventType.RUN_ERROR, message: 'Agent execution failed', code: 'EXECUTION_FAILED' }
-              : { type: EventType.RUN_FINISHED, threadId: input.threadId, runId: input.runId, outcome: old.outcome!, ...(old.result !== undefined ? { result: old.result } : {}) },
+            old.status === 'failed' ? old.failure ?? executionFailure()
+              : { type: EventType.RUN_FINISHED, threadId: input.threadId, runId: input.runId, outcome: old.outcome!, ...(old.usage ? { usage: old.usage } : {}), ...(old.result !== undefined ? { result: old.result } : {}) },
           ];
           return new StreamingResponse((async function* () { for (const event of replay) yield encoder.encodeSSE(event); })(), { headers: cors });
         }
@@ -125,7 +249,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
         const claim = new Promise<void>(resolve => { releaseClaim = resolve; });
         claims.add(claim);
         try {
-          await storage.update<ThreadRecord>(scope, key, record => {
+          await writeThread(storage, scope, key, record => {
             if ((record?.owner && instances.has(record.owner) && !instances.get(record.owner)!.has(local)) || live.has(local)) throw new ProtocolHttpError(409, 'RUN_ALREADY_ACTIVE', 'Thread already active');
             if (record?.runs.some(run => run.id === input.runId)) throw new ProtocolHttpError(409, 'RUN_ALREADY_EXISTS', 'Run id already claimed');
             for (const pending of record?.interrupts ?? []) {
@@ -199,19 +323,44 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
             }
             const resultValue = result?.result === undefined ? undefined : protocolSnapshot(result.result, 1024 * 1024);
             // Verify before committing success; buffer the terminal until the durable write succeeds.
-            await session.finish(outcome, outcome.type !== 'cancelled' ? resultValue : undefined);
-            final = { id: input.runId, fingerprint, status: 'finished', outcome, ...(resultValue !== undefined && outcome.type !== 'cancelled' ? { result: resultValue } : {}), messages: session.messages, state: session.state };
-            await storage.update<ThreadRecord>(scope, key, record => {
+            const usageFields = terminalUsage(result?.usage);
+            await session.finish(outcome, outcome.type !== 'cancelled' ? resultValue : undefined, usageFields.usage);
+            final = { id: input.runId, fingerprint, status: 'finished', outcome, ...usageFields, ...(resultValue !== undefined && outcome.type !== 'cancelled' ? { result: resultValue } : {}), messages: session.messages, state: session.state };
+            await writeThread(storage, scope, key, record => {
               if (!record || record.owner !== instance) throw new Error('Lost thread ownership');
               return compact({ ...record, owner: undefined, checkpoint, interrupts: skippedExecution ? record.interrupts : outcome.type === 'interrupt' ? outcome.interrupts : [], runs: record.runs.map(run => run.id === input.runId ? final : run) });
             });
+            await saveHistory(host.logger, principal, sessionScope, input.threadId, final.messages);
             journal.publish(terminal!);
-          } catch {
+          } catch (error) {
             instances.get(instance)?.add(local);
-            await session?.fail().catch(() => {});
-            final = { id: input.runId, fingerprint, status: 'failed', messages: session?.messages ?? input.messages, state: session?.state ?? input.state ?? {} };
-            await storage.update<ThreadRecord>(scope, key, record => record ? compact({ ...record, owner: undefined, checkpoint, runs: record.runs.map(run => run.id === input.runId ? final : run) }) : undefined).catch(() => {});
-            journal.publish({ type: EventType.RUN_ERROR, message: 'Agent execution failed', code: 'EXECUTION_FAILED' });
+            await session?.fail(executionFailure(error)).catch(() => {});
+            // Only expose a verified, size-checked failure. Never reuse a buffered success.
+            let failure = terminal?.type === EventType.RUN_ERROR ? terminal : executionFailure();
+            const saveFailure = (minimal: boolean) => writeThread(storage, scope, key, record => {
+              if (!record || record.owner !== instance) throw new Error('Lost thread ownership');
+              const runs = record.runs.map(run => {
+                if (run.id !== input.runId) return run;
+                // The original running record already fit, even if no optional detail can fit now.
+                if (minimal) return { ...run, status: 'failed' as const };
+                return { ...run, status: 'failed' as const, failure,
+                  messages: session?.messages ?? input.messages, state: session?.state ?? input.state ?? {} };
+              });
+              return compact({ ...record, owner: undefined, ...(minimal ? {} : { checkpoint }), runs });
+            });
+            try {
+              await saveFailure(false);
+            } catch (writeError) {
+              failure = executionFailure();
+              try {
+                if (!overBudget(writeError)) throw writeError;
+                await saveFailure(true);
+              } catch {
+                host.logger.warn('AG-UI failure could not be persisted');
+              }
+            }
+            if (session) await saveHistory(host.logger, principal, sessionScope, input.threadId, session.messages);
+            journal.publish(failure);
           } finally {
             session?.dispose(); clearTimeout(timeout); request.signal.removeEventListener('abort', cancel);
             lease.release(); live.delete(local); journal.finish(); done();

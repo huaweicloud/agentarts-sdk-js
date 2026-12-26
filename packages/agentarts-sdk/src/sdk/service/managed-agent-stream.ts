@@ -32,12 +32,12 @@ async function* sseLines(
   yield '';
 }
 
-/** Decode the named JSON events emitted by both chat and history endpoints. */
-async function* readFrames<T>(
+/** Decode JSON events, preserving the SSE fields used by Managed Chat. */
+export async function* readFrames(
   result: RequestResult,
   signal: AbortSignal,
   redact?: (text: string) => string,
-): AsyncGenerator<T> {
+): AsyncGenerator<JsonFrame> {
   let event = '';
   let id: string | undefined;
   let data: string[] = [];
@@ -59,7 +59,7 @@ async function* readFrames<T>(
             event === 'chat.error' && redact
               ? redactPlaygroundDiagnostic(payload, redact)
               : payload,
-        } as T;
+        };
       }
       event = '';
       id = undefined;
@@ -76,16 +76,29 @@ async function* readFrames<T>(
   }
 }
 
+interface JsonFrame {
+  id?: string;
+  event: string;
+  data: unknown;
+}
+
 export function parseManagedAgentStream<T>(
   result: RequestResult,
   redact?: (text: string) => string,
+): AsyncGenerator<T> {
+  return consumeSse(result, (signal) => readFrames(result, signal, redact) as AsyncGenerator<T>);
+}
+
+export function consumeSse<T>(
+  result: RequestResult,
+  consume: (signal: AbortSignal) => AsyncGenerator<T>,
 ): AsyncGenerator<T> {
   const controller = new AbortController();
   let started = false;
   async function* read(): AsyncGenerator<T> {
     started = true;
     try {
-      yield* readFrames<T>(result, controller.signal, redact);
+      yield* consume(controller.signal);
     } finally {
       result.close();
     }

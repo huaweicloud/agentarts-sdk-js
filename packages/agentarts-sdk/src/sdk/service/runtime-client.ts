@@ -51,6 +51,7 @@ import {
   RequestConfig,
   RequestResult,
   SignMode,
+  responseMediaType,
   type RequestOptions,
 } from './http-client.js';
 import type {
@@ -61,8 +62,27 @@ import type {
   ManagedAgentInterruptResponse,
   ManagedAgentPlaygroundRequest,
 } from './managed-agent-chat-types.js';
+import {
+  a2aRequest,
+  a2aResponse,
+  agentCard,
+  aguiStream,
+  type ProtocolRequest,
+} from './runtime-protocol.js';
+import type {
+  A2aAgentCard,
+  A2aOptions,
+  A2aRequest,
+  A2aResults,
+  AguiEvent,
+  RunAgentInput,
+  RuntimeProtocolOptions,
+} from './runtime-protocol-types.js';
 import { parseManagedAgentStream } from './managed-agent-stream.js';
-import { createPlaygroundDiagnosticRedactor } from './managed-agent-playground.js';
+import {
+  createPlaygroundDiagnosticRedactor,
+  isPlaygroundPluginUrl,
+} from './managed-agent-playground.js';
 
 const log = getLogger('sdk.service.runtime_client');
 
@@ -768,7 +788,7 @@ export class RuntimeClient {
 
   /** Check whether the response Content-Type is `text/event-stream`. */
   static _isStreamResponse(result: RequestResult): boolean {
-    return _headerValue(result.headers, 'Content-Type').includes('text/event-stream');
+    return responseMediaType(_headerValue(result.headers, 'Content-Type')) === 'text/event-stream';
   }
 
   /**
@@ -1237,6 +1257,143 @@ export class RuntimeClient {
     return this._dispatchResponse(result, 'invoke_agent');
   }
 
+  /** Discover the A2A 1.0 interfaces exposed by a deployed runtime. */
+  async getA2aAgentCard(
+    runtimeName: string,
+    sessionId: string,
+    options: RuntimeProtocolOptions = {},
+  ): Promise<A2aAgentCard> {
+    return agentCard(
+      await this._protocolRequest(runtimeName, sessionId, options, {
+        method: 'GET',
+        path: '/.well-known/agent-card.json',
+      }),
+    );
+  }
+
+  /** Invoke an A2A 1.0 operation. Both bindings return the same unwrapped wire types. */
+  async invokeA2a<R extends A2aRequest>(
+    runtimeName: string,
+    sessionId: string,
+    request: R,
+    options?: A2aOptions,
+  ): Promise<A2aResults[R['method']]>;
+  async invokeA2a(
+    runtimeName: string,
+    sessionId: string,
+    request: A2aRequest,
+    options: A2aOptions = {},
+  ): Promise<A2aResults[A2aRequest['method']]> {
+    const method = request.method;
+    const operation = a2aRequest(request, options.binding);
+    const result = await this._protocolRequest(runtimeName, sessionId, options, operation);
+    return a2aResponse(method, operation, result);
+  }
+
+  /** Stream validated AG-UI events. RUN_ERROR is a terminal event. */
+  async invokeAgui(
+    runtimeName: string,
+    sessionId: string,
+    input: RunAgentInput,
+    options: RuntimeProtocolOptions = {},
+  ): Promise<AsyncGenerator<AguiEvent>> {
+    const body = { ...input, protocolVersion: input?.protocolVersion ?? '1.0' };
+    const { EventSchema, RunAgentInputSchema } = await import('@ag-ui/core/schemas');
+    if (!RunAgentInputSchema.safeParse(body).success) {
+      throw new TypeError('Invalid AG-UI RunAgentInput');
+    }
+    const result = await this._protocolRequest(runtimeName, sessionId, options, {
+      method: 'POST',
+      path: '/ag-ui',
+      stream: true,
+      body,
+    });
+    return aguiStream(result, EventSchema, body.threadId, body.runId);
+  }
+
+  private _protocolRequest(
+    runtimeName: string,
+    sessionId: string,
+    options: RuntimeProtocolOptions,
+    operation: ProtocolRequest,
+  ): Promise<RequestResult> {
+    const { path, method, stream, rest, body, params } = operation;
+    const mediaType = rest ? 'application/a2a+json' : 'application/json';
+    const headers: Record<string, string> = { Accept: stream ? 'text/event-stream' : mediaType };
+    if (path !== '/ag-ui') headers['A2A-Version'] = '1.0';
+    if (body !== undefined) headers['Content-Type'] = mediaType;
+    return this._invocationRequest(runtimeName, sessionId, options, method, path, {
+      params: { ...params, endpoint: options.endpoint },
+      headers,
+      json: body,
+      timeout: options.timeout ?? (method === 'POST' ? 900 : this._timeout),
+    });
+  }
+
+  private async _invocationRequest(
+    runtimeName: string,
+    sessionId: string,
+    options: ManagedAgentChatOptions,
+    method: 'GET' | 'POST',
+    path: string,
+    request: RequestOptions,
+    action?: 'completions' | 'playground' | 'interrupt' | 'history',
+    redact?: (text: string) => string,
+  ): Promise<RequestResult> {
+    const label = action ? 'Managed Agent' : 'Runtime';
+    if (typeof runtimeName !== 'string' || !/^[a-z][a-z0-9-]{0,46}[a-z0-9]$/.test(runtimeName)) {
+      throw new TypeError(`Invalid ${label} runtimeName (expected a 2–48 character runtime name)`);
+    }
+    if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(sessionId)) {
+      throw new TypeError(`Invalid ${label} sessionId`);
+    }
+    const headers: Record<string, string> = {
+      ...request.headers,
+      [SESSION_HEADER]: sessionId,
+    };
+    if (options.userId != null) {
+      if (typeof options.userId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(options.userId)) {
+        throw new TypeError(`Invalid ${label} userId`);
+      }
+      headers[USER_ID_HEADER] = options.userId;
+    }
+    if (!this._dataBase) {
+      throw new Error(`${label} calls require dataEndpoint or AGENTARTS_RUNTIME_DATA_ENDPOINT`);
+    }
+    const token = options.bearerToken ?? this._accessToken;
+    if (this._signMode === SignMode.V11_HMAC_SHA256) {
+      if (token) throw new TypeError('Bearer credentials cannot be combined with IAM V11 signing');
+    } else {
+      if (!token) throw new Error(`${label} calls require a bearer token or IAM V11 signing`);
+      headers.Authorization = `Bearer ${token}`;
+    }
+
+    const result = await this._data(method, `/runtimes/${runtimeName}/invocations${path}`, {
+      ...request,
+      headers,
+    });
+    if (!result.success) {
+      result.close();
+      const error = action === 'playground' || !action ? result.data : undefined;
+      const protocolError = !action ? error?.error : undefined;
+      let code = String(
+        error?.error_code ?? protocolError?.code ?? result.data?.code ?? result.statusCode,
+      );
+      let message = String(
+        error?.error_msg ??
+          protocolError?.message ??
+          result.error ??
+          `${label} ${action ?? method} request failed`,
+      );
+      if (redact) {
+        code = redact(code);
+        message = redact(message);
+      }
+      throw new APIException(result.statusCode, code, message);
+    }
+    return result;
+  }
+
   /** Start a turn or answer an agent question. Consume the SSE frames with `for await`. */
   async invokeChat(
     runtimeName: string,
@@ -1284,6 +1441,15 @@ export class RuntimeClient {
         ))
     ) {
       throw new TypeError('invokeChatPlayground received an obsolete configuration field');
+    }
+    if (
+      snapshot.plugins !== undefined &&
+      (!Array.isArray(snapshot.plugins) ||
+        snapshot.plugins.some((plugin) => !isPlaygroundPluginUrl(plugin?.obs_url)))
+    ) {
+      throw new TypeError(
+        'Playground plugins require unsigned HTTPS object URLs without credentials',
+      );
     }
     const redact = createPlaygroundDiagnosticRedactor(snapshot);
     const result = await this._managedChatRequest(
@@ -1337,59 +1503,27 @@ export class RuntimeClient {
     request: RequestOptions,
     redact?: (text: string) => string,
   ): Promise<RequestResult> {
-    if (typeof runtimeName !== 'string' || !/^[a-z][a-z0-9-]{0,46}[a-z0-9]$/.test(runtimeName)) {
-      throw new TypeError('Invalid Managed Agent runtimeName (expected a 2–48 character runtime name)');
-    }
-    if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(sessionId)) {
-      throw new TypeError('Invalid Managed Agent sessionId');
-    }
     const stream = action !== 'interrupt';
-    const headers: Record<string, string> = {
-      ...request.headers,
-      [SESSION_HEADER]: sessionId,
-      Accept: stream ? 'text/event-stream' : 'application/json',
-    };
-    if (options.userId != null) {
-      if (typeof options.userId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(options.userId)) {
-        throw new TypeError('Invalid Managed Agent userId');
-      }
-      headers[USER_ID_HEADER] = options.userId;
-    }
-    if (!this._dataBase) {
-      throw new Error('Managed Agent calls require dataEndpoint or AGENTARTS_RUNTIME_DATA_ENDPOINT');
-    }
-    const token = options.bearerToken ?? this._accessToken;
-    if (this._signMode === SignMode.V11_HMAC_SHA256) {
-      if (token) throw new TypeError('Bearer credentials cannot be combined with IAM V11 signing');
-    } else {
-      if (!token) throw new Error('Managed Agent calls require a bearer token or IAM V11 signing');
-      headers.Authorization = `Bearer ${token}`;
-    }
-
-    const path = `/runtimes/${runtimeName}/invocations/v1/chat/${action}`;
+    const accept = stream ? 'text/event-stream' : 'application/json';
     const defaultTimeout =
       action === 'completions' || action === 'playground' ? 900 : this._timeout;
-    const result = await this._data(action === 'history' ? 'GET' : 'POST', path, {
-      ...request,
-      headers,
-      timeout: options.timeout ?? defaultTimeout,
-    });
-    if (!result.success) {
-      result.close();
-      const error = action === 'playground' ? result.data : undefined;
-      let code = String(error?.error_code ?? result.data?.code ?? result.statusCode);
-      let message = String(
-        error?.error_msg ?? result.error ?? `Managed Agent ${action} request failed`,
-      );
-      if (redact) {
-        code = redact(code);
-        message = redact(message);
-      }
-      throw new APIException(result.statusCode, code, message);
-    }
+    const result = await this._invocationRequest(
+      runtimeName,
+      sessionId,
+      options,
+      action === 'history' ? 'GET' : 'POST',
+      `/v1/chat/${action}`,
+      {
+        ...request,
+        headers: { ...request.headers, Accept: accept },
+        timeout: options.timeout ?? defaultTimeout,
+      },
+      action,
+      redact,
+    );
     if (stream ? !result.streaming || !RuntimeClient._isStreamResponse(result) : result.streaming) {
       result.close();
-      throw new Error(`Managed Agent ${action} expected ${headers.Accept}`);
+      throw new Error(`Managed Agent ${action} expected ${accept}`);
     }
     return result;
   }

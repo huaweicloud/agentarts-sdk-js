@@ -5,7 +5,7 @@ import { getRegion, getControlPlaneEndpoint } from '../../../sdk/utils/constant.
 import { executeOperation } from '../common.js';
 import type { OperationOptions } from '../common.js';
 
-function chatClient(options: OperationOptions, bearerToken?: string | null): RuntimeClient {
+function invocationClient(options: OperationOptions, bearerToken?: string | null): RuntimeClient {
   return new RuntimeClient({
     dataEndpoint: options.dataEndpoint,
     regionId: options.region ?? getRegion(),
@@ -15,10 +15,43 @@ function chatClient(options: OperationOptions, bearerToken?: string | null): Run
 }
 
 /** The command's JSON result contains the complete sequence, in arrival order. */
-async function collectEvents<T>(stream: Promise<AsyncIterable<T>>): Promise<T[]> {
+async function collectEvents<T>(stream: Promise<AsyncIterable<T>> | AsyncIterable<T>): Promise<T[]> {
   const events: T[] = [];
   for await (const event of await stream) events.push(event);
   return events;
+}
+
+export function getA2aAgentCard(
+  args: Parameters<RuntimeClient['getA2aAgentCard']>,
+  options: OperationOptions = {},
+) {
+  return executeOperation(
+    () => invocationClient(options, args[2]?.bearerToken),
+    (client) => client.getA2aAgentCard(...args),
+  );
+}
+
+export function invokeA2a(
+  args: Parameters<RuntimeClient['invokeA2a']>,
+  options: OperationOptions = {},
+) {
+  return executeOperation(
+    () => invocationClient(options, args[3]?.bearerToken),
+    async (client) => {
+      const result = await client.invokeA2a(...args);
+      return Symbol.asyncIterator in result ? collectEvents(result) : result;
+    },
+  );
+}
+
+export function invokeAgui(
+  args: Parameters<RuntimeClient['invokeAgui']>,
+  options: OperationOptions = {},
+) {
+  return executeOperation(
+    () => invocationClient(options, args[3]?.bearerToken),
+    (client) => collectEvents(client.invokeAgui(...args)),
+  );
 }
 
 export function invokeChat(
@@ -26,7 +59,7 @@ export function invokeChat(
   options: OperationOptions = {},
 ) {
   return executeOperation(
-    () => chatClient(options, args[3]?.bearerToken),
+    () => invocationClient(options, args[3]?.bearerToken),
     (client) => collectEvents(client.invokeChat(...args)),
   );
 }
@@ -36,7 +69,7 @@ export function invokeChatPlayground(
   options: OperationOptions = {},
 ) {
   return executeOperation(
-    () => chatClient(options, args[3]?.bearerToken),
+    () => invocationClient(options, args[3]?.bearerToken),
     (client) => collectEvents(client.invokeChatPlayground(...args)),
   );
 }
@@ -46,7 +79,7 @@ export function invokeChatInterrupt(
   options: OperationOptions = {},
 ) {
   return executeOperation(
-    () => chatClient(options, args[3]?.bearerToken),
+    () => invocationClient(options, args[3]?.bearerToken),
     (client) => client.invokeChatInterrupt(...args),
   );
 }
@@ -56,7 +89,7 @@ export function showChatHistory(
   options: OperationOptions = {},
 ) {
   return executeOperation(
-    () => chatClient(options, args[2]?.bearerToken),
+    () => invocationClient(options, args[2]?.bearerToken),
     (client) => collectEvents(client.showChatHistory(...args)),
   );
 }

@@ -77,3 +77,33 @@ $answer = @{ request_id = '<第一条 SSE 返回的 request_id>'; source = 'perm
 (Invoke-WebRequest "$uri/completions" -Method Post -Headers $headers -ContentType 'application/json' -Body $answer).Content
 (Invoke-WebRequest "$uri/history?page_idx=1" -Headers $headers).Content
 ```
+
+## Playground 资源限制
+
+宿主可在注册时传入 `playgroundLimits`。以下示例沿用上文的 `app`、`authenticate` 和 `callbacks`，替换原来的挂载调用。`callbacks` 须实现 `startPlayground`。技能和插件上限分别调到 100，其他字段沿用默认值。
+
+```ts
+import { createPlaygroundRequestParser, mountManagedChatHttp } from '@huaweicloud/agentarts-protocol-managed-chat';
+
+const playgroundLimits = { maxSkills: 100, maxPlugins: 100 };
+mountManagedChatHttp(app, { ...callbacks, authenticate, playgroundLimits });
+
+// 其他传输协议在启动时创建同配置的解析器，逐次校验请求。
+const parse = createPlaygroundRequestParser(playgroundLimits);
+const body = parse({ query: '检查代码', plugins: [] });
+```
+
+| 配置 | 对应数组 | 默认上限 |
+| --- | --- | ---: |
+| `maxPlugins` | `plugins` | 10 |
+| `maxSkills` | `skills` | 50 |
+| `maxMcpServers` | `tools.mcp_config` | 50 |
+| `maxAllowedTools` | `allowed_tools` | 100 |
+
+上限必须是非负安全整数，0 只允许省略或传空数组。宿主负责读取部署环境变量并转换为数字。每个实例在注册时固定配置，请求体不能覆盖上限。直接使用 `parsePlaygroundRequest(body)` 时采用默认上限。普通对话接口的限制保持不变。
+
+插件只接受不带签名和凭据的 HTTPS 对象直链。技能仍支持预签名地址。网关应在转发前校验资源权限，并同步调整自身的数量限制。
+
+## MCP 与插件工具事件
+
+`chat.tool_call` 的 `tool_call.name` 和 `chat.tool_update`、`chat.tool_result` 的 `tool_name` 支持内置工具、MCP 和插件的实际名称（1 至 256 个字符，不含空白和控制字符）。例如 `mcp__gateway-wqs__gaodemcp_maps_geo` 或 `code-linter.check`。同一次调用使用相同的 `tool_call_id`，历史记录保留调用和结果中的名称。宿主仍须独立校验执行权限，并在发送事件前清理敏感参数和结果。
