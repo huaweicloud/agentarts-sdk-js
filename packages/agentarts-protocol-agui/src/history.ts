@@ -82,14 +82,21 @@ export function paginateHistory(messages: readonly Message[], request: AguiHisto
 }
 
 /**
- * Add server-side message snapshots to a thread transcript. Messages are
- * identified by their AG-UI id: a later snapshot updates the same message in
- * place, while a new id is appended. This keeps transcripts complete when a
- * client only sends its newest message, while clients that resend the whole
- * conversation do not duplicate it.
+ * Merge a full conversation or a partial update into a thread transcript.
+ * For partial updates, keep omitted messages and update known ids in place.
  */
-export function mergeHistoryMessages(previous: readonly Message[], next: readonly Message[]): Message[] {
-  const merged = [...previous];
+export function mergeHistoryMessages(
+  previous: readonly Message[],
+  next: readonly Message[],
+): Message[] {
+  // A full resend can start with turns that retention already dropped. Use
+  // the incoming order only when it includes every retained id in order.
+  let matched = 0;
+  for (const message of next) {
+    if (matched === previous.length) break;
+    if (message.id === previous[matched].id) matched += 1;
+  }
+  const merged: Message[] = matched === previous.length ? [] : [...previous];
   const positions = new Map<string, number>();
   for (const [index, message] of merged.entries()) positions.set(message.id, index);
   for (const message of next) {
