@@ -3,7 +3,7 @@ import { AbstractAgent, defaultApplyEvents, transformChunks, verifyEvents } from
 import { EMPTY, Subject } from 'rxjs';
 import { EventSchema } from '@ag-ui/core/schemas';
 import { EventType } from '@ag-ui/core';
-import type { Event, RunAgentInput, Message, State, RunFinishedOutcome } from '@ag-ui/core';
+import type { Event, RunAgentInput, Message, State, RunErrorEvent, TokenUsage, RunFinishedOutcome } from '@ag-ui/core';
 import { protocolSnapshot } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 import jsonPatch from 'fast-json-patch';
 
@@ -72,16 +72,16 @@ export class AguiSession {
     }
     this.emit({ type: EventType.TEXT_MESSAGE_CONTENT, messageId: this.helperMessage, delta });
   }
-  async finish(outcome: RunFinishedOutcome, result?: unknown): Promise<void> {
+  async finish(outcome: RunFinishedOutcome, result?: unknown, usage?: TokenUsage[]): Promise<void> {
     if (this.helperMessage) { this.emit({ type: EventType.TEXT_MESSAGE_END, messageId: this.helperMessage }); this.helperMessage = undefined; }
-    this.send({ type: EventType.RUN_FINISHED, threadId: this.input.threadId, runId: this.input.runId, outcome, ...(result !== undefined ? { result } : {}) });
+    this.send({ type: EventType.RUN_FINISHED, threadId: this.input.threadId, runId: this.input.runId, outcome, ...(usage ? { usage } : {}), ...(result !== undefined ? { result } : {}) });
     this.terminal = true;
     this.inputEvents.complete();
     await this.reduced;
     if (this.failure) throw this.failure;
   }
-  async fail(): Promise<void> {
-    if (!this.failure && !this.terminal) this.send({ type: EventType.RUN_ERROR, message: 'Agent execution failed', code: 'EXECUTION_FAILED' });
+  async fail(error: RunErrorEvent): Promise<void> {
+    if (!this.failure && !this.terminal) this.send(error);
     this.terminal = true;
     this.inputEvents.complete(); this.checkedEvents.complete();
     await this.reduced.catch(() => {});

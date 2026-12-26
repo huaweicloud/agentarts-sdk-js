@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEncoder } from '@ag-ui/encoder';
 import { EventType } from '@ag-ui/core';
-import type { Event, RunAgentInput, RunFinishedOutcome, Interrupt, ToolMessage } from '@ag-ui/core';
+import type { Event, RunAgentInput, RunFinishedOutcome, Interrupt, ToolMessage, TokenUsage, RunErrorEvent } from '@ag-ui/core';
 import { InterruptSchema } from '@ag-ui/core/schemas';
 import {
   MemoryProtocolStorage, ProtocolEventJournal, ProtocolHttpError, Response, StreamingResponse,
@@ -10,6 +10,7 @@ import {
   type ProtocolAuthenticator, type ProtocolStorage, type RuntimeProtocol, type ExecutionPrincipal,
 } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 import { textInput } from './input.js';
+import { executionFailure, terminalUsage } from './terminal.js';
 import { AguiSession } from './session.js';
 
 export interface AguiAgentContext {
@@ -25,7 +26,7 @@ export interface AguiAgentContext {
   toolResult(id: string, content: ToolMessage['content']): void;
   interrupt(interrupts: Interrupt[], checkpoint?: unknown): AguiAgentResult;
 }
-export interface AguiAgentResult { result?: unknown; outcome?: RunFinishedOutcome }
+export interface AguiAgentResult { result?: unknown; outcome?: RunFinishedOutcome; usage?: TokenUsage[] }
 export interface AguiAgentOptions extends ProtocolSessionOptions {
   /** Independent HTTP request limit, including open event streams. */
   maxRequests?: number;
@@ -40,7 +41,17 @@ export interface AguiAgentOptions extends ProtocolSessionOptions {
   executionTimeoutMs?: number;
   maxOutputBytes?: number;
 }
-interface RunRecord { id: string; fingerprint: string; status: 'running' | 'finished' | 'failed'; outcome?: RunFinishedOutcome; result?: unknown; messages: RunAgentInput['messages']; state: unknown }
+interface RunRecord {
+  id: string;
+  fingerprint: string;
+  status: 'running' | 'finished' | 'failed';
+  outcome?: RunFinishedOutcome;
+  result?: unknown;
+  usage?: TokenUsage[];
+  failure?: RunErrorEvent;
+  messages: RunAgentInput['messages'];
+  state: unknown;
+}
 interface ThreadRecord { owner?: string; checkpoint?: unknown; interrupts: Interrupt[]; runs: RunRecord[] }
 function compact(record: ThreadRecord): ThreadRecord {
   const snapshot = { ...record, runs: [...record.runs] };
@@ -99,8 +110,8 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
             { type: EventType.RUN_STARTED, threadId: input.threadId, runId: input.runId, protocolVersion: '1.0' },
             { type: EventType.MESSAGES_SNAPSHOT, messages: old.messages },
             { type: EventType.STATE_SNAPSHOT, snapshot: old.state },
-            old.status === 'failed' ? { type: EventType.RUN_ERROR, message: 'Agent execution failed', code: 'EXECUTION_FAILED' }
-              : { type: EventType.RUN_FINISHED, threadId: input.threadId, runId: input.runId, outcome: old.outcome!, ...(old.result !== undefined ? { result: old.result } : {}) },
+            old.status === 'failed' ? old.failure ?? executionFailure()
+              : { type: EventType.RUN_FINISHED, threadId: input.threadId, runId: input.runId, outcome: old.outcome!, ...(old.usage ? { usage: old.usage } : {}), ...(old.result !== undefined ? { result: old.result } : {}) },
           ];
           return new StreamingResponse((async function* () { for (const event of replay) yield encoder.encodeSSE(event); })(), { headers: cors });
         }
@@ -199,19 +210,22 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
             }
             const resultValue = result?.result === undefined ? undefined : protocolSnapshot(result.result, 1024 * 1024);
             // Verify before committing success; buffer the terminal until the durable write succeeds.
-            await session.finish(outcome, outcome.type !== 'cancelled' ? resultValue : undefined);
-            final = { id: input.runId, fingerprint, status: 'finished', outcome, ...(resultValue !== undefined && outcome.type !== 'cancelled' ? { result: resultValue } : {}), messages: session.messages, state: session.state };
+            const usageFields = terminalUsage(result?.usage);
+            await session.finish(outcome, outcome.type !== 'cancelled' ? resultValue : undefined, usageFields.usage);
+            final = { id: input.runId, fingerprint, status: 'finished', outcome, ...usageFields, ...(resultValue !== undefined && outcome.type !== 'cancelled' ? { result: resultValue } : {}), messages: session.messages, state: session.state };
             await storage.update<ThreadRecord>(scope, key, record => {
               if (!record || record.owner !== instance) throw new Error('Lost thread ownership');
               return compact({ ...record, owner: undefined, checkpoint, interrupts: skippedExecution ? record.interrupts : outcome.type === 'interrupt' ? outcome.interrupts : [], runs: record.runs.map(run => run.id === input.runId ? final : run) });
             });
             journal.publish(terminal!);
-          } catch {
+          } catch (error) {
             instances.get(instance)?.add(local);
-            await session?.fail().catch(() => {});
-            final = { id: input.runId, fingerprint, status: 'failed', messages: session?.messages ?? input.messages, state: session?.state ?? input.state ?? {} };
+            await session?.fail(executionFailure(error)).catch(() => {});
+            // Only expose a verified, size-checked failure. Never reuse a buffered success.
+            const failure = terminal?.type === EventType.RUN_ERROR ? terminal : executionFailure();
+            final = { id: input.runId, fingerprint, status: 'failed', failure, messages: session?.messages ?? input.messages, state: session?.state ?? input.state ?? {} };
             await storage.update<ThreadRecord>(scope, key, record => record ? compact({ ...record, owner: undefined, checkpoint, runs: record.runs.map(run => run.id === input.runId ? final : run) }) : undefined).catch(() => {});
-            journal.publish({ type: EventType.RUN_ERROR, message: 'Agent execution failed', code: 'EXECUTION_FAILED' });
+            journal.publish(failure);
           } finally {
             session?.dispose(); clearTimeout(timeout); request.signal.removeEventListener('abort', cancel);
             lease.release(); live.delete(local); journal.finish(); done();
