@@ -1,5 +1,11 @@
 # @huaweicloud/agentarts-sdk
 
+## 0.0.16
+
+### Patch Changes
+
+- Align the SDK release with `@huaweicloud/agentarts-protocol-agui@0.0.16`, which adds terminal token usage, public execution errors, and durable replay.
+
 ## 0.0.15
 
 ### Patch Changes

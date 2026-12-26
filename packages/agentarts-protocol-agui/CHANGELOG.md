@@ -1,5 +1,13 @@
 # @huaweicloud/agentarts-protocol-agui
 
+## 0.0.16
+
+### Patch Changes
+
+- 0f87383: Support optional AG-UI terminal token usage and explicit public execution errors, including durable replay.
+- Updated dependencies
+  - @huaweicloud/agentarts-sdk@0.0.16
+
 ## 0.0.15
 
 ### Patch Changes

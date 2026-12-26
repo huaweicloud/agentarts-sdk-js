@@ -1,6 +1,6 @@
 {
   "name": "@huaweicloud/agentarts-protocol-a2a",
-  "version": "0.0.15",
+  "version": "0.0.16",
   "type": "module",
   "description": "Optional AgentArts A2A runtime adapter",
   "main": "./dist/index.js",
