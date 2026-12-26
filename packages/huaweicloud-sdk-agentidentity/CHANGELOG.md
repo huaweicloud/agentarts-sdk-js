@@ -1,5 +1,11 @@
 # @huaweicloud/huaweicloud-sdk-agentidentity
 
+## 0.0.9
+
+### Patch Changes
+
+- agui history api
+
 ## 0.0.8
 
 ### Patch Changes
