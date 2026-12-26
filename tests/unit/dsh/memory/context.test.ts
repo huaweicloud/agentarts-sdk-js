@@ -50,7 +50,7 @@ test('coalesce by ID, newest version then highest score, without mutating cached
   assert.equal(hits.length, 4);
 });
 
-test('legacy messages do not suppress hits; missing IDs use a distinct normalized text key', async () => {
+test('messages without references do not suppress hits; missing IDs use a normalized text key', async () => {
   const index = new RecallContext();
   const { session, append } = makeSession();
   const anonymous = normalizeHit({ content: ' text \n here ' });
@@ -156,7 +156,7 @@ test('long histories read bounded ranges, skip compacted gaps and use only the t
   assert.deepEqual(readEvents.mock.calls.at(-1), [events.length - 1, events.length]);
 });
 
-test('older hosts with only a synchronous snapshot reader deduplicate the same session', async () => {
+test('hosts with only a synchronous snapshot reader deduplicate the same session', async () => {
   const { session, append, events } = makeSession();
   const index = new RecallContext();
   const a = hit('a');

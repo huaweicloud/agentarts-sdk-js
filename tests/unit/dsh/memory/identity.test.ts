@@ -433,7 +433,7 @@ test('unbound or failing bindings refuse writers but keep persisting live rows',
     persistence.create(header('session-new')),
     identityError('SESSION_IDENTITY_UNBOUND'),
   );
-  // A pre-identity session (no stored actor) cannot be confirmed either.
+  // A session without a stored actor cannot be confirmed either.
   plane.sessions.set('session-old', {
     head: {
       id: 'session-old',

@@ -116,7 +116,7 @@ raw 行数据段超过 10 片（payload JSON 超过约 100 万字符）时，编
 | 开启且类型选中，独立的 `tool/call` / `tool/result` 行附带合格的提取文本段 | `false`（`role=tool`、`visibility=runtime` 不变，不要求 `surfaceOp`） |
 | 其他所有行 | `true` |
 
-`false` 行允许记忆库做语义提取，提取端应仅消费 text 投影段。user/assistant 行含推理、多模态或回退 raw 的保持 `true`；assistant/message 混合行（含工具调用块）保持 `true`，独立工具事件是同一调用的权威来源，避免重复提取。判定只在写入时进行：读取不依据当前配置重算，兼容已有的 `true` 与 `false` 混写日志；切换或关闭配置不影响读取，也不会撤销已提交的 `false`。
+`false` 行允许记忆库做语义提取，提取端应仅消费 text 投影段。user/assistant 行含推理、多模态或回退 raw 的保持 `true`；assistant/message 混合行（含工具调用块）保持 `true`，独立工具事件是同一调用的权威来源，避免重复提取。判定只在写入时进行：读取不依据当前配置重算，同一会话可以同时包含 `true` 和 `false`；切换或关闭配置不影响读取，也不会撤销已提交的 `false`。
 
 ### 提取文本段
 
@@ -145,5 +145,5 @@ raw 行数据段超过 10 片（payload JSON 超过约 100 万字符）时，编
 
 ## 演进约定
 
-- 修改映射规则时同步修改本文与 `tests/unit/dsh/persistence/message-codec.test.ts`；已写入的历史行不做迁移，只按上述规则兼容读取。
-- 不兼容变更递增格式标识（`dsh/v2` …）：Session `meta.harness.format` 与行 `meta.harness.codec` 同步更换。读取新格式 Session 的旧实现按 `Unsupported AgentArts runtime format` 拒绝。
+- 修改映射规则时同步修改本文与 `tests/unit/dsh/persistence/message-codec.test.ts`。
+- 不兼容变更递增格式标识（`dsh/v2` …）：Session `meta.harness.format` 与行 `meta.harness.codec` 同步更换。插件遇到无法识别的格式时按 `Unsupported AgentArts runtime format` 拒绝。

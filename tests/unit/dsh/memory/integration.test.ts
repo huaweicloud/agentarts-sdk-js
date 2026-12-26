@@ -88,6 +88,15 @@ test('a missing space fails before registering any plugin or tools', async () =>
   assert.equal(log.tools.length, 0);
 });
 
+test('API_KEY authentication requires a key even for a local endpoint', async () => {
+  const { ctx, log } = makeCtx();
+  await assert.rejects(
+    apply(ctx, { spaceId: 'space-1', endpoint: 'http://127.0.0.1:1' }),
+    /HUAWEICLOUD_SDK_MEMORY_API_KEY/,
+  );
+  assert.equal(log.journal, undefined);
+});
+
 test('an environment-only deployment is ready and reaches the stub', async () => {
   const stub = await startStub();
   try {
@@ -449,6 +458,7 @@ test('one static identity owns the session, messages, search and recall', async 
   const { ctx, log } = makeCtx();
   const row = Config({
     endpoint: stub.url,
+    apiKey: 'stub-key',
     spaceId: 'space-1',
     actorId: 'A',
     assistantId: 'AA',
@@ -494,6 +504,7 @@ test('a provider identity serves the session, search and recall, and refuses whe
     ctx,
     Config({
       endpoint: stub.url,
+      apiKey: 'stub-key',
       spaceId: 'space-1',
       actorId: 'A',
       identity: { mode: 'provider' },

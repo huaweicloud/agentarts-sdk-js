@@ -43,7 +43,7 @@ export type SessionIdentityErrorCode =
 /**
  * Refusal of an operation whose session identity cannot be confirmed: the
  * provider has no binding, the stored Session belongs to another actor, or a
- * pre-identity Session carries no actor at all. Never falls back to a shared
+ * Session has no stored actor. Never falls back to a shared
  * default actor.
  */
 export class SessionIdentityError extends SessionStoreError {

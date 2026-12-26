@@ -1,31 +1,7 @@
 /**
- * @huaweicloud/dsh-agentarts-memory — AgentArts session persistence, log-event
- * memory extraction and long-term memory recall for DeepSeek Harness, in one
- * Cordis plugin.
- *
- * One stream, three capabilities:
- *
- * - **Session persistence** (always mounted): the DSH session event log is
- *   appended to AgentArts `/messages` under the bare DSH session id, with a
- *   `dsh/v1` codec marker, so the log survives restarts and can be forked.
- *   See `CODEC.md`.
- * - **Memory extraction** (`extract.*`, default off): rides the same session
- *   stream — eligible rows are written with `skip_extract: false` and the
- *   platform extracts long-term memories from the session log itself. There
- *   is deliberately no second reporting path and no separate extraction
- *   session namespace: the conversation is uploaded once.
- * - **Memory features** (`memory.*`, default on): the `huawei_memory_search`
- *   tool and three recall modes. `huawei_memory_save` is a no-op placeholder:
- *   memory writing will return on a dedicated memory interface, not the
- *   session message stream; recall searches the space's extracted memories.
- *
- * Deployment coordinates are shared — one Space, one endpoint, one API key
- * (or IAM) — read from the environment first and the patch row second. The
- * platform identity comes from `identity.mode`: `static` (default) uses one
- * configured actor/assistant pair for every session; `provider` resolves the
- * actor per DSH session id from the `memoryIdentity` Cordis service and
- * refuses operations it cannot attribute. Either way the identity is stamped
- * on every Session creation and message row of both layers.
+ * AgentArts session persistence, optional memory extraction and recall for DSH.
+ * Static mode uses one configured identity. Provider mode resolves session
+ * ownership through the host's memoryIdentity service.
  *
  * @module @huaweicloud/dsh-agentarts-memory
  */
@@ -158,17 +134,17 @@ export const Config = Schema.object({
     .role('secret')
     .description(`AgentArts memory API key; defaults to ${MEMORY_API_KEY_ENV}.`),
   actorId: Schema.string().description(
-    `Platform actor id stamped on Sessions and message rows; defaults to $AGENTARTS_MEMORY_USER_ID (${DEFAULT_ACTOR_ID}).`,
+    `Static actor id, overridden by AGENTARTS_MEMORY_USER_ID; default (${DEFAULT_ACTOR_ID}).`,
   ),
   assistantId: Schema.string().description(
-    'Platform assistant id stamped on Sessions and message rows of both layers (default dsh).',
+    'Platform assistant id stamped on sessions and messages (default dsh).',
   ),
   identity: Schema.object({
     mode: Schema.union(['static', 'provider'])
       .default('static')
       .description(
-        'static: one configured actor for every session (top-level actorId, then ' +
-          `${DEFAULT_ACTOR_ID}). provider: resolve the actor per DSH session id from the ` +
+        'static: use AGENTARTS_MEMORY_USER_ID, then actorId, then ' +
+          `${DEFAULT_ACTOR_ID}. provider: resolve the actor per DSH session id from the ` +
           `"${MEMORY_IDENTITY_SERVICE}" Cordis service (MemoryIdentityProvider); unresolvable ` +
           'or conflicting identities refuse the operation instead of falling back.',
       ),
@@ -269,7 +245,6 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
   const credentialProvider = new CredentialProvider({
     authType: config.authType,
     apiKey: config.apiKey,
-    allowLocalFallback: endpoint.protocol === 'http:',
   });
   const client = new AgentArtsMemoryClient(endpoint, spaceId, credentialProvider);
   const codec = createDshCodec(mode === 'static' ? { actorId, assistantId } : undefined);

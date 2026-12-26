@@ -225,7 +225,6 @@ test('a client without credentials fails at construction, not mid-call', () => {
       new CredentialProvider({
         authType: 'API_KEY',
         env: {},
-        allowLocalFallback: false,
       }),
     /HUAWEICLOUD_SDK_MEMORY_API_KEY/,
   );

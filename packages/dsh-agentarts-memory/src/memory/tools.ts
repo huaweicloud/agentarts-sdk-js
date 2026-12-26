@@ -43,8 +43,7 @@ function own(ctx: ToolContext, register: () => unknown): void {
 export const TOOLS_PROMPT = [
   'huawei_memory_search searches a shared cloud long-term memory (Huawei Cloud AgentArts) by meaning.',
   'Search before asking the user to repeat context. Memories already in context are counted but omitted.',
-  'huawei_memory_save is currently a no-op placeholder: it acknowledges durable facts',
-  '(preferences, project decisions, corrections) but stores nothing until a dedicated memory-write interface lands.',
+  'huawei_memory_save returns saved: false. Do not use it to store memories.',
 ].join(' ');
 
 /** Execution context of a tool call, carrying the current agent session. */
@@ -204,7 +203,7 @@ export function applyTools(
     ctx.tools.register({
       name: 'huawei_memory_save',
       description:
-        'Remember one durable fact (stable preferences, project decisions, corrections). Currently a no-op placeholder: writing memories is not enabled on this build — the tool accepts the fact, reports that saving is unavailable, and the model should keep relying on huawei_memory_search. A dedicated memory-write interface (not the session message stream) will replace the placeholder.',
+        'Memory saving is unavailable. This tool returns saved: false and does not store the supplied text.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -244,10 +243,6 @@ export function applyTools(
           args !== null && typeof args === 'object' ? (args as Record<string, unknown>) : {};
         const content = String(raw.content ?? '').trim();
         if (content === '') throw new Error('content must not be empty');
-        // Noop by design: writing memories would go through the session
-        // message stream (add_messages), which the journal's position
-        // discipline cannot host. A dedicated memory interface will replace
-        // this placeholder; until then the tool only acknowledges.
         return {
           saved: false,
           content,

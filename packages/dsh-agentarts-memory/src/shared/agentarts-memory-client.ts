@@ -91,7 +91,7 @@ class AgentArtsMemoryService extends MemoryHttpService {
     });
   }
 
-  // In SDK 0.0.8, the default resolver ignores the constructor's endpoint.
+  // The SDK resolves by region and space. Use the configured data-plane origin.
   override _getBaseUrl(): string {
     return this._endpoint as string;
   }

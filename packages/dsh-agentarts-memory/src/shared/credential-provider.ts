@@ -19,7 +19,6 @@ export interface Credentials {
 export interface CredentialProviderOptions {
   authType?: 'API_KEY' | 'IAM';
   apiKey?: string;
-  allowLocalFallback?: boolean;
   env?: Record<string, string | undefined>;
   fetchMetadata?: (url: string, init?: RequestInit) => Promise<Response>;
   now?: () => number;
@@ -49,7 +48,6 @@ export class CredentialProvider {
   constructor({
     authType = 'API_KEY',
     apiKey,
-    allowLocalFallback,
     env = process.env,
     fetchMetadata = globalThis.fetch,
     now = Date.now,
@@ -60,10 +58,7 @@ export class CredentialProvider {
     if (authType !== 'API_KEY')
       throw new Error('Session persistence authType must be API_KEY or IAM');
 
-    const key =
-      apiKey?.trim() ||
-      env[MEMORY_API_KEY_ENV]?.trim() ||
-      (allowLocalFallback ? 'local-prototype' : undefined);
+    const key = apiKey?.trim() || env[MEMORY_API_KEY_ENV]?.trim();
     if (!key) throw new Error(`Set ${MEMORY_API_KEY_ENV} for the AgentArts memory endpoint`);
     this.#apiKeyCredentials = { authType, apiKey: key };
   }

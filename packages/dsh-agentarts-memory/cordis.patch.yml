@@ -1,42 +1,7 @@
-# dsh-agentarts-memory bundle layer.
-#
-# One row, three capabilities: AgentArts-backed DSH session persistence (always
-# mounted by this plugin), session-log memory extraction (extract.*) and the
-# switchable long-term memory features (memory.*). Enabling this bundle takes
-# session persistence over from the local JSONL plugin, which the row below
-# disables.
-#
-# Deployment coordinates come from the environment, not from this row:
-#   AGENTARTS_MEMORY_SPACE_ID          (required)
-#   HUAWEICLOUD_SDK_MEMORY_API_KEY     (required for API_KEY auth; also the
-#                                       Bearer key of the memory features)
-#   AGENTARTS_MEMORY_DATA_ENDPOINT     (required; HTTPS origin)
-#   HUAWEICLOUD_SDK_REGION             (IAM auth region)
-#   AGENTARTS_MEMORY_USER_ID           (optional actor_id of both layers;
-#                                       must match the writer; static
-#                                       identity mode only)
-#   AGENTARTS_MEMORY_RERANK            (optional; 1/true or 0/false)
-#
-# Extraction is configured by the extract.* keys below, or by the environment:
-#   DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED   (true/false/1/0; wins over the row)
-#   DSH_AGENTARTS_MEMORY_EXTRACT_TYPES     (comma list of user/message,
-#       assistant/message, tool/call, tool/result; wins over the row)
-#
-# Extraction rides the session log itself: eligible rows are written with
-# skip_extract=false and the platform extracts memories from that one stream.
-# The conversation is uploaded once — there is no separate capture push and no
-# separate extraction session namespace.
-#
-# The memory.* keys below are the behaviour switches and local fallbacks for
-# runs without env exports; the environment wins whenever it is set:
-#
-#   memory.enabled: false     -> no memory tools, no recall
-#                                 (session persistence keeps running)
-#   memory.tools.enabled      -> huawei_memory_search tool (huawei_memory_save
-#                                 is a no-op placeholder in this build)
-#   memory.recall.mode        -> tool (default) | auto | off
-#
-# You can also flip the single row off in Plugins instead of editing this file.
+# Use AgentArts instead of local JSONL persistence.
+# Set AGENTARTS_MEMORY_SPACE_ID and AGENTARTS_MEMORY_DATA_ENDPOINT.
+# API_KEY authentication also needs HUAWEICLOUD_SDK_MEMORY_API_KEY.
+# For IAM and per-session identity configuration, see README.md.
 - id: session-persistence-jsonl
   disabled: true
 - insert:
@@ -48,8 +13,8 @@
           mode: static              # static: one configured actor for all sessions;
                                     # provider: resolve per DSH session id from the
                                     # memoryIdentity Cordis service (see README)
-        actorId: ''                  # static-mode actor_id of both layers; fallback: $AGENTARTS_MEMORY_USER_ID
-        assistantId: dsh             # assistant_id of both layers; provider-mode fallback too
+        actorId: ''                  # overridden by AGENTARTS_MEMORY_USER_ID in static mode
+        assistantId: dsh             # also used when the provider omits assistantId
         extract:
           enabled: false               # false: every row keeps skip_extract
           # types:                     # unset: all four event types;
@@ -60,7 +25,7 @@
         memory:
           enabled: true
           timeoutMs: 5000
-          rerank: true               # fallback: $AGENTARTS_MEMORY_RERANK
+          rerank: true               # overridden by AGENTARTS_MEMORY_RERANK
           recall:
             mode: tool               # auto | tool | off (default: tool)
             timeoutMs: 1000          # search deadline in front of the model
