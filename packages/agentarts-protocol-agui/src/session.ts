@@ -7,7 +7,7 @@ import type { Event, RunAgentInput, Message, State, RunErrorEvent, TokenUsage, R
 import { protocolSnapshot } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 import jsonPatch from 'fast-json-patch';
 
-export function runStartedEvent(input: RunAgentInput): RunStartedEvent {
+export function runStartedEvent(input: Pick<RunAgentInput, 'threadId' | 'runId' | 'parentRunId'>): RunStartedEvent {
   return {
     type: EventType.RUN_STARTED,
     threadId: input.threadId,

@@ -1,5 +1,14 @@
 # @huaweicloud/agentarts-protocol-managed-chat
 
+## 0.1.5
+
+### Patch Changes
+
+- agui history api
+- Updated dependencies [27b6c3d]
+- Updated dependencies
+  - @huaweicloud/agentarts-sdk@0.0.17
+
 ## 0.1.4
 
 ### Patch Changes

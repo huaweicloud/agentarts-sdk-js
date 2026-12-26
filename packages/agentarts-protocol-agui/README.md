@@ -95,6 +95,44 @@ createAguiAgent({
 });
 ```
 
+## Replay by runId (AgentArts extension)
+
+`createAguiAgent({ replayByRunId: true })` enables a debug-only lookup of a
+retained run. The option defaults to `false`; authentication and identity/session
+isolation are unchanged, so a host that wants an environment switch must read it
+itself and pass this option explicitly.
+
+```http
+POST /ag-ui
+Authorization: Bearer <token>
+
+{ "runId": "..." }
+```
+
+The response is the existing snapshot stream: `RUN_STARTED`,
+`MESSAGES_SNAPSHOT`, `STATE_SNAPSHOT`, then `RUN_FINISHED` or `RUN_ERROR`. The
+agent's `execute` callback is not called.
+
+- The lookup stays inside the verified identity, platform session and namespace
+  that runs use. An optional `threadId` selects one thread directly; without it,
+  the current scope's retained thread records are scanned, which reads every
+  retained thread record and is therefore a debug-only path.
+- `replayByRunId` relaxes the input requirements and the fingerprint comparison.
+  When the request carries a `messages` field and its normalized fingerprint
+  differs, the run is replayed and a warning is logged. With the option disabled,
+  validation and `409 RUN_CONFLICT` behavior are unchanged.
+- A lookup-only request (no `messages` field) whose `runId` is not retained
+  returns `404 RUN_NOT_FOUND` and never starts a run. A complete `RunAgentInput`
+  whose `runId` is not retained still starts a new run; an empty `messages`
+  array remains part of that normal input path.
+- A retained run that is still `running` returns `409 RUN_INTERRUPTED`; partial
+  live output is not exposed as a replay snapshot.
+- If the same `runId` is retained in several threads and no `threadId` was
+  supplied, the response is `409 AMBIGUOUS_RUN` with a `threadIds` array.
+- Only retained runs can be looked up (currently up to eight per thread). Evicted
+  runs return `404`. This is snapshot replay, not token-level or persisted event
+  replay.
+
 ## Terminal usage and public errors
 
 With `createAguiAgent`, return an optional `usage: TokenUsage[]` alongside `result` or

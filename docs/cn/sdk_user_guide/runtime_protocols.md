@@ -16,6 +16,7 @@
 | Card / 推送 | 认证扩展 Card、签名/验签工具；Webhook 配置 CRUD/分页与投递 | 由应用回调产生业务结果与中断 |
 | 持久化 | 身份隔离的任务、幂等索引、checkpoint、推送配置 | 身份隔离的线程、近期 run 快照、状态、checkpoint、待处理 interrupts、独立线程历史 |
 | 扩展路由 | — | AgentArts `GET {path}/history`（非 AG-UI 标准，分页返回 AG-UI 消息） |
+| 调试回放 | — | `replayByRunId` 按 runId 取回已保留 run 的快照，默认关闭 |
 
 基于 `@a2a-js/sdk@1.3.0` 和 `@ag-ui/core/client/encoder@1.0.5`。这是具体版本的实现及本地互操作验收，不代表通过官方完整 TCK 或支持后续所有协议版本。A2A 不提供 0.3 兼容绑定。
 
@@ -143,6 +144,26 @@ Authorization: Bearer <token>
 一个线程历史是一条存储记录。`maxHistoryMessages`（默认 1000）与 `maxHistoryBytes`（默认 2 MiB）超出时丢弃最旧的轮次，设为 0 表示不限制；这样超长对话仍然可读 newest 部分，而不是整个接口失效。
 
 也可以由宿主提供 `readHistory(query, { principal, signal, session })`，返回一页 `{ messages, totalPages }` 或该线程完整的有序消息数组，由协议层校验并按需分页；单页消息数不得超过请求的 `pageSize`，无效消息会被拒绝。`principal` 是已验证的租户与主体，`session` 是不可逆的作用域摘要而非平台会话 ID；需要原始平台会话 ID 的宿主可从运行时上下文读取（`AgentArtsRuntimeContext.getSessionId()`）。数据源可以是宿主的会话持久化记录，避免依赖客户端本次回传的 `input.messages`。
+
+### 按 runId 回放（AgentArts 扩展）
+
+`createAguiAgent({ replayByRunId: true })` 开启调试用的 run 回放，默认关闭。环境变量等开关由宿主自行读取后传入该选项；鉴权与身份/平台会话隔离不变。
+
+```http
+POST /ag-ui
+Authorization: Bearer <token>
+
+{ "runId": "..." }
+```
+
+命中后返回原有快照流：`RUN_STARTED`、`MESSAGES_SNAPSHOT`、`STATE_SNAPSHOT`，最后是 `RUN_FINISHED` 或 `RUN_ERROR`，不会调用 `execute`。
+
+- 查询限定在当前已验证身份、平台会话和 namespace 内。可选 `threadId` 直接定位线程；省略时扫描当前 scope 内保留的线程记录，会读取该 scope 的全部保留记录，因此只用于调试路径。
+- 开启后放宽输入必填项和指纹比较；请求带 `messages` 字段且规范化指纹不同时回放并记录警告。关闭时保持原有校验与 `409 RUN_CONFLICT` 行为。
+- 仅查询形式（请求没有 `messages` 字段）且 runId 未被保留时返回 `404 RUN_NOT_FOUND`，不会启动新 run。带完整 `RunAgentInput` 且 runId 未保留时仍按新 run 执行；空 `messages` 数组仍属于正常输入路径。
+- run 仍为 `running` 时返回 `409 RUN_INTERRUPTED`，不暴露不完整的进行中快照。
+- 未提供 `threadId` 且同一 runId 保留在多个线程时返回 `409 AMBIGUOUS_RUN` 及候选 `threadIds`。
+- 仅能查询当前保留窗口内的 run（每个线程最多 8 条）；被淘汰的 run 返回 `404`。这里只做快照回放，不提供 token 级或持久化事件回放。
 
 文件 url 和 AG-UI provider/file 来源保持为引用，不自动下载、不读本地路径。需要消费文件时，应在业务侧增加大小、类型、来源与权限控制。structured data 支持 null；二进制 raw 使用官方 protobuf/ProtoJSON 编码。
 

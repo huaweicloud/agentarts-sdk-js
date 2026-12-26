@@ -1138,7 +1138,7 @@ it('isolates A2A replay, controls and listing while sharing the principal task q
   expect(execute).toHaveBeenCalledTimes(3);
 });
 
-it('preserves AG-UI parentRunId when replaying a completed run after restart', async () => {
+it.each([false, true])('preserves AG-UI parentRunId after restart (replayByRunId=%s)', async replayByRunId => {
   const dir = await mkdtemp(join(tmpdir(), 'agui-parent-'));
   cleanup.push(() => rm(dir, { recursive: true, force: true }));
   const execute = vi.fn<AguiAgentOptions['execute']>(async () => ({ result: 'done' }));
@@ -1157,10 +1157,14 @@ it('preserves AG-UI parentRunId when replaying a completed run after restart', a
   expect(live.at(-1).type).toBe('RUN_FINISHED');
   await first.close();
 
-  const reopened = await aguiServer(execute, new FileProtocolStorage(dir));
-  const replay = await frames(await post(reopened.url, child));
+  const reopened = await aguiServer(execute, new FileProtocolStorage(dir), { replayByRunId });
+  const replay = await frames(await post(reopened.url, replayByRunId ? { runId: 'child' } : child));
   expect(replay[0]).toMatchObject(started);
   expect(replay.at(-1).result).toBe('done');
+  if (replayByRunId) {
+    const mismatched = await frames(await post(reopened.url, { ...child, parentRunId: 'other' }));
+    expect(mismatched[0]).toMatchObject(started);
+  }
   expect(execute).toHaveBeenCalledTimes(2);
 });
 
