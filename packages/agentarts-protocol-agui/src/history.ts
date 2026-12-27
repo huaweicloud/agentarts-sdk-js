@@ -82,26 +82,32 @@ export function paginateHistory(messages: readonly Message[], request: AguiHisto
 }
 
 /**
- * Add server-side message snapshots to a thread transcript. Messages are
- * identified by their AG-UI id: a later snapshot updates the same message in
- * place, while a new id is appended. This keeps transcripts complete when a
- * client only sends its newest message, while clients that resend the whole
- * conversation do not duplicate it.
+ * Merge a full conversation or a partial update into a thread transcript.
+ * For partial updates, keep omitted messages and update known ids in place.
  */
-export function mergeHistoryMessages(previous: readonly Message[], next: readonly Message[]): Message[] {
-  const merged = [...previous];
-  const positions = new Map<string, number>();
-  for (const [index, message] of merged.entries()) positions.set(message.id, index);
-  for (const message of next) {
-    const index = positions.get(message.id);
-    if (index === undefined) {
-      positions.set(message.id, merged.length);
-      merged.push(message);
-    } else {
-      merged[index] = message;
-    }
+export function mergeHistoryMessages(
+  previous: readonly Message[],
+  next: readonly Message[],
+): Message[] {
+  // Map keeps the first position and the latest content for each id. Check
+  // the same order we'll persist, even when two history windows overlap.
+  const incoming = new Map<string, Message>();
+  for (const message of next) incoming.set(message.id, message);
+
+  // A full resend can start with turns that retention already dropped.
+  let matched = 0;
+  for (const id of incoming.keys()) {
+    if (matched === previous.length) break;
+    if (id === previous[matched].id) matched += 1;
   }
-  return merged;
+  if (matched === previous.length) return [...incoming.values()];
+
+  const merged = previous.map(message => {
+    const update = incoming.get(message.id);
+    incoming.delete(message.id);
+    return update ?? message;
+  });
+  return merged.concat([...incoming.values()]);
 }
 
 /**

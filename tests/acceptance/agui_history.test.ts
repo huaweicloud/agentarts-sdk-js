@@ -337,6 +337,68 @@ it('trims the oldest turns when the transcript outgrows its retention budget', a
   ]);
 });
 
+it('keeps the newest turns when a client resends the full conversation after trimming', async () => {
+  const { base } = await aguiServer(
+    (_input, context) => {
+      context.emitText('answer');
+    },
+    { maxHistoryMessages: 4 },
+  );
+
+  const messages = [];
+  for (let index = 1; index <= 4; index += 1) {
+    messages.push(user(`u${index}`, `question ${index}`));
+    const frames = await events(await postRun(base, `run-${index}`, messages));
+    const reply = frames.find((frame) => frame.type === EventType.TEXT_MESSAGE_START);
+    messages.push({ id: reply.messageId, role: 'assistant', content: 'answer' });
+  }
+
+  const body = await historyBody(await history(base, { threadId: 'thread' }));
+  expect(body.messages).toMatchObject(messages.slice(-4));
+});
+
+it.each([{ maxHistoryMessages: 4 }, { maxHistoryBytes: 1500 }])(
+  'keeps the latest turns when overlapping history repeats ids under %o',
+  async (limits) => {
+    const { base } = await aguiServer((_input, context) => {
+      context.emitText('answer');
+    }, limits);
+    // Two turns fit the byte budget, but three user messages alone exceed it.
+    const question = 'x'.repeat(512);
+    await events(await postRun(base, 'run-1', [user('u1', question)]));
+    await events(await postRun(base, 'run-2', [user('u2', question)]));
+    const read = async () => (await historyBody(await history(base, { threadId: 'thread' }))).messages;
+    const previous = await read();
+    expect(previous).toHaveLength(4);
+
+    await events(await postRun(base, 'run-3', [
+      user('u2', 'stale'), previous[3], ...previous, user('u3', question),
+    ]));
+
+    const messages = await read();
+    expect(messages).toHaveLength(4);
+    expect(messages.slice(0, 2)).toEqual(previous.slice(2));
+    expect(messages[2].id).toBe('u3');
+  },
+);
+
+it('updates a partially resent turn without dropping the omitted reply', async () => {
+  const { base } = await aguiServer((_input, context) => {
+    context.emitText('answer');
+  });
+
+  await events(await postRun(base, 'run-1', [user('u1', 'original')]));
+  await events(await postRun(base, 'run-2', [user('u1', 'edited'), user('u2', 'next')]));
+
+  const body = await historyBody(await history(base, { threadId: 'thread' }));
+  expect(body.messages.map(({ content }) => content)).toEqual([
+    'edited',
+    'answer',
+    'next',
+    'answer',
+  ]);
+});
+
 it('keeps every message when the retention budget is disabled', async () => {
   const { base } = await aguiServer((_input, context) => {
     context.emitText('answer');
