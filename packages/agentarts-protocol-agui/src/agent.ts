@@ -193,15 +193,18 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
       headers: { ...headers, 'cache-control': 'no-store' },
     });
   }
-  function warnOnFingerprintMismatch(raw: unknown, run: RunRecord, logger: ProtocolHost['logger']): void {
-    if (!hasMessagesField(raw)) return;
+  function runForIdReplay(raw: unknown, run: RunRecord, logger: ProtocolHost['logger']): RunRecord {
+    if (!hasMessagesField(raw)) return run;
     try {
       const candidate = textInput(raw, () => {}, true);
       if (protocolFingerprint(candidate) !== run.fingerprint)
         logger.warn('AG-UI replayed a run with a mismatched input fingerprint');
+      else if (!run.parentRunId && candidate.parentRunId)
+        return { ...run, parentRunId: candidate.parentRunId };
     } catch {
       // Replay deliberately accepts input that is not a complete AG-UI request.
     }
+    return run;
   }
   // The built-in transcript is separate from run retention, so deleting old
   // runs for size never truncates the conversation. It is also best-effort:
@@ -286,8 +289,8 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
             if (match) {
               if (match.run.status === 'running')
                 throw new ProtocolHttpError(409, 'RUN_INTERRUPTED', 'Interrupted execution requires a new run id');
-              warnOnFingerprintMismatch(raw, match.run, host.logger);
-              return replayResponse(match.threadId, match.run, cors);
+              const run = runForIdReplay(raw, match.run, host.logger);
+              return replayResponse(match.threadId, run, cors);
             }
             if (!hasMessagesField(raw)) throw new ProtocolHttpError(404, 'RUN_NOT_FOUND', 'Run not found');
           }

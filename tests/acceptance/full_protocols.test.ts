@@ -1168,6 +1168,38 @@ it.each([false, true])('preserves AG-UI parentRunId after restart (replayByRunId
   expect(execute).toHaveBeenCalledTimes(2);
 });
 
+it.each(['RUN_FINISHED', 'RUN_ERROR'])('recovers a legacy parent only from matching AG-UI input (%s)', async terminal => {
+  const dir = await mkdtemp(join(tmpdir(), 'agui-legacy-'));
+  cleanup.push(() => rm(dir, { recursive: true, force: true }));
+  const storage = new FileProtocolStorage(dir);
+  const first = await aguiServer(({ runId }) => {
+    if (runId === 'child' && terminal === 'RUN_ERROR') throw new Error('failed');
+  }, storage);
+  await frames(await post(first.url, input('parent')));
+  const child = input('child', { parentRunId: 'parent' });
+  const live = await frames(await post(first.url, child));
+  expect(live.at(-1).type).toBe(terminal);
+  await first.close();
+
+  // Older records kept the input fingerprint but not the parent ID.
+  const scope = createHash('sha256').update(JSON.stringify(['agui:/ag-ui', 'tenant', 'alice'])).digest('hex');
+  await storage.update<{ runs: { parentRunId?: string }[] }>(scope, 'thread', record => {
+    for (const run of record!.runs) delete run.parentRunId;
+    return record;
+  });
+
+  const execute = vi.fn(() => {});
+  const reopened = await aguiServer(execute, new FileProtocolStorage(dir), { replayByRunId: true });
+  for (const request of [{ runId: 'child' }, { ...child, parentRunId: 'other' }]) {
+    const replay = await frames(await post(reopened.url, request));
+    expect(replay[0]).not.toHaveProperty('parentRunId');
+  }
+  const replay = await frames(await post(reopened.url, child));
+  expect(replay[0]).toMatchObject({ type: 'RUN_STARTED', parentRunId: 'parent' });
+  expect(replay.at(-1)).toEqual(live.at(-1));
+  expect(execute).not.toHaveBeenCalled();
+});
+
 it('isolates AG-UI replay and checkpoints across sessions, missing headers and restart', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'agui-scope-'));
   cleanup.push(() => rm(dir, { recursive: true, force: true }));
