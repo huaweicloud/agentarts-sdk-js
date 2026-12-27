@@ -101,7 +101,7 @@ raw 行数据段超过 10 片（payload JSON 超过约 100 万字符）时，编
 
 自动召回将实际写入的记忆引用放在 `user/message.data.source.memories`。原生搜索工具通过 `output.presentationMeta` 写入 `tool/result.data.meta.agentartsMemory.memories`。两处都是数组，随原事件的 `rest` 或 raw 数据保存，不增加事件、消息行或文本段，格式仍为 `dsh/v1`。
 
-每条引用包含 `id`、`version` 和 `digest`。版本为记录更新时间或创建时间，按 UTC 排序，保留九位小数，不可用时为空串。摘要为完整渲染行的 SHA-256（UTF-8 输入、Base64 输出）。缺失 ID 时另存归一化正文的 `contentDigest`。工具结果替换或投影后，即使原元数据仍在，也只采信仍能匹配当前正文的完整行。消息缺少引用仍可回放。
+每条引用包含 `id`、`version`、`digest` 和 `contentDigest`。版本为记录更新时间或创建时间，按 UTC 排序，保留九位小数，不可用时为空串。`digest` 为完整渲染行的 SHA-256（UTF-8 输入、Base64 输出）；`contentDigest` 为归一化正文（空白折叠）的同一摘要，所有引用都携带——同 ID 且无版本可比时，仅当可见副本的 `contentDigest` 相同才判定重复，正文变化视为新条目。工具结果替换或投影后，即使原元数据仍在，也只采信仍能匹配当前正文的完整行。消息缺少引用仍可回放。
 
 去重索引和读取游标不写入日志。恢复与 fork 只从仍在 DSH surface 上的节点重建，跳过被替换的历史和仅供日志使用的事件。
 
@@ -114,6 +114,7 @@ raw 行数据段超过 10 片（payload JSON 超过约 100 万字符）时，编
 | 开关关闭、类型未选中，或写入 fork、seed 复制的历史 | `true` |
 | 开启且类型选中，user/message / assistant/message 行为 projected、`visibility` 为 `dialogue` 且原生投影段全部为 `text` | `false` |
 | 开启且类型选中，独立的 `tool/call` / `tool/result` 行附带合格的提取文本段 | `false`（`role=tool`、`visibility=runtime` 不变，不要求 `surfaceOp`） |
+| 事件属于插件注册的记忆工具（调用或结果，含来源不明），或该行写入时身份检查未通过 | `true` |
 | 其他所有行 | `true` |
 
 `false` 行允许记忆库做语义提取，提取端应仅消费 text 投影段。user/assistant 行含推理、多模态或回退 raw 的保持 `true`；assistant/message 混合行（含工具调用块）保持 `true`，独立工具事件是同一调用的权威来源，避免重复提取。判定只在写入时进行：读取不依据当前配置重算，同一会话可以同时包含 `true` 和 `false`；切换或关闭配置不影响读取，也不会撤销已提交的 `false`。

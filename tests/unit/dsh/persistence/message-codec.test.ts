@@ -310,3 +310,51 @@ test('createDshCodec stamps the identity on rows and decode ignores it', () => {
     dshCodec.decodeMessage({ ...plain, seq: 4 }).payload,
   );
 });
+
+test('recall refs ride losslessly in the recall message source and tool result meta', () => {
+  const ref = {
+    id: 'mem-1',
+    version: '2026-12-26T00:00:00.000000001Z',
+    digest: 'rendered-digest',
+    contentDigest: 'content-digest',
+    block: 0,
+    start: 24,
+    end: 60,
+  };
+  // The auto-recall user message carries its refs in data.source.memories
+  // (CODEC.md「召回引用」): the row stays runtime and skipped for extraction,
+  // and decode returns the refs byte-for-byte.
+  const recall = userEvent(0, [{ type: 'text', text: '[AgentArts memory] …' }], {
+    kind: 'agentarts-memory',
+    form: 'recall',
+    memories: [ref],
+  });
+  const { row, decoded } = roundTrip(recall);
+  assert.equal(row.skip_extract, true);
+  assert.equal(meta(row).visibility, 'runtime');
+  assert.deepEqual((decoded.payload.data as { source: { memories: unknown[] } }).source.memories, [
+    ref,
+  ]);
+
+  // The search tool's result carries the same shape inside
+  // data.meta.agentartsMemory.memories and round-trips identically.
+  const result = event('tool/result', 1, {
+    turn: 1,
+    step: 1,
+    meta: { agentartsMemory: { memories: [ref] } },
+    message: {
+      id: 'r1',
+      role: 'tool',
+      source: { kind: 'tool', callId: 'call-1' },
+      toolCallId: 'call-1',
+      content: [{ type: 'text', text: '- [0.91] (semantic) fact' }],
+    },
+  });
+  const round = roundTrip(result);
+  assert.deepEqual(
+    (round.decoded.payload.data as { meta: { agentartsMemory: { memories: unknown[] } } }).meta
+      .agentartsMemory.memories,
+    [ref],
+  );
+  assert.equal(meta(round.row).visibility, 'runtime');
+});

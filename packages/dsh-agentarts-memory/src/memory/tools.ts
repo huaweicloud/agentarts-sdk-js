@@ -177,9 +177,9 @@ export function applyTools(
 
         try {
           const session = (exec as ToolExec | undefined)?.agent?.session;
-          const identity = await identities.searchIdentity(
-            session !== undefined ? String((session as { id?: unknown }).id ?? '') : undefined,
-          );
+          const sessionId =
+            session !== undefined ? String((session as { id?: unknown }).id ?? '') : undefined;
+          const identity = await identities.searchIdentity(sessionId);
           if (identity === undefined) {
             throw new MemoryError(
               'conflict',
@@ -201,6 +201,15 @@ export function applyTools(
           const timeout = AbortSignal.timeout(config.timeoutMs);
           const hits = normalizeSearchResponse(await client.searchMemories(body, timeout));
           const { total, fresh } = await context.select(session, hits);
+          // The query and the session reads above may span an unbind or a
+          // binding change: re-confirm before returning anything. Stale-lane
+          // results must not leak into a session another actor now owns.
+          if (!(await identities.confirmBinding(sessionId, identity))) {
+            throw new MemoryError(
+              'conflict',
+              'The memory identity of this session changed during the search; refusing to return results',
+            );
+          }
           return {
             total,
             already_in_context: total - fresh.length,

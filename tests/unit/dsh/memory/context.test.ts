@@ -65,15 +65,14 @@ test('messages without references do not suppress hits; missing IDs use a normal
   append('user/message', createRecallMessage(renderMemory(identified)));
   assert.equal((await index.select(session, [anonymous, identified])).fresh.length, 2);
   append('user/message', block(anonymous, identified));
-  assert.deepEqual(
-    (
-      await index.select(session, [
-        normalizeHit({ content: 'text here' }),
-        { ...identified, content: 'other' },
-      ])
-    ).fresh,
-    [],
-  );
+  // The ID-less query with collapsed formatting hits the same text key and is
+  // suppressed; the same-id versionless hit whose content changed stays fresh
+  // (S8) — a content change is a new entry even without a version to order by.
+  const { fresh } = await index.select(session, [
+    normalizeHit({ content: 'text here' }),
+    { ...identified, content: 'other' },
+  ]);
+  assert.deepEqual(fresh, [{ ...identified, content: 'other' }]);
 });
 
 test('single replacements revoke only affected versions; compaction and fork use the surviving surface', async () => {
@@ -245,6 +244,7 @@ test('refs without positions (older builds) verify nothing and allow recall agai
     id: 'a',
     version: a.version ?? '',
     digest: '',
+    contentDigest: undefined as unknown as string,
     block: 0,
     start: -1,
     end: -1,
@@ -286,4 +286,33 @@ test('normalizeHit preserves multi-line bodies while text keys collapse formatti
     (await index.select(session, [normalizeHit({ content: 'text here' })])).fresh,
     [],
   );
+});
+
+test('a versionless same-id hit with changed content stays fresh (S8)', async () => {
+  const index = new RecallContext();
+  const { session, append } = makeSession();
+  const original = normalizeHit({ id: 'm', content: '旧正文' });
+  const identical = normalizeHit({ id: 'm', content: '旧正文' });
+  const changed = normalizeHit({ id: 'm', content: '新正文：内容已经变了' });
+  append('user/message', block(original));
+  // Identical content under the same id: still deduplicated.
+  assert.deepEqual((await index.select(session, [identical])).fresh, []);
+  // Same id, no version, different body: the new entry is kept.
+  assert.deepEqual((await index.select(session, [changed])).fresh, [changed]);
+});
+
+test('refs always carry a content digest; a legacy ref without one never suppresses', async () => {
+  const index = new RecallContext();
+  const { session, append } = makeSession();
+  const original = normalizeHit({ id: 'm', content: '旧正文' });
+  const changed = normalizeHit({ id: 'm', content: '新正文' });
+  const { text, refs } = renderFragments('[AgentArts memory]', [
+    { text: renderMemory(original), hit: original },
+  ]);
+  assert.equal(typeof refs[0]!.contentDigest, 'string');
+  // An older build's ref: same id and version, no contentDigest, text changed.
+  const { contentDigest: _absent, ...legacy } = refs[0]!;
+  const legacyRef = legacy as MemoryRef & { contentDigest?: string };
+  append('user/message', createRecallMessage(text, [legacyRef]));
+  assert.deepEqual((await index.select(session, [changed])).fresh, [changed]);
 });

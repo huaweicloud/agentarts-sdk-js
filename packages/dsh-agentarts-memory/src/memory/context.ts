@@ -14,7 +14,13 @@ export interface MemoryRef {
   id: string;
   version: string;
   digest: string;
-  contentDigest?: string;
+  /**
+   * Digest of the normalized content. Stored on every ref (not only ID-less
+   * ones): with no trusted version to order by, a same-ID hit whose content
+   * differs from the visible copy stays fresh instead of being suppressed
+   * (RFC 0001 / S8).
+   */
+  contentDigest: string;
   /** Index of the text block within the message content. */
   block: number;
   /** Start offset within that block's text. */
@@ -44,10 +50,10 @@ function refFor(hit: MemoryHit, rendered: string, block: number, start: number):
     id: hit.id,
     version: hit.version ?? '',
     digest: digest(rendered),
+    contentDigest: digest(normalizedContent(hit.content)),
     block,
     start,
     end: start + rendered.length,
-    ...(!hit.id && { contentDigest: digest(normalizedContent(hit.content)) }),
   };
 }
 
@@ -98,13 +104,19 @@ export function offsetRefs(refs: readonly MemoryRef[], offset: number): MemoryRe
   return refs.map((ref) => ({ ...ref, start: ref.start + offset, end: ref.end + offset }));
 }
 
-function hitKey(hit: MemoryHit): string {
+/** The dedup key of one hit: its record id, or the digest of its normalized text. */
+export function memoryKey(hit: MemoryHit): string {
   return hit.id ? 'id:' + hit.id : 'text:' + digest(normalizedContent(hit.content));
 }
 
-/** The lookup key of a ref — same space as {@link hitKey}. */
+/** The lookup key of a ref — same space as {@link memoryKey}. */
 function refKey(ref: MemoryRef): string {
-  return ref.id ? 'id:' + ref.id : 'text:' + ref.contentDigest!;
+  return ref.id ? 'id:' + ref.id : 'text:' + ref.contentDigest;
+}
+
+/** The visible identity of one hit: its version plus, when there is none to order by, its content. */
+function hitIdentity(hit: MemoryHit): { version: string; contentDigest: string } {
+  return { version: hit.version ?? '', contentDigest: digest(normalizedContent(hit.content)) };
 }
 
 function positioned(ref: unknown): ref is MemoryRef {
@@ -187,7 +199,10 @@ class SessionIndex {
   private replacements = 0;
   private syncing?: Promise<void>;
   private readonly bySeq = new Map<number, string[]>();
-  private readonly byId = new Map<string, Map<number, string>>();
+  private readonly byId = new Map<
+    string,
+    Map<number, { version: string; contentDigest?: string }>
+  >();
 
   private remove(seq: number): void {
     for (const key of this.bySeq.get(seq) ?? []) {
@@ -204,8 +219,12 @@ class SessionIndex {
     const keys = refs.map(refKey);
     this.bySeq.set(event.seq, keys);
     for (const [i, key] of keys.entries()) {
-      const versions = this.byId.get(key) ?? new Map<number, string>();
-      versions.set(event.seq, refs[i].version);
+      const versions =
+        this.byId.get(key) ?? new Map<number, { version: string; contentDigest?: string }>();
+      versions.set(event.seq, {
+        version: refs[i].version,
+        ...(refs[i].contentDigest !== undefined && { contentDigest: refs[i].contentDigest }),
+      });
       this.byId.set(key, versions);
     }
   }
@@ -274,13 +293,35 @@ class SessionIndex {
     return keys.some((key) => this.byId.has(key));
   }
 
-  /** Share one reader and catch up with commits made while a range read awaited. */
+  /**
+   * Keep only the hits the model does not already see. A hit is suppressed
+   * when a visible copy of the same key is at least as new:
+   * - both sides carry a trusted version — the usual comparison;
+   * - the hit carries none — only an identical content digest under a
+   *   versionless visible copy suppresses it; a same-ID hit whose body
+   *   changed stays fresh (RFC 0001), and a legacy ref without a digest
+   *   never suppresses;
+   * - the visible copy carries none but the hit does — unordered, keep the
+   *   hit (a small duplicate beats hiding changed content).
+   */
   async filter(session: Session, hits: Map<string, MemoryHit>): Promise<MemoryHit[]> {
     await this.sync(session);
     const fresh: MemoryHit[] = [];
     candidates: for (const [key, hit] of hits) {
-      for (const version of this.byId.get(key)?.values() ?? []) {
-        if (version >= (hit.version ?? '')) continue candidates;
+      const identity = hitIdentity(hit);
+      for (const seen of this.byId.get(key)?.values() ?? []) {
+        if (identity.version !== '' && seen.version !== '') {
+          if (seen.version >= identity.version) continue candidates;
+          continue;
+        }
+        if (
+          identity.version === '' &&
+          seen.version === '' &&
+          seen.contentDigest !== undefined &&
+          seen.contentDigest === identity.contentDigest
+        ) {
+          continue candidates;
+        }
       }
       fresh.push(hit);
     }
@@ -310,7 +351,7 @@ export class RecallContext {
   async select(session: Session | undefined, hits: MemoryHit[]) {
     const unique = new Map<string, MemoryHit>();
     for (const hit of hits) {
-      const key = hitKey(hit);
+      const key = memoryKey(hit);
       const prior = unique.get(key);
       if (
         !prior ||

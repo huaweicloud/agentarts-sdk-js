@@ -11,7 +11,7 @@ import {
   type SessionIdentity,
 } from '../shared/message-parts.js';
 import { SessionIdentities, type MemoryIdentity } from '../shared/identity.js';
-import { MemoryToolOrigin } from '../memory/tool-origin.js';
+import { MemoryToolOrigin, type OriginVerdict } from '../memory/tool-origin.js';
 import { SessionStoreError } from '../shared/session-store-error.js';
 import type { DecodedEvent, DshCodec, DshEvent } from './message-codec.js';
 
@@ -136,6 +136,12 @@ function missingForkPrefix(): SessionStoreError {
   return new SessionStoreError('missing_fork_prefix', 'Parent fork prefix is not persisted', {
     code: 'SESSION_FORK_PREFIX_NOT_PERSISTED',
   });
+}
+
+interface PendingToolCall {
+  origin: OriginVerdict;
+  turn?: unknown;
+  step?: unknown;
 }
 
 /** The journal over one AgentArts memory space: sessions as message streams. */
@@ -505,49 +511,71 @@ export class SessionJournal {
   /** Bounded look-back window of the tool-call origin lookup (RFC 0004). */
   static readonly ORIGIN_LOOKUP_ROWS = 200;
 
-  /**
-   * Resolve one result's call origin from the bounded committed tail (RFC
-   * 0004): after a restart the in-memory association is gone, so the last
-   * committed calls are scanned once — learning every callId seen — and the
-   * verdict is cached in the origin table. Rows that cannot be decoded never
-   * settle a verdict; an exhausted window reports `unknown`, which the caller
-   * treats as skip-extraction.
-   */
-  async lookupToolCall(
+  // Share one committed-tail read across concurrent live events and bulk
+  // appends. Never populate the live index from a snapshot: a newer call
+  // could have reused the same id while the read was in flight.
+  #originReads = new Map<string, Promise<Map<string, PendingToolCall>>>();
+
+  async #readPendingCalls(
     id: string,
-    callId: string,
-    window: number = SessionJournal.ORIGIN_LOOKUP_ROWS,
-  ): Promise<'memory' | 'foreign' | 'unknown'> {
-    const origin = this.toolOrigin;
-    if (!origin) return 'foreign';
-    try {
-      const { total } = await this.listMessages(id, 0, 1);
-      const start = Math.max(0, total - window);
-      for (let offset = start; offset < total; offset += MESSAGE_LIMIT) {
-        const page = await this.listMessages(id, offset, Math.min(MESSAGE_LIMIT, total - offset));
-        for (const row of page.items as any[]) {
-          let event: DecodedJournalEvent;
-          try {
-            event = this.readReceipt({ count: 1, messages: [row] }, row.seq - 1, 1).events[0]!;
-          } catch {
-            continue;
-          }
-          if (event.type !== 'tool/call') continue;
-          const { name, callId: rowCallId } = event.payload.data as {
-            name?: unknown;
-            callId?: unknown;
-          };
-          if (typeof rowCallId === 'string' && typeof name === 'string') {
-            const isMemory = origin.names.has(name);
-            origin.learn(id, rowCallId, isMemory);
-            if (rowCallId === callId) return isMemory ? 'memory' : 'foreign';
-          }
+    origin: MemoryToolOrigin,
+  ): Promise<Map<string, PendingToolCall>> {
+    const pending = new Map<string, PendingToolCall>();
+    const signal = AbortSignal.timeout(5000);
+    const { total } = await this.listMessages(id, 0, 1, signal, true);
+    const start = Math.max(0, total - SessionJournal.ORIGIN_LOOKUP_ROWS);
+    for (let offset = start; offset < total; offset += MESSAGE_LIMIT) {
+      const count = Math.min(MESSAGE_LIMIT, total - offset);
+      const page = await this.listMessages(id, offset, count, signal, true);
+      // A gap or undecodable result could hide a completed call. Discard
+      // the whole scan rather than assigning an older call to a new result.
+      const { events } = this.readReceipt({ count, messages: page.items }, offset, count);
+      for (const event of events) {
+        if (event.type !== 'tool/call' && event.type !== 'tool/result') continue;
+        const data = event.payload.data as Record<string, unknown>;
+        if (event.type === 'tool/result') {
+          const callId = (data.message as { toolCallId?: unknown } | undefined)?.toolCallId;
+          if (typeof callId === 'string') pending.delete(callId);
+          continue;
         }
+        const { callId, name, turn, step } = data;
+        if (typeof callId !== 'string') continue;
+        const verdict =
+          typeof name !== 'string' || pending.has(callId)
+            ? 'unknown'
+            : origin.names.has(name)
+              ? 'memory'
+              : 'foreign';
+        pending.set(callId, { origin: verdict, turn, step });
       }
-    } catch {
-      return 'unknown';
     }
-    return 'unknown';
+    return pending;
+  }
+
+  /** Resolve each unfinished call at most once, including across concurrent appends. */
+  async lookupToolCalls(
+    id: string,
+    requests: ReadonlyArray<{ callId: string; turn?: unknown; step?: unknown }>,
+  ): Promise<OriginVerdict[]> {
+    const origin = this.toolOrigin;
+    if (!origin || !requests.length) return [];
+    let read = this.#originReads.get(id);
+    if (!read) {
+      read = this.#readPendingCalls(id, origin).finally(() => this.#originReads.delete(id));
+      this.#originReads.set(id, read);
+    }
+    const pending = await read;
+    return requests.map(({ callId, turn, step }) => {
+      const call = pending.get(callId);
+      if (
+        !call ||
+        (turn !== undefined && call.turn !== undefined && turn !== call.turn) ||
+        (step !== undefined && call.step !== undefined && step !== call.step)
+      )
+        return 'unknown';
+      pending.delete(callId);
+      return call.origin;
+    });
   }
 
   async listMessages(
@@ -892,6 +920,7 @@ class AppendQueue {
     batchId: string = randomUUID(),
     signal?: AbortSignal,
     allowExtraction = true,
+    originVerdicts?: readonly OriginVerdict[],
   ): Promise<{ events: DecodedJournalEvent[] }> {
     if (this.closed) throw new Error('Append queue closed');
     if (this.#failed || this.#overflow) return Promise.reject(this.failure ?? this.#overflow);
@@ -905,6 +934,7 @@ class AppendQueue {
     return this.#enqueue({
       records: captured,
       allowExtraction,
+      originVerdicts,
       start: expected ?? this.#line,
       batchId,
       signal,
@@ -975,6 +1005,40 @@ class AppendQueue {
         entry.identityCheck = undefined;
       });
     }
+    // Unresolved tool-result origins (RFC 0004) resolve inside the queue: the
+    // verdicts latch on the entry before any batch is cut, so batch splits,
+    // receipts and retries all share one answer, and flush/read/close wait
+    // for it like any other pending write. One shared bounded lookup covers
+    // every unknown callId of this batch; failures keep the conservative
+    // 'unknown' (persist, skip extraction).
+    if (spec.originVerdicts) {
+      entry.verdicts = [...spec.originVerdicts];
+      const indexes: number[] = [];
+      const requests: Array<{ callId: string; turn?: unknown; step?: unknown }> = [];
+      for (const [index, verdict] of entry.verdicts.entries()) {
+        if (verdict !== 'unknown') continue;
+        const data = entry.records?.[index]?.payload?.data as
+          { message?: { toolCallId?: unknown }; turn?: unknown; step?: unknown } | undefined;
+        const callId = data?.message?.toolCallId;
+        if (typeof callId === 'string' && callId !== '') {
+          indexes.push(index);
+          requests.push({ callId, turn: data?.turn, step: data?.step });
+        }
+      }
+      if (requests.length) {
+        entry.originCheck = this.#journal
+          .lookupToolCalls(this.id, requests)
+          .then((answers) => {
+            for (const [i, index] of indexes.entries()) {
+              entry.verdicts![index] = answers[i] ?? 'unknown';
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            entry.originCheck = undefined;
+          });
+      }
+    }
     // A paused line holds the append in order behind its unconfirmed batch and
     // sends nothing until an explicit flush, read or close drives it again.
     if (!this.#paused) this.#schedule();
@@ -1023,7 +1087,8 @@ class AppendQueue {
         if (this.#failed) return;
         const unit = this.#unit ?? this.#cut();
         if (!unit) {
-          const check = this.#entries[0]?.identityCheck;
+          const head = this.#entries[0];
+          const check = head?.identityCheck ?? head?.originCheck;
           if (!check) return;
           await check;
           continue;
@@ -1061,7 +1126,9 @@ class AppendQueue {
 
   // Cut the next batch from the head of the line. Records join one batch only
   // when their positions are contiguous, so an append that claims another
-  // position is still submitted there on its own.
+  // position is still submitted there on its own. An entry whose origin or
+  // identity check is still pending blocks the line here — positions must not
+  // overtake it — until the check latches its per-row verdicts.
   #cut(): BatchUnit | undefined {
     let head = this.#entries[0];
     while (head && !head.seed && !head.started && head.signal?.aborted) {
@@ -1071,7 +1138,7 @@ class AppendQueue {
       head = this.#entries[0];
       if (!head) this.#line = this.next;
     }
-    if (!head || head.identityCheck) return undefined;
+    if (!head || head.identityCheck || head.originCheck) return undefined;
     const start = head.start + head.taken;
     if (head.seed) {
       if (!head.started) {
@@ -1095,20 +1162,30 @@ class AppendQueue {
     const records: DshEvent[] = [];
     const encoded: MessageRow[] = [];
     // Ordinary appends may drop skip_extract per this instance's toggle and
-    // extract.types whitelist; seed batches take the seed branch above and
-    // always stay skipped.
+    // extract.types whitelist, and per row only with a settled 'foreign'
+    // origin verdict (memory-tool and unknown-origin rows stay skipped); seed
+    // batches take the seed branch above and always stay skipped.
     // Keep all promises reachable until the entire batch has been encoded.
     for (const entry of this.#entries) {
-      if (entry.seed || entry.identityCheck || entry.start + entry.taken !== start + records.length)
+      if (
+        entry.seed ||
+        entry.identityCheck ||
+        entry.originCheck ||
+        entry.start + entry.taken !== start + records.length
+      )
         break;
       if (!entry.started && entry.signal?.aborted) break;
       let count = 0;
       while (entry.taken + count < entry.total && records.length < MESSAGE_LIMIT) {
-        const record = entry.records![entry.taken + count]!;
+        const at = entry.taken + count;
+        const record = entry.records![at]!;
+        const verdict = entry.verdicts?.[at];
         const { message, bytes: size } = this.#journal.encodeRecord(
           record,
           start + records.length,
-          entry.allowExtraction && this.#journal.extractFor(record.payload?.type),
+          entry.allowExtraction &&
+            this.#journal.extractFor(record.payload?.type) &&
+            (verdict === undefined || verdict === 'foreign'),
           this.identity,
         );
         if (bytes + size > MESSAGE_BATCH_BYTES) break;
@@ -1232,6 +1309,8 @@ class AppendQueue {
 /** One queued write as `#enqueue` captured it. */
 interface QueueSpec {
   allowExtraction?: boolean;
+  /** Enqueue-time origin verdicts (RFC 0004), one per record. */
+  originVerdicts?: readonly OriginVerdict[];
   records?: DshEvent[];
   batches?: DshEvent[][];
   start: number;
@@ -1243,6 +1322,10 @@ interface QueueSpec {
 }
 
 interface QueueEntry extends QueueSpec {
+  /** Latched per-record verdicts; `unknown` rows never drop skip_extract. */
+  verdicts?: OriginVerdict[];
+  /** In-flight shared origin lookup; the line waits for it at `#cut`. */
+  originCheck?: Promise<void>;
   identityCheck?: Promise<void>;
   taken: number;
   confirmed: number;

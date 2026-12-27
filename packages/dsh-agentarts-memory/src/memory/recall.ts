@@ -16,6 +16,12 @@
  *   so the injected message is built and frozen here.
  * - Every recall failure preserves the downstream decision: memory recall must never be able to
  *   break a conversation.
+ * - One shared deadline bounds everything a turn's recall waits on — the
+ *   history look-back, both searches, the identity re-check and the session
+ *   reads — so recall can never stall a conversation; what arrives in time is
+ *   used, what does not is dropped for this turn.
+ * - The acting identity is re-confirmed after those waits: a binding revoked
+ *   or changed mid-flight must not leak its search results into the session.
  *
  * @module dsh-agentarts-memory/memory/recall
  */
@@ -27,6 +33,7 @@ import {
   renderFragments,
   renderMemory,
   read,
+  memoryKey,
   type MemoryRef,
   type PositionedFragment,
   type RecallContext,
@@ -34,9 +41,11 @@ import {
 
 import type { ResolvedMemoryConfig } from './memory-config.js';
 import type { MemoryHit, SearchBodyOptions } from './search-shape.js';
-import { buildSearchBody, normalizedContent, normalizeSearchResponse } from './search-shape.js';
-import { composeQuery, LOOKBACK_LIMIT, LOOKBACK_WINDOW } from './query.js';
-import type { SessionIdentities } from '../shared/identity.js';
+import { buildSearchBody, normalizeSearchResponse } from './search-shape.js';
+import { SearchCache } from './search-cache.js';
+import { composeQuery, isExplicitFollowUp, LOOKBACK_LIMIT, LOOKBACK_WINDOW } from './query.js';
+import { PREFERENCE_TOP_K, renderPreferenceBlock, selectPreferences } from './preferences.js';
+import { identityKey, type SessionIdentities } from '../shared/identity.js';
 import type { AgentArtsMemoryClient } from '../shared/agentarts-memory-client.js';
 import type { CordisContext } from '../types.js';
 
@@ -45,14 +54,6 @@ export const CHARS_PER_TOKEN = 3;
 
 /** Marker that makes injected context recognisable in the transcript. */
 export const RECALL_MARKER = '[AgentArts memory]';
-
-/** Candidates the preference read asks the service for (RFC 0005). */
-const PREFERENCE_TOP_K = 10;
-
-/** Header of the standing-preferences section of an injected message. */
-const PREFERENCE_HEADER =
-  'Standing user preferences recalled from long-term memory. ' +
-  'Apply them unless the user says otherwise in this turn.';
 
 /** One message entering a step, as carried by the pre-step payload. */
 interface PendingMessage {
@@ -67,6 +68,7 @@ interface PreStepAgent {
 
 /** The pre-step waterfall payload. */
 interface PreStepPayload {
+  signal?: AbortSignal;
   step: number;
   agent?: PreStepAgent;
 }
@@ -183,124 +185,6 @@ function fitFragments(
   return { block: text, included, refs };
 }
 
-/** Bound on the pairwise conflict scan: beyond this, texts are not compared. */
-const CONFLICT_SCAN_UNITS = 300;
-
-/** Code-point Levenshtein distance with two rows. */
-function editDistance(a: string, b: string): number {
-  const left = [...a];
-  const right = [...b];
-  if (!left.length) return right.length;
-  if (!right.length) return left.length;
-  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
-  for (let i = 1; i <= left.length; i++) {
-    const current = [i, ...Array<number>(right.length).fill(0)];
-    for (let j = 1; j <= right.length; j++) {
-      current[j] = Math.min(
-        previous[j]! + 1,
-        current[j - 1]! + 1,
-        previous[j - 1]! + (left[i - 1] === right[j - 1] ? 0 : 1),
-      );
-    }
-    previous = current;
-  }
-  return previous[right.length]!;
-}
-
-/**
- * Whether two preference texts read as the same requirement with a different
- * value — "回复用中文" vs "回复用英文" is one substitution in an otherwise
- * identical string. Shared boilerplate with different structure (different
- * lengths or many edits) does not count.
- */
-function contradictory(a: string, b: string): boolean {
-  const left = normalizedContent(a);
-  const right = normalizedContent(b);
-  if (left === right) return false;
-  const unitsA = [...left].length;
-  const unitsB = [...right].length;
-  if (unitsA > CONFLICT_SCAN_UNITS || unitsB > CONFLICT_SCAN_UNITS) return false;
-  const longer = Math.max(unitsA, unitsB);
-  if (Math.min(unitsA, unitsB) / longer < 0.75) return false;
-  return editDistance(left, right) / longer <= 0.2;
-}
-
-/**
- * Select preference candidates from a condition-only search (RFC 0005): no
- * vector score is trusted, so the order is applicability by recency — newest
- * trusted update time first — with score only as a stable tie-breaker.
- * Candidates without a trusted time that near-duplicate each other are read as
- * contradictory leftovers and both dropped.
- *
- * @param hits - the raw preference hits
- * @returns the selected candidates, best first
- */
-export function selectPreferences(hits: unknown): MemoryHit[] {
-  const usable = (Array.isArray(hits) ? hits : []).filter(
-    (hit) =>
-      typeof (hit as MemoryHit)?.content === 'string' &&
-      (hit as MemoryHit).content.trim() !== '' &&
-      ((hit as MemoryHit).strategyType === '' ||
-        (hit as MemoryHit).strategyType === 'user_preference'),
-  ) as MemoryHit[];
-  const byKey = new Map<string, MemoryHit>();
-  for (const hit of usable) {
-    const key = hit.id ? 'id:' + hit.id : 'text:' + normalizedContent(hit.content);
-    const prior = byKey.get(key);
-    if (!prior || (hit.version ?? '') > (prior.version ?? '')) byKey.set(key, hit);
-  }
-  // Two records can carry the same preference text under different ids (for
-  // example after a re-extraction): the newest rendering wins, once.
-  const byContent = new Map<string, MemoryHit>();
-  for (const hit of byKey.values()) {
-    const key = normalizedContent(hit.content);
-    const prior = byContent.get(key);
-    if (!prior || (hit.version ?? '') > (prior.version ?? '')) byContent.set(key, hit);
-  }
-  const candidates = [...byContent.values()];
-  const conflicted = new Set<MemoryHit>();
-  for (let i = 0; i < candidates.length; i++) {
-    for (let j = i + 1; j < candidates.length; j++) {
-      const a = candidates[i]!;
-      const b = candidates[j]!;
-      if (!contradictory(a.content, b.content)) continue;
-      if (a.version !== undefined && b.version !== undefined) {
-        // Both carry a trusted time: the newer one wins, the older is dropped.
-        conflicted.add((a.version ?? '') >= (b.version ?? '') ? b : a);
-      } else {
-        // No trusted time to order by: omit the conflicting pair entirely.
-        conflicted.add(a);
-        conflicted.add(b);
-      }
-    }
-  }
-  return candidates
-    .filter((hit) => !conflicted.has(hit))
-    .sort((a, b) => {
-      const av = a.version ?? '';
-      const bv = b.version ?? '';
-      if (av !== bv) return av < bv ? 1 : -1;
-      return b.score - a.score;
-    });
-}
-
-/**
- * Render the standing-preferences section. Score prefixes are omitted: the
- * condition-only search carries no meaningful score.
- *
- * @param hits - preference candidates
- * @param limits - token budget for the section
- */
-export function renderPreferenceBlock(
-  hits: unknown,
-  limits: { tokenBudget: number },
-): RenderedRecall {
-  const selected = selectPreferences(hits);
-  if (!selected.length) return { block: '', included: [], refs: [] };
-  const budgetChars = Math.max(120, Math.round(limits.tokenBudget * CHARS_PER_TOKEN));
-  return fitFragments(PREFERENCE_HEADER, selected, budgetChars, false);
-}
-
 /**
  * Build one frozen, identified user message carrying plugin-injected context.
  *
@@ -330,6 +214,22 @@ export function createRecallMessage(text: string, refs: readonly MemoryRef[] = [
   return Object.freeze(message);
 }
 
+/** Bound non-cancellable provider and Session reads as well as HTTP requests. */
+async function within<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  let rejectWait!: (reason: unknown) => void;
+  const expired = new Promise<never>((_, reject) => {
+    rejectWait = reject;
+  });
+  const abort = () => rejectWait(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
+  if (signal.aborted) abort();
+  try {
+    return await Promise.race([work, expired]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
+
 /**
  * Register the `agent/pre-step` waterfall.
  *
@@ -346,42 +246,18 @@ export function applyRecall(
   context: RecallContext,
   identities: SessionIdentities,
 ): void {
-  /**
-   * Identity + full search options → hits (RFC 0002). Keys preserve case and
-   * distinguish a missing query from an empty one; entries never cross user
-   * boundaries. A generation counter drops results that left before an
-   * invalidation and returned after it.
-   */
-  let generation = 0;
-  const cache = new Map<string, { at: number; generation: number; hits: MemoryHit[] }>();
-
-  const cacheKey = (
-    identity: { actorId: string; assistantId?: string },
-    options: SearchBodyOptions,
-  ) =>
-    JSON.stringify([
-      identity.actorId,
-      identity.assistantId ?? '',
-      options.query === undefined ? null : options.query,
-      options.topK ?? null,
-      options.minScore ?? null,
-      options.strategyType ?? null,
-      options.rerank ?? null,
-    ]);
+  /** Identity + full search options → hits (RFC 0002), behind the TTL cache. */
+  const cache = new SearchCache(config.recall.cacheMs);
 
   const search = async (
     identity: { actorId: string; assistantId?: string },
     options: SearchBodyOptions,
+    signal: AbortSignal,
   ): Promise<MemoryHit[]> => {
-    const key = cacheKey(identity, options);
-    const now = Date.now();
-    const cached = cache.get(key);
-    if (cached !== undefined && cached.generation === generation) {
-      if (now - cached.at < config.recall.cacheMs) return cached.hits;
-      cache.delete(key);
-    }
-    const started = generation;
-
+    signal.throwIfAborted();
+    const key = SearchCache.key(identity, options);
+    const cached = cache.get<MemoryHit>(key);
+    if (cached !== undefined) return cached;
     // Recall owns its deadline explicitly: the search sits in front of the
     // model, so it gets the short `recall.timeoutMs`, not the operator
     // timeout, and one HTTP attempt — a retry would only extend the wait.
@@ -390,14 +266,10 @@ export function applyRecall(
       actorId: identity.actorId,
       assistantId: identity.assistantId,
     });
-    const timeout = AbortSignal.timeout(config.recall.timeoutMs);
-    const payload = await client.searchMemories(body, timeout);
-    // An invalidation that happened while this request was in flight owns the
-    // answer: the result is dropped, not cached and not injected.
-    if (started !== generation) return [];
+    const payload = await client.searchMemories(body, signal);
+    signal.throwIfAborted();
     const hits = normalizeSearchResponse(payload);
-    if (cache.size > 200) cache.clear();
-    cache.set(key, { at: now, generation, hits });
+    cache.set(key, hits);
     return hits;
   };
 
@@ -413,8 +285,7 @@ export function applyRecall(
     session: Session | undefined,
     identity: { actorId: string; assistantId?: string },
   ): Promise<boolean> => {
-    if (config.recall.preferenceTokenBudget <= 0) return false;
-    const key = `${identity.actorId}|${identity.assistantId ?? ''}`;
+    const key = identityKey(identity);
     const states = session ? checkedBySession.get(session) : checkedSessionless;
     const state = states?.get(key);
     if (!state) return true;
@@ -423,55 +294,36 @@ export function applyRecall(
     return state.refs.length > 0 && !(await context.seen(session, state.refs));
   };
 
-  const loadPreferences = async (
-    session: Session | undefined,
-    identity: { actorId: string; assistantId?: string },
-  ): Promise<RenderedRecall | undefined> => {
-    const hits = await search(identity, {
-      topK: PREFERENCE_TOP_K,
-      strategyType: 'user_preference',
-      rerank: false,
-    });
-    const { fresh } = await context.select(session, hits);
-    const rendered = renderPreferenceBlock(fresh, {
-      tokenBudget: config.recall.preferenceTokenBudget,
-    });
-    if (rendered.block === '') {
-      // An empty result is cached by its search key; the checked-state only
-      // needs the TTL gate.
-      return undefined;
-    }
-    const key = `${identity.actorId}|${identity.assistantId ?? ''}`;
-    if (session) {
-      const states = checkedBySession.get(session) ?? new Map<string, PreferenceCheck>();
-      states.set(key, { at: Date.now(), refs: rendered.refs });
-      checkedBySession.set(session, states);
-    } else {
-      checkedSessionless.set(key, { at: Date.now(), refs: rendered.refs });
-    }
-    return rendered;
-  };
-
   /**
    * The most recent still-visible real user task (RFC 0003): the follow-up
-   * query for short inputs like "继续". Bounded look-back; degrade to no
-   * query on any read failure.
+   * query for explicit short cues like "继续". Bounded look-back over the
+   * current visible projection (`deriveEventMessage`) — replaced or removed
+   * text never comes back as a query; degrade to no query on any read failure.
    */
-  const followupQuery = async (session: Session | undefined, minChars: number): Promise<string> => {
+  const followupQuery = async (
+    session: Session | undefined,
+    minChars: number,
+    signal: AbortSignal,
+  ): Promise<string> => {
     if (!session?.surface) return '';
     try {
       const visible = new Set(session.surface.nodes);
       const total: number = session.seq;
       for (let end = total; end > 0 && total - end < LOOKBACK_LIMIT; end -= LOOKBACK_WINDOW) {
         const start = Math.max(0, end - LOOKBACK_WINDOW);
+        signal.throwIfAborted();
         const events = await read(session, start, end);
+        signal.throwIfAborted();
         for (let index = events.length - 1; index >= 0; index--) {
           const event = events[index]!;
           if (event.type !== 'user/message' || !visible.has(event.seq)) continue;
-          const source = (event.data as { source?: { kind?: string } }).source;
+          const message = session.deriveEventMessage(event) as
+            (PendingMessage & { role?: string }) | null;
+          if (!message || message.role !== 'user') continue;
+          const source = message.source;
           if (source !== undefined && source.kind !== 'user') continue;
-          const composed = composeQuery(extractQuery([event.data]));
-          if (composed.length >= minChars) return composed;
+          const composed = composeQuery(extractQuery([message]));
+          if (composed.length >= minChars && !isExplicitFollowUp(composed)) return composed;
         }
       }
     } catch {
@@ -493,12 +345,20 @@ export function applyRecall(
     try {
       const { agent } = payload;
       const session = agent?.session;
-      // Search on behalf of the session's own identity; a session without a
-      // confirmable identity skips recall instead of falling back.
-      const identity = await identities.searchIdentity(
-        session !== undefined ? String(session.id ?? '') : undefined,
-      );
-      if (identity === undefined) return decision;
+      const sessionId = session !== undefined ? String(session.id ?? '') : undefined;
+      // Reserve the last part of the turn budget for visibility and authorization
+      // checks, even when one search never responds.
+      const ms = config.recall.timeoutMs;
+      const limit = AbortSignal.timeout(ms);
+      const deadline = payload.signal ? AbortSignal.any([payload.signal, limit]) : limit;
+      deadline.throwIfAborted();
+      const retrieval = AbortSignal.any([
+        deadline,
+        AbortSignal.timeout(ms - Math.min(50, Math.ceil(ms / 10))),
+      ]);
+      const identity = await within(identities.searchIdentity(sessionId), retrieval);
+      if (!identity || retrieval.aborted) return decision;
+
       // Search the admitted user input only. Other listeners can redact text
       // or append runtime context that must not become a search query.
       const userText = extractQuery(
@@ -507,52 +367,116 @@ export function applyRecall(
         ),
       );
 
-      // Preferences load on the first admitted real user input of a session,
-      // before the task-query length gate (RFC 0005); one attempt, and a
-      // failure never affects the task lane.
-      const preferences =
-        userText !== '' && (await preferenceDue(session, identity))
-          ? loadPreferences(session, identity).catch(() => undefined)
-          : undefined;
+      if (!userText) return decision;
 
-      // Task query: compose, cap, and fall back to the session's last real
-      // task for short follow-ups (RFC 0003).
-      let query = composeQuery(userText);
-      if (query.length < config.recall.minQueryChars)
-        query = await followupQuery(session, config.recall.minQueryChars);
-
-      const recalled = await (query !== ''
-        ? search(identity, {
+      const loadPreferences = async () => {
+        if (config.recall.preferenceTokenBudget <= 0) return undefined;
+        const options = { topK: PREFERENCE_TOP_K, strategyType: 'user_preference', rerank: false };
+        if (!(await preferenceDue(session, identity))) {
+          // Compare with visible corrections without injecting any further
+          // preferences that did not fit on the first turn.
+          return {
+            due: false,
+            hits: cache.get<MemoryHit>(SearchCache.key(identity, options)) ?? [],
+          };
+        }
+        return { due: true, hits: await search(identity, options, retrieval) };
+      };
+      const loadTask = async () => {
+        let query = composeQuery(userText);
+        if (isExplicitFollowUp(query)) {
+          query = await followupQuery(session, config.recall.minQueryChars, retrieval);
+        } else if (query.length < config.recall.minQueryChars) return [];
+        if (!query) return [];
+        return search(
+          identity,
+          {
             query,
             topK: config.recall.topK,
             minScore: config.recall.minScore,
             rerank: config.rerank,
-          }).catch(() => [] as MemoryHit[])
-        : ([] as MemoryHit[]));
+          },
+          retrieval,
+        );
+      };
+      const [preferenceRead, recalled] = await Promise.all([
+        within(loadPreferences(), retrieval).catch(() => undefined),
+        within(loadTask(), retrieval).catch(() => [] as MemoryHit[]),
+      ]);
+      deadline.throwIfAborted();
+      const preferences = preferenceRead?.hits ?? [];
+      if ((!preferenceRead?.due || !preferences.length) && !recalled.length) return decision;
 
-      const preference = await preferences;
-      if (preference === undefined && recalled.length === 0) return decision;
-      const { fresh } = await context.select(session, recalled);
+      // Resolve conflicts before visibility filtering. A discarded preference
+      // must not come back through a matching semantic search result.
+      const claimed = new Set(preferences.map(memoryKey));
+      const taskHits = recalled.filter((hit) => hit.score >= config.recall.minScore);
+      const typedPreferences =
+        config.recall.preferenceTokenBudget > 0
+          ? taskHits.filter((hit) => hit.strategyType === 'user_preference')
+          : [];
+      const selected = new Set(selectPreferences([...preferences, ...typedPreferences]));
+      const taskCandidates = taskHits.filter(
+        (hit) =>
+          !claimed.has(memoryKey(hit)) &&
+          (config.recall.preferenceTokenBudget <= 0 ||
+            hit.strategyType !== 'user_preference' ||
+            selected.has(hit)),
+      );
+      const [preferenceSelected, taskSelected] = await within(
+        Promise.all([
+          context.select(
+            session,
+            preferenceRead?.due ? [...selected].filter((hit) => claimed.has(memoryKey(hit))) : [],
+          ),
+          context.select(session, taskCandidates),
+        ]),
+        deadline,
+      );
+
+      const preference = renderPreferenceBlock(preferenceSelected.fresh, {
+        tokenBudget: config.recall.preferenceTokenBudget,
+      });
       const task =
-        fresh.length > 0
-          ? renderRecallBlock(fresh, {
+        taskSelected.fresh.length > 0
+          ? renderRecallBlock(taskSelected.fresh, {
               tokenBudget: config.recall.tokenBudget,
               minScore: config.recall.minScore,
               searchToolAvailable: config.tools.enabled,
             })
           : { block: '', included: [], refs: [] as MemoryRef[] };
 
+      // Re-confirm the binding after every await (S1): revoked or changed
+      // mid-flight, the results must not reach this session.
+      if (!preference.block && !task.block) return decision;
+      if (
+        !(await within(identities.confirmBinding(sessionId, identity), deadline)) ||
+        deadline.aborted
+      )
+        return decision;
+      if (preference.block !== '') {
+        const key = identityKey(identity);
+        if (session) {
+          const states = checkedBySession.get(session) ?? new Map<string, PreferenceCheck>();
+          states.set(key, { at: Date.now(), refs: preference.refs });
+          checkedBySession.set(session, states);
+        } else {
+          checkedSessionless.set(key, { at: Date.now(), refs: preference.refs });
+        }
+      }
+
       // One message, preferences above task memories; task refs shift past
       // the preference section so position checks still see the same text.
       const text =
-        preference && task.block !== ''
+        preference.block !== '' && task.block !== ''
           ? `${preference.block}\n\n${task.block}`
-          : (preference?.block ?? task.block);
+          : preference.block || task.block;
       const refs =
-        preference && task.block !== ''
+        preference.block !== '' && task.block !== ''
           ? [...preference.refs, ...offsetRefs(task.refs, preference.block.length + 2)]
-          : (preference?.refs ?? task.refs);
-      if (text === '') return decision;
+          : preference.block !== ''
+            ? preference.refs
+            : task.refs;
 
       return {
         ...decision,

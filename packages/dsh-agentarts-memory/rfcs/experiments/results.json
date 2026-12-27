@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-26T19:54:03.081Z",
+  "generatedAt": "2026-12-27T01:51:40.591Z",
   "recall": {
     "pre-RFC auto (baseline)": {
       "T1 multiline dedup (0001)": {
@@ -8,13 +8,16 @@
         "oversizedQueries": 0,
         "widenedFilter": 4,
         "inactiveServed": 0,
-        "injectedChars": 247,
+        "injectedChars": 297,
         "injectedTurns": 1,
         "duplicateChars": 0,
         "prefTurns": 0,
         "followupCorrect": 0,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
       },
       "T1b crafted multiline (0001)": {
         "searches": 1,
@@ -22,13 +25,16 @@
         "oversizedQueries": 0,
         "widenedFilter": 1,
         "inactiveServed": 0,
-        "injectedChars": 247,
+        "injectedChars": 297,
         "injectedTurns": 1,
         "duplicateChars": 39,
         "prefTurns": 0,
         "followupCorrect": 0,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
       },
       "T2 active-only (0002)": {
         "searches": 3,
@@ -42,7 +48,10 @@
         "prefTurns": 0,
         "followupCorrect": 0,
         "followupWrong": 0,
-        "correctedPrefChars": 5
+        "correctedPrefChars": 5,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 5,
+        "staleCacheChars": 0
       },
       "T3 long query (0003)": {
         "searches": 1,
@@ -50,13 +59,16 @@
         "oversizedQueries": 1,
         "widenedFilter": 1,
         "inactiveServed": 0,
-        "injectedChars": 304,
+        "injectedChars": 354,
         "injectedTurns": 1,
         "duplicateChars": 0,
         "prefTurns": 0,
         "followupCorrect": 0,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
       },
       "T4 short followup (0003)": {
         "searches": 1,
@@ -64,13 +76,16 @@
         "oversizedQueries": 0,
         "widenedFilter": 1,
         "inactiveServed": 0,
-        "injectedChars": 304,
+        "injectedChars": 354,
         "injectedTurns": 1,
         "duplicateChars": 0,
         "prefTurns": 0,
         "followupCorrect": 1,
         "followupWrong": 1,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
       },
       "T5 preferences (0005)": {
         "searches": 0,
@@ -84,7 +99,10 @@
         "prefTurns": 0,
         "followupCorrect": 0,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
       },
       "T6 unrelated noise (control)": {
         "searches": 1,
@@ -98,7 +116,78 @@
         "prefTurns": 0,
         "followupCorrect": 0,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
+      },
+      "T7 short topic switch (0003)": {
+        "searches": 1,
+        "prefSearches": 0,
+        "oversizedQueries": 0,
+        "widenedFilter": 1,
+        "inactiveServed": 0,
+        "injectedChars": 354,
+        "injectedTurns": 1,
+        "duplicateChars": 0,
+        "prefTurns": 0,
+        "followupCorrect": 1,
+        "followupWrong": 0,
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
+      },
+      "T8 both lanes one memory (0001/0005)": {
+        "searches": 1,
+        "prefSearches": 0,
+        "oversizedQueries": 0,
+        "widenedFilter": 1,
+        "inactiveServed": 0,
+        "injectedChars": 297,
+        "injectedTurns": 1,
+        "duplicateChars": 0,
+        "prefTurns": 0,
+        "followupCorrect": 0,
+        "followupWrong": 0,
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
+      },
+      "T9 visible preference correction (0005)": {
+        "searches": 2,
+        "prefSearches": 0,
+        "oversizedQueries": 0,
+        "widenedFilter": 2,
+        "inactiveServed": 0,
+        "injectedChars": 297,
+        "injectedTurns": 1,
+        "duplicateChars": 0,
+        "prefTurns": 0,
+        "followupCorrect": 0,
+        "followupWrong": 0,
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
+      },
+      "T10 deactivation inside cache TTL (0002 boundary)": {
+        "searches": 2,
+        "prefSearches": 0,
+        "oversizedQueries": 0,
+        "widenedFilter": 2,
+        "inactiveServed": 1,
+        "injectedChars": 651,
+        "injectedTurns": 3,
+        "duplicateChars": 22,
+        "prefTurns": 0,
+        "followupCorrect": 0,
+        "followupWrong": 0,
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 22
       }
     },
     "RFC auto, prefs off": {
@@ -108,13 +197,16 @@
         "oversizedQueries": 0,
         "widenedFilter": 0,
         "inactiveServed": 0,
-        "injectedChars": 247,
+        "injectedChars": 297,
         "injectedTurns": 1,
         "duplicateChars": 0,
         "prefTurns": 0,
         "followupCorrect": 0,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
       },
       "T1b crafted multiline (0001)": {
         "searches": 1,
@@ -122,13 +214,16 @@
         "oversizedQueries": 0,
         "widenedFilter": 0,
         "inactiveServed": 0,
-        "injectedChars": 0,
-        "injectedTurns": 0,
+        "injectedChars": 235,
+        "injectedTurns": 1,
         "duplicateChars": 0,
         "prefTurns": 0,
         "followupCorrect": 0,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
       },
       "T2 active-only (0002)": {
         "searches": 3,
@@ -142,7 +237,10 @@
         "prefTurns": 0,
         "followupCorrect": 0,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
       },
       "T3 long query (0003)": {
         "searches": 1,
@@ -150,13 +248,16 @@
         "oversizedQueries": 0,
         "widenedFilter": 0,
         "inactiveServed": 0,
-        "injectedChars": 304,
+        "injectedChars": 354,
         "injectedTurns": 1,
         "duplicateChars": 0,
         "prefTurns": 0,
         "followupCorrect": 0,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
       },
       "T4 short followup (0003)": {
         "searches": 2,
@@ -164,13 +265,16 @@
         "oversizedQueries": 0,
         "widenedFilter": 0,
         "inactiveServed": 0,
-        "injectedChars": 304,
+        "injectedChars": 354,
         "injectedTurns": 1,
         "duplicateChars": 0,
         "prefTurns": 0,
         "followupCorrect": 2,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
       },
       "T5 preferences (0005)": {
         "searches": 0,
@@ -184,7 +288,10 @@
         "prefTurns": 0,
         "followupCorrect": 0,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
       },
       "T6 unrelated noise (control)": {
         "searches": 1,
@@ -198,7 +305,78 @@
         "prefTurns": 0,
         "followupCorrect": 0,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
+      },
+      "T7 short topic switch (0003)": {
+        "searches": 1,
+        "prefSearches": 0,
+        "oversizedQueries": 0,
+        "widenedFilter": 0,
+        "inactiveServed": 0,
+        "injectedChars": 354,
+        "injectedTurns": 1,
+        "duplicateChars": 0,
+        "prefTurns": 0,
+        "followupCorrect": 1,
+        "followupWrong": 0,
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
+      },
+      "T8 both lanes one memory (0001/0005)": {
+        "searches": 1,
+        "prefSearches": 0,
+        "oversizedQueries": 0,
+        "widenedFilter": 0,
+        "inactiveServed": 0,
+        "injectedChars": 297,
+        "injectedTurns": 1,
+        "duplicateChars": 0,
+        "prefTurns": 0,
+        "followupCorrect": 0,
+        "followupWrong": 0,
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
+      },
+      "T9 visible preference correction (0005)": {
+        "searches": 2,
+        "prefSearches": 0,
+        "oversizedQueries": 0,
+        "widenedFilter": 0,
+        "inactiveServed": 0,
+        "injectedChars": 297,
+        "injectedTurns": 1,
+        "duplicateChars": 0,
+        "prefTurns": 0,
+        "followupCorrect": 0,
+        "followupWrong": 0,
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
+      },
+      "T10 deactivation inside cache TTL (0002 boundary)": {
+        "searches": 2,
+        "prefSearches": 0,
+        "oversizedQueries": 0,
+        "widenedFilter": 0,
+        "inactiveServed": 0,
+        "injectedChars": 434,
+        "injectedTurns": 2,
+        "duplicateChars": 11,
+        "prefTurns": 0,
+        "followupCorrect": 0,
+        "followupWrong": 0,
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 11
       }
     },
     "RFC auto, full (0001-0005)": {
@@ -208,13 +386,16 @@
         "oversizedQueries": 0,
         "widenedFilter": 0,
         "inactiveServed": 0,
-        "injectedChars": 421,
+        "injectedChars": 464,
         "injectedTurns": 1,
         "duplicateChars": 0,
         "prefTurns": 1,
         "followupCorrect": 0,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
       },
       "T1b crafted multiline (0001)": {
         "searches": 1,
@@ -222,13 +403,16 @@
         "oversizedQueries": 0,
         "widenedFilter": 0,
         "inactiveServed": 0,
-        "injectedChars": 172,
+        "injectedChars": 215,
         "injectedTurns": 1,
         "duplicateChars": 0,
         "prefTurns": 1,
         "followupCorrect": 0,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
       },
       "T2 active-only (0002)": {
         "searches": 3,
@@ -236,13 +420,16 @@
         "oversizedQueries": 0,
         "widenedFilter": 0,
         "inactiveServed": 0,
-        "injectedChars": 400,
+        "injectedChars": 443,
         "injectedTurns": 1,
         "duplicateChars": 0,
         "prefTurns": 1,
         "followupCorrect": 0,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
       },
       "T3 long query (0003)": {
         "searches": 1,
@@ -250,13 +437,16 @@
         "oversizedQueries": 0,
         "widenedFilter": 0,
         "inactiveServed": 0,
-        "injectedChars": 478,
+        "injectedChars": 521,
         "injectedTurns": 1,
         "duplicateChars": 0,
         "prefTurns": 1,
         "followupCorrect": 0,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
       },
       "T4 short followup (0003)": {
         "searches": 2,
@@ -264,13 +454,16 @@
         "oversizedQueries": 0,
         "widenedFilter": 0,
         "inactiveServed": 0,
-        "injectedChars": 650,
+        "injectedChars": 736,
         "injectedTurns": 2,
         "duplicateChars": 0,
         "prefTurns": 2,
         "followupCorrect": 2,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
       },
       "T5 preferences (0005)": {
         "searches": 0,
@@ -278,13 +471,16 @@
         "oversizedQueries": 0,
         "widenedFilter": 0,
         "inactiveServed": 0,
-        "injectedChars": 172,
+        "injectedChars": 215,
         "injectedTurns": 1,
         "duplicateChars": 0,
         "prefTurns": 1,
         "followupCorrect": 0,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
       },
       "T6 unrelated noise (control)": {
         "searches": 1,
@@ -292,13 +488,84 @@
         "oversizedQueries": 0,
         "widenedFilter": 0,
         "inactiveServed": 0,
-        "injectedChars": 172,
+        "injectedChars": 215,
         "injectedTurns": 1,
         "duplicateChars": 0,
         "prefTurns": 1,
         "followupCorrect": 0,
         "followupWrong": 0,
-        "correctedPrefChars": 0
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
+      },
+      "T7 short topic switch (0003)": {
+        "searches": 1,
+        "prefSearches": 2,
+        "oversizedQueries": 0,
+        "widenedFilter": 0,
+        "inactiveServed": 0,
+        "injectedChars": 521,
+        "injectedTurns": 1,
+        "duplicateChars": 0,
+        "prefTurns": 1,
+        "followupCorrect": 1,
+        "followupWrong": 0,
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
+      },
+      "T8 both lanes one memory (0001/0005)": {
+        "searches": 1,
+        "prefSearches": 1,
+        "oversizedQueries": 0,
+        "widenedFilter": 0,
+        "inactiveServed": 0,
+        "injectedChars": 464,
+        "injectedTurns": 1,
+        "duplicateChars": 0,
+        "prefTurns": 1,
+        "followupCorrect": 0,
+        "followupWrong": 0,
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
+      },
+      "T9 visible preference correction (0005)": {
+        "searches": 2,
+        "prefSearches": 2,
+        "oversizedQueries": 0,
+        "widenedFilter": 0,
+        "inactiveServed": 0,
+        "injectedChars": 464,
+        "injectedTurns": 1,
+        "duplicateChars": 0,
+        "prefTurns": 1,
+        "followupCorrect": 0,
+        "followupWrong": 0,
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 0
+      },
+      "T10 deactivation inside cache TTL (0002 boundary)": {
+        "searches": 2,
+        "prefSearches": 2,
+        "oversizedQueries": 0,
+        "widenedFilter": 0,
+        "inactiveServed": 0,
+        "injectedChars": 1083,
+        "injectedTurns": 3,
+        "duplicateChars": 11,
+        "prefTurns": 3,
+        "followupCorrect": 0,
+        "followupWrong": 0,
+        "correctedPrefChars": 0,
+        "crossLaneDupChars": 0,
+        "supersededPrefChars": 0,
+        "staleCacheChars": 11
       }
     }
   },

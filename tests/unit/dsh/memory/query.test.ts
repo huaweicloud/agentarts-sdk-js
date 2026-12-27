@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   composeQuery,
+  isExplicitFollowUp,
   MAX_QUERY_CHARS,
   truncateByCodePoints,
 } from '../../../../packages/dsh-agentarts-memory/src/memory/query.js';
@@ -34,6 +35,31 @@ test('composeQuery drops credential-like and blob lines entirely', () => {
   // Nothing safe remains: the caller must skip the search, not widen it.
   assert.equal(composeQuery('password=hunter2'), '');
   assert.equal(composeQuery('   \n\t\n'), '');
+});
+
+test('composeQuery redacts precisely: assignments, headers and key blocks (S5)', () => {
+  // Ordinary task text that merely mentions the keywords must survive.
+  assert.equal(composeQuery('优化 token 消耗并测量'), '优化 token 消耗并测量');
+  assert.equal(composeQuery('请检查 auth 模块报错'), '请检查 auth 模块报错');
+  assert.equal(
+    composeQuery('帮我看看 authorization 逻辑哪里有坑'),
+    '帮我看看 authorization 逻辑哪里有坑',
+  );
+  assert.equal(
+    composeQuery('加上 token 刷新和 credential 轮换'),
+    '加上 token 刷新和 credential 轮换',
+  );
+  // Actual credential shapes never become a query.
+  assert.equal(composeQuery('token=eyJhbGciOi.abc.def'), '');
+  assert.equal(composeQuery('Authorization: Bearer eyJhbGciOiJIUzI1NiJ9'), '');
+  assert.equal(composeQuery('-----BEGIN RSA PRIVATE KEY-----'), '');
+  assert.equal(composeQuery('-----BEGIN OPENSSH PRIVATE KEY-----'), '');
+  assert.equal(composeQuery('密码: hunter2'), '');
+  // The mixed case: safe task lines survive next to a dropped secret line.
+  assert.equal(
+    composeQuery('排查登录失败\nSECRET=eyJhbGciOi\n看服务端日志'),
+    '排查登录失败\n看服务端日志',
+  );
 });
 
 test('composeQuery keeps goal, tail constraints, paths and error codes from long logs', () => {
@@ -83,4 +109,58 @@ test('a long clean input is reduced to head, tail and signal lines', () => {
   assert.match(composed, /EACCES/);
   assert.match(composed, /汇报改动文件列表/);
   assert.doesNotMatch(composed, /普通描述第10行/);
+});
+
+test('only explicit follow-up cues count as follow-ups (S4)', () => {
+  for (const cue of [
+    '继续',
+    '请继续',
+    '继续吧',
+    '接着做',
+    '再来一次',
+    '再试试',
+    '还是不行',
+    '不行',
+    '不对',
+    '还是报错',
+    '没效果',
+    'Still not working',
+    'try again',
+    'CONTINUE',
+  ]) {
+    assert.equal(isExplicitFollowUp(cue), true, cue);
+  }
+  // Short new tasks with their own object never inherit the previous query.
+  for (const task of [
+    '改个标题',
+    '修一下',
+    '写个新脚本',
+    '打开 README',
+    '帮我看看构建',
+    '继续修复登录页面的鉴权逻辑并补充单测',
+    '优化 token 消耗',
+  ]) {
+    assert.equal(isExplicitFollowUp(task), false, task);
+  }
+});
+
+test('short private-key fragments and assigned credentials never become queries', () => {
+  assert.equal(
+    composeQuery(
+      '定位证书问题\n-----BEGIN PRIVATE KEY-----\nshortdummyexample\n-----END PRIVATE KEY-----\n定位权限问题',
+    ),
+    '定位证书问题\n定位权限问题',
+  );
+  assert.equal(composeQuery('-----BEGIN RSA PRIVATE KEY-----\nshortdummyexample'), '');
+  assert.equal(
+    composeQuery('检查 auth 模块\nAPP_TOKEN=fake\n"api_key": "dummy"'),
+    '检查 auth 模块',
+  );
+});
+
+test('a long sequence of diagnostic lines leaves room for the final user constraint', () => {
+  const logs = Array.from({ length: 150 }, (_, i) => 'Error in /src/modules/' + i).join('\n');
+  const query = composeQuery('检查构建\n' + logs + '\n仅修改插件配置');
+  assert.ok(query.length <= MAX_QUERY_CHARS && query.isWellFormed());
+  assert.match(query, /仅修改插件配置$/);
 });

@@ -5,6 +5,7 @@ import {
   Config,
   type DshConfig,
 } from '../../../../packages/dsh-agentarts-memory/src/index.js';
+import { AgentArtsMemoryClient } from '../../../../packages/dsh-agentarts-memory/src/shared/agentarts-memory-client.js';
 import type { SessionJournal } from '../../../../packages/dsh-agentarts-memory/src/persistence/journal.js';
 import type { ToolDefinition } from '../../../../packages/dsh-agentarts-memory/src/types.js';
 import { makeSession } from './session.js';
@@ -869,4 +870,353 @@ test('the search tool rejects blank queries and caps long ones by code point (RF
   const [request] = stub.requests;
   assert.equal(request!.body.query.length, 2000);
   assert.ok(request!.body.query.isWellFormed());
+});
+
+test('a short new task never inherits the previous query (S4)', async (t) => {
+  const stub = await startStub();
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx();
+  await apply(
+    ctx,
+    configured(stub.url, {
+      recall: { mode: 'auto', minQueryChars: 8, preferenceTokenBudget: 0 },
+    }),
+  );
+  const hook = log.listeners[0].handler;
+  const { session, append } = makeSession();
+  const agent = { session };
+  append('user/message', {
+    id: 'u0',
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: '修复 SDK 的构建问题，从测试命令开始排查' }],
+  });
+
+  // "改个标题" is short but describes its own object: no history re-query.
+  const decision = await hook({ step: 1, agent }, async () => ({
+    kind: 'enter',
+    messages: [userMessage('改个标题')],
+  }));
+  assert.equal(stub.requests.length, 0);
+  assert.equal(decision.messages.length, 1);
+
+  // An input that cleans to nothing (all credentials) never falls back.
+  const cleaned = await hook({ step: 1, agent }, async () => ({
+    kind: 'enter',
+    messages: [userMessage('password=hunter2')],
+  }));
+  assert.equal(stub.requests.length, 0);
+  assert.equal(cleaned.messages.length, 1);
+
+  // Runtime-only messages carry no user text: nothing to inherit from.
+  const runtime = await hook({ step: 1, agent }, async () => ({
+    kind: 'enter',
+    messages: [{ ...userMessage('internal note'), source: { kind: 'runtime-context' } }],
+  }));
+  assert.equal(stub.requests.length, 0);
+  assert.equal(runtime.messages.length, 1);
+});
+
+test('a removed historical message is not re-sent as a follow-up query (S4)', async (t) => {
+  const stub = await startStub();
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx();
+  await apply(
+    ctx,
+    configured(stub.url, {
+      recall: { mode: 'auto', minQueryChars: 8, preferenceTokenBudget: 0 },
+    }),
+  );
+  const hook = log.listeners[0].handler;
+  const { session, append } = makeSession();
+  const agent = { session };
+  append('user/message', {
+    id: 'u0',
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: '修复 SDK 的构建问题，从测试命令开始排查' }],
+  });
+  // The task's projection is gone (replaced or removed): the follow-up must
+  // degrade to no query instead of re-sending removed text.
+  session.deriveEventMessage = () => null;
+  const decision = await hook({ step: 1, agent }, async () => ({
+    kind: 'enter',
+    messages: [userMessage('还是不行')],
+  }));
+  assert.equal(stub.requests.length, 0);
+  assert.equal(decision.messages.length, 1);
+});
+
+test('one shared deadline bounds the history look-back (S10)', async (t) => {
+  const stub = await startStub();
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx();
+  await apply(
+    ctx,
+    configured(stub.url, {
+      recall: { mode: 'auto', timeoutMs: 100, minQueryChars: 8, preferenceTokenBudget: 0 },
+    }),
+  );
+  const hook = log.listeners[0].handler;
+  const events: unknown[] = [];
+  const surface = { nodes: [] as number[], contentGeneration: 0, replaceGeneration: 0 };
+  const session = {
+    id: 'session',
+    get seq() {
+      return events.length;
+    },
+    surface,
+    // The history read never settles: the shared deadline must cut it short.
+    readEvents: () => new Promise(() => {}),
+    deriveEventMessage: () => null,
+  };
+  surface.nodes.push(0);
+  events.push({});
+  const started = Date.now();
+  const decision = await hook({ step: 1, agent: { session } }, async () => ({
+    kind: 'enter',
+    messages: [userMessage('还是不行')],
+  }));
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 5000, `handler blocked ${elapsed}ms; the deadline did not cut in`);
+  assert.equal(decision.messages.length, 1);
+  assert.equal(stub.requests.length, 0);
+});
+
+test('a binding revoked while the search is in flight skips injection entirely (S1)', async (t) => {
+  let bound: { actorId: string } | undefined = { actorId: 'P' };
+  const stub = await startStub({
+    responseFor() {
+      bound = undefined;
+    },
+  });
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx({ memoryIdentity: { resolve: async () => bound } });
+  await apply(
+    ctx,
+    Config({
+      endpoint: stub.url,
+      apiKey: 'stub-key',
+      spaceId: 'space-1',
+      identity: { mode: 'provider' },
+      memory: { recall: { mode: 'auto', minQueryChars: 1, preferenceTokenBudget: 0 } },
+    }) as DshConfig,
+  );
+  const hook = log.listeners[0].handler;
+  const decision = { kind: 'enter', messages: [userMessage('sufficient query length')] };
+  const pending = hook({ step: 1, agent: { session: { id: 's1' } } }, async () => decision);
+  assert.deepEqual(await pending, decision, 'results of the revoked lane must not be injected');
+  assert.equal(stub.requests.length, 1);
+});
+
+test('a binding changed while the tool search is in flight conflicts (S1)', async (t) => {
+  let bound: { actorId: string } | undefined = { actorId: 'P' };
+  const stub = await startStub({
+    responseFor() {
+      bound = { actorId: 'Q' };
+    },
+  });
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx({ memoryIdentity: { resolve: async () => bound } });
+  await apply(
+    ctx,
+    Config({
+      endpoint: stub.url,
+      apiKey: 'stub-key',
+      spaceId: 'space-1',
+      identity: { mode: 'provider' },
+      memory: { recall: { mode: 'off' } },
+    }) as DshConfig,
+  );
+  const search = log.tools[0];
+  const agent = { session: { id: 's1' } };
+  const pending = search.execute({ query: 'q' }, { agent });
+  await assert.rejects(pending, { name: 'MemoryError', code: 'conflict' });
+  assert.equal(stub.requests.length, 1);
+});
+
+test('pre-step cancellation during HTTP lookup returns the original decision', async (t) => {
+  const controller = new AbortController();
+  const stub = await startStub({
+    responseFor() {
+      controller.abort();
+    },
+  });
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx();
+  await apply(
+    ctx,
+    configured(stub.url, { recall: { mode: 'auto', minQueryChars: 1, preferenceTokenBudget: 0 } }),
+  );
+  const decision = { kind: 'enter', messages: [userMessage('检查插件构建')] };
+  const result = await log.listeners[0].handler(
+    { step: 1, agent: { session: { id: 's1' } }, signal: controller.signal },
+    async () => decision,
+  );
+  assert.equal(stub.requests.length, 1);
+  assert.equal(result, decision);
+});
+
+test('a visible preference correction suppresses the superseded value (S7)', async (t) => {
+  const stub = await startStub({
+    responseFor(_url, body) {
+      if (body?.strategy_type === 'user_preference')
+        return {
+          records: [
+            {
+              record: {
+                id: 'p-new',
+                content: '默认使用中文回复',
+                strategy_type: 'user_preference',
+                updated_at: '2026-12-26T00:00:00.000000002Z',
+              },
+              score: 0,
+            },
+            {
+              record: {
+                id: 'p-old',
+                content: '默认使用英文回复',
+                strategy_type: 'user_preference',
+                updated_at: '2026-12-26T00:00:00.000000001Z',
+              },
+              score: 0,
+            },
+          ],
+        };
+      return {
+        records: [
+          {
+            record: {
+              id: 'p-old',
+              content: '默认使用英文回复',
+              strategy_type: 'user_preference',
+              updated_at: '2026-12-26T00:00:00.000000001Z',
+            },
+            score: 0.98,
+          },
+        ],
+      };
+    },
+  });
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx();
+  await apply(
+    ctx,
+    configured(stub.url, {
+      recall: { mode: 'auto', minQueryChars: 8, preferenceTokenBudget: 150, cacheMs: 0 },
+    }),
+  );
+  const hook = log.listeners[0].handler;
+  const { session, append } = makeSession();
+  const agent = { session };
+  const next = async () => ({ kind: 'enter', messages: [userMessage('帮我构建这个插件')] });
+
+  // Turn 1: the conflict resolves on the complete set — newer 中文 wins.
+  const first = await hook({ step: 1, agent }, next);
+  const injected = first.messages[0];
+  assert.match(injected.content[0].text, /默认使用中文回复/);
+  assert.doesNotMatch(injected.content[0].text, /默认使用英文回复/);
+  append('user/message', injected);
+
+  assert.ok(stub.requests.some((r) => r.body.query));
+  // Turn 2 (cache bypassed): 中文 is already visible and dropped by the
+  // visible-dedup — but 英文 was resolved away on the complete candidate set
+  // *before* that, so it must not come back to fill the gap.
+  const second = await hook({ step: 1, agent }, next);
+  assert.equal(second.messages.length, 1, 'the superseded preference stays suppressed');
+});
+
+test('a memory hit by both lanes is injected exactly once (S6)', async (t) => {
+  const shared = {
+    id: 'shared-1',
+    content: '构建前先阅读 CONTRIBUTING 文档',
+    strategy_type: 'user_preference',
+  };
+  const stub = await startStub({
+    responseFor(_url, body) {
+      if (body?.strategy_type === 'user_preference')
+        return { records: [{ record: shared, score: 0 }] };
+      return {
+        records: [
+          { record: shared, score: 0.9 },
+          {
+            record: { id: 'task-1', content: '测试命令是 pnpm vitest', strategy_type: 'semantic' },
+            score: 0.88,
+          },
+        ],
+      };
+    },
+  });
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx();
+  await apply(
+    ctx,
+    configured(stub.url, {
+      recall: { mode: 'auto', minQueryChars: 1, preferenceTokenBudget: 150, cacheMs: 0 },
+    }),
+  );
+  const hook = log.listeners[0].handler;
+  const decision = await hook({ step: 1, agent: {} }, async () => ({
+    kind: 'enter',
+    messages: [userMessage('怎么构建这个项目')],
+  }));
+  const text = decision.messages[0].content[0].text;
+  // Present once (in the preference section, without a score prefix) — not
+  // again in the task section.
+  assert.equal(text.split('构建前先阅读 CONTRIBUTING 文档').length - 1, 1);
+  assert.doesNotMatch(text, /\[0\.90\] \(user_preference\) 构建前先阅读/);
+  assert.match(text, /测试命令是 pnpm vitest/);
+});
+
+test('a stalled task search preserves a timely preference under the same deadline', async (t) => {
+  const search = vi
+    .spyOn(AgentArtsMemoryClient.prototype, 'searchMemories')
+    .mockImplementation(async (body) => {
+      if (body.strategy_type === 'user_preference')
+        return { records: [{ record: RECORD, score: 0 }] };
+      // Deliberately ignore cancellation. The pre-step hook must still return.
+      return new Promise(() => {});
+    });
+  t.onTestFinished(() => {
+    search.mockRestore();
+  });
+  const { ctx, log } = makeCtx();
+  await apply(
+    ctx,
+    configured('http://127.0.0.1:1', {
+      recall: { mode: 'auto', timeoutMs: 200, minQueryChars: 1, preferenceTokenBudget: 150 },
+    }),
+  );
+  const result = await log.listeners[0].handler(
+    { step: 1, agent: { session: { id: 's1' } } },
+    async () => ({ kind: 'enter', messages: [userMessage('检查构建')] }),
+  );
+  assert.equal(search.mock.calls.length, 2);
+  assert.ok(search.mock.calls.every(([, signal]) => signal?.aborted));
+  assert.match(result.messages[0].content[0].text, /TypeScript/);
+});
+
+test('a stalled initial identity lookup cannot block the step', async (t) => {
+  const stub = await startStub();
+  t.onTestFinished(stub.close);
+  const resolve = vi.fn(() => new Promise(() => {}));
+  const { ctx, log } = makeCtx({ memoryIdentity: { resolve } });
+  await apply(
+    ctx,
+    Config({
+      endpoint: stub.url,
+      apiKey: 'stub-key',
+      spaceId: 'space-1',
+      identity: { mode: 'provider' },
+      memory: { recall: { mode: 'auto', timeoutMs: 100, minQueryChars: 1 } },
+    }) as DshConfig,
+  );
+  const decision = { kind: 'enter', messages: [userMessage('检查构建')] };
+  const result = await log.listeners[0].handler(
+    { step: 1, agent: { session: { id: 's1' } } },
+    async () => decision,
+  );
+  assert.equal(result, decision);
+  assert.equal(resolve.mock.calls.length, 1);
+  assert.equal(stub.requests.length, 0);
 });

@@ -16,6 +16,7 @@ import {
   MemoryToolOrigin,
   type OriginVerdict,
 } from '../../../../packages/dsh-agentarts-memory/src/memory/tool-origin.js';
+import { SessionIdentities } from '../../../../packages/dsh-agentarts-memory/src/shared/identity.js';
 
 // RFC 0004: the plugin's own memory tools persist their calls and results
 // like every other event, but always as skip_extract=true, and without an
@@ -48,11 +49,12 @@ const toolCall = (
   name: string,
   callId = 'c' + seq,
   args = '{"query":"x"}',
+  at: [number, number] = [1, 1],
 ): Payload => ({
   type: 'tool/call',
   seq,
   time: 1000 + seq,
-  data: { callId, name, arguments: args },
+  data: { callId, name, arguments: args, turn: at[0], step: at[1] },
 });
 
 const toolResult = (
@@ -60,12 +62,15 @@ const toolResult = (
   callId = 'c' + (seq - 1),
   text = '- [0.91] (semantic) a fact',
   meta?: Record<string, unknown>,
+  at: [number, number] = [1, 1],
 ): Payload => ({
   type: 'tool/result',
   seq,
   time: 1000 + seq,
   surfaceOp: 'append',
   data: {
+    turn: at[0],
+    step: at[1],
     ...(meta ? { meta } : {}),
     message: {
       id: 'r' + seq,
@@ -82,6 +87,8 @@ interface StoreLine {
   calls: Array<{ prev_seq: number; messages: Array<Record<string, unknown>> }>;
   readHooks: Array<() => Promise<void>>;
   hooks: Array<() => Promise<void>>;
+  /** Completed committed-range reads (origin lookups), for sharing assertions. */
+  reads: number;
 }
 
 function memoryStore({ header: stored }: { header?: Record<string, unknown> } = {}): MemoryStore & {
@@ -90,7 +97,7 @@ function memoryStore({ header: stored }: { header?: Record<string, unknown> } = 
   const lines = new Map<string, StoreLine>();
   const line = (sessionId: string): StoreLine => {
     if (!lines.has(sessionId))
-      lines.set(sessionId, { rows: [], calls: [], readHooks: [], hooks: [] });
+      lines.set(sessionId, { rows: [], calls: [], readHooks: [], hooks: [], reads: 0 });
     return lines.get(sessionId)!;
   };
   return {
@@ -116,8 +123,13 @@ function memoryStore({ header: stored }: { header?: Record<string, unknown> } = 
       { offset = 0, limit = 100 }: { offset?: number; limit?: number } = {},
     ) {
       await line(sessionId).readHooks.shift()?.();
-      const { rows } = line(sessionId);
-      return { total: rows.length, offset, items: rows.slice(offset, offset + limit) };
+      const current = line(sessionId);
+      current.reads += 1;
+      return {
+        total: current.rows.length,
+        offset,
+        items: current.rows.slice(offset, offset + limit),
+      };
     },
     async appendMessages(
       sessionId: string,
@@ -297,6 +309,224 @@ test('closing the writer releases the session association table', () => {
   origin.releaseSession('s');
   assert.equal(
     origin.classify('s', record('tool/result', { message: { toolCallId: 'c1' } })),
+    'unknown',
+  );
+});
+
+test('a reused callId resolves to the most recent unfinished call after a restart (S9)', async (t) => {
+  const store = memoryStore({ header });
+  // Phase one: shell call c1 with its result, then the id is reused by a
+  // memory-tool call that has not finished.
+  const first = originJournal(store);
+  const ctx1 = await mount(t, store, first);
+  const handle1 = await ctx1.sessionPersistence.create(header);
+  ctx1.emit('session/event', { id }, toolCall(0, 'shell', 'c1', '{}', [1, 1]));
+  ctx1.emit('session/event', { id }, toolResult(1, 'c1', 'shell output', undefined, [1, 1]));
+  ctx1.emit(
+    'session/event',
+    { id },
+    toolCall(2, 'huawei_memory_search', 'c1', '{"query":"q"}', [1, 2]),
+  );
+  await handle1.flush();
+  await handle1.close();
+
+  // Phase two: the fresh process has no association — the bounded lookup must
+  // match by turn/step and order: the finished shell call no longer counts.
+  const journal = originJournal(store);
+  const ctx = await mount(t, store, journal);
+  const handle = await ctx.sessionPersistence.open(id, 'write');
+  ctx.emit('session/event', { id }, toolResult(3, 'c1', 'search result', undefined, [1, 2]));
+  await handle.flush();
+  assert.deepEqual(flags(store.line(id)), [false, false, true, true]);
+  assert.equal(store.line(id).reads > 0, true, 'the restart path consulted the committed tail');
+  await handle.close();
+});
+
+test('an ambiguous reused callId stays unknown and learns nothing (S9)', async (t) => {
+  const store = memoryStore({ header });
+  const first = originJournal(store);
+  const ctx1 = await mount(t, store, first);
+  const handle1 = await ctx1.sessionPersistence.create(header);
+  ctx1.emit('session/event', { id }, toolCall(0, 'shell', 'c1', '{}', [1, 1]));
+  ctx1.emit(
+    'session/event',
+    { id },
+    toolCall(1, 'huawei_memory_save', 'c1', '{"content":"x"}', [1, 2]),
+  );
+  await handle1.flush();
+  await handle1.close();
+
+  const journal = originJournal(store);
+  const ctx = await mount(t, store, journal);
+  const handle = await ctx.sessionPersistence.open(id, 'write');
+  ctx.emit('session/event', { id }, toolResult(2, 'c1', 'ambiguous result', undefined, [1, 3]));
+  await handle.flush();
+  // Two unfinished calls disagree on their tool: uncertain → row kept,
+  // extraction skipped, and the association table stays empty (a later result
+  // for c1 must still be unknown, not resolved by a wrong learned verdict).
+  assert.deepEqual(flags(store.line(id)), [false, true, true]);
+  assert.equal(
+    journal.toolOrigin!.classify(id, {
+      type: 'tool/result',
+      payload: { type: 'tool/result', data: { message: { toolCallId: 'c1' } } },
+    }),
+    'unknown',
+  );
+  await handle.close();
+});
+
+test('a result whose every same-id call already finished stays unknown (S9)', async (t) => {
+  const store = memoryStore({ header });
+  const first = originJournal(store);
+  const ctx1 = await mount(t, store, first);
+  const handle1 = await ctx1.sessionPersistence.create(header);
+  ctx1.emit('session/event', { id }, toolCall(0, 'huawei_memory_search', 'c1', '{}', [1, 1]));
+  ctx1.emit('session/event', { id }, toolResult(1, 'c1', 'first result', undefined, [1, 1]));
+  await handle1.flush();
+  await handle1.close();
+
+  const journal = originJournal(store);
+  const ctx = await mount(t, store, journal);
+  const handle = await ctx.sessionPersistence.open(id, 'write');
+  // No metadata on the second result: it could belong to a call outside the
+  // window, so the lookup must not pretend the finished call owns it.
+  ctx.emit('session/event', { id }, toolResult(2, 'c1', 'second result', undefined, [1, 2]));
+  await handle.flush();
+  assert.deepEqual(flags(store.line(id)), [true, true, true]);
+  await handle.close();
+});
+
+test('queue capacity is reserved at reception, not after the origin lookup (S3)', async (t) => {
+  const store = memoryStore({ header });
+  const ctx = await mount(t, store, originJournal(store));
+  const handle = await ctx.sessionPersistence.create(header);
+  // The committed-range read hangs until released: the origin lookup stays
+  // pending for as long as the test needs it to.
+  let releaseRead!: () => void;
+  store.line(id).readHooks.push(
+    () =>
+      new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      }),
+  );
+  ctx.emit('session/event', { id }, toolResult(0, 'call-ghost', 'unknown origin'));
+  // A backlog beyond the queue's limits must be refused at reception — under
+  // the old serialized chain this append would have waited behind the lookup
+  // instead of observing the capacity limits.
+  const backlog = Array.from({ length: 2048 }, (_, seq) =>
+    userMessage(seq + 1, 'backlog'),
+  ) as never[];
+  await assert.rejects(handle.append(backlog), /append queue limit exceeded/);
+  releaseRead();
+  // The latched overflow is the queue's terminal answer for later writers.
+  await assert.rejects(handle.close(), /append queue limit exceeded/);
+});
+
+test('one batch shares a single bounded origin lookup (S3)', async (t) => {
+  const store = memoryStore({ header });
+  const ctx = await mount(t, store, originJournal(store));
+  const handle = await ctx.sessionPersistence.create(header);
+  const before = store.line(id).reads;
+  await handle.append([
+    { ...toolResult(0, 'call-a', 'first unknown') } as never,
+    { ...toolResult(1, 'call-b', 'second unknown') } as never,
+  ]);
+  await handle.flush();
+  // Both unknown callIds resolved through one committed-tail scan.
+  assert.equal(store.line(id).reads, before + 1);
+  assert.deepEqual(flags(store.line(id)), [true, true]);
+  await handle.close();
+});
+
+test('an unselected result type never triggers a remote origin lookup (S3)', async (t) => {
+  const store = memoryStore({ header });
+  const journal = new SessionJournal(store, createDshCodec(), {
+    extractEnabled: true,
+    extractTypes: ['user/message'],
+    appendDebounceMs: 0,
+    toolOrigin: new MemoryToolOrigin(['huawei_memory_search', 'huawei_memory_save']),
+  });
+  const ctx = await mount(t, store, journal);
+  const handle = await ctx.sessionPersistence.create(header);
+  const before = store.line(id).reads;
+  ctx.emit('session/event', { id }, toolResult(0, 'call-ghost', 'unknown origin'));
+  await handle.flush();
+  assert.equal(store.line(id).reads, before, 'no committed-range read was needed');
+  assert.deepEqual(flags(store.line(id)), [true]);
+  await handle.close();
+});
+
+test('the identity snapshot latches at event reception, not at flush time (S2)', async (t) => {
+  const store = memoryStore({ header });
+  let bound: { actorId: string } | undefined = { actorId: 'P' };
+  const identities = new SessionIdentities({
+    mode: 'provider',
+    actorId: 'unused',
+    assistantId: 'dsh',
+    provider: { resolve: async () => bound },
+  });
+  const journal = new SessionJournal(store, createDshCodec(), {
+    extractEnabled: true,
+    appendDebounceMs: 0,
+    toolOrigin: new MemoryToolOrigin(['huawei_memory_search']),
+    identity: identities,
+  });
+  const ctx = await mount(t, store, journal);
+  const handle = await ctx.sessionPersistence.create(header);
+  // The origin lookup of the ghost result blocks the line until released.
+  let releaseRead!: () => void;
+  store.line(id).readHooks.push(
+    () =>
+      new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      }),
+  );
+  ctx.emit('session/event', { id }, toolResult(0, 'call-ghost', 'unknown origin'));
+  // A dialogue row arrives while the binding is revoked: its extraction
+  // verdict is snapshotted at reception and must not flip back when the
+  // binding returns before the flush.
+  bound = undefined;
+  ctx.emit('session/event', { id }, userMessage(1, 'written while unbound'));
+  bound = { actorId: 'P' };
+  releaseRead();
+  await handle.flush();
+  assert.deepEqual(flags(store.line(id)), [true, true]);
+  await handle.close();
+});
+
+test('concurrent live results share a scan and cannot reuse a consumed origin', async (t) => {
+  const store = memoryStore({ header });
+  const first = await mount(t, store, originJournal(store));
+  const writer = await first.sessionPersistence.create(header);
+  first.emit('session/event', { id }, toolCall(0, 'shell', 'c1'));
+  first.emit('session/event', { id }, toolCall(1, 'shell', 'c2'));
+  await writer.flush();
+  await writer.close();
+
+  const ctx = await mount(t, store, originJournal(store));
+  const handle = await ctx.sessionPersistence.open(id, 'write');
+  const before = store.line(id).reads;
+  ctx.emit('session/event', { id }, toolResult(2, 'c1', 'mismatched turn', undefined, [2, 1]));
+  ctx.emit('session/event', { id }, toolResult(3, 'c2', 'matching shell'));
+  ctx.emit('session/event', { id }, toolResult(4, 'c2', 'reused id'));
+  await handle.flush();
+  assert.equal(store.line(id).reads - before, 2);
+  assert.deepEqual(flags(store.line(id)), [false, false, true, false, true]);
+  await handle.close();
+});
+
+test('a marked result consumes its in-memory association', () => {
+  const origin = new MemoryToolOrigin(['huawei_memory_search']);
+  origin.classify(id, { type: 'tool/call', payload: toolCall(0, 'shell', 'c1') });
+  assert.equal(
+    origin.classify(id, {
+      type: 'tool/result',
+      payload: toolResult(1, 'c1', 'marked', { agentartsMemory: {} }),
+    }),
+    'memory',
+  );
+  assert.equal(
+    origin.classify(id, { type: 'tool/result', payload: toolResult(2, 'c1') }),
     'unknown',
   );
 });

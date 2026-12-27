@@ -282,13 +282,6 @@ class DshSessionHandle implements SessionHandle {
   closed = false;
   retiring?: Promise<void>;
   lastCount: number;
-  /**
-   * The classify-and-enqueue chain of in-flight appends that needed an origin
-   * lookup (RFC 0004): `undefined` when idle — the common path classifies
-   * synchronously and never touches it. Durability and reads wait for the
-   * chain before flushing the queue.
-   */
-  serializing?: Promise<void>;
 
   constructor(
     journal: SessionJournal,
@@ -329,8 +322,9 @@ class DshSessionHandle implements SessionHandle {
     ) {
       throw new RangeError('Invalid read range');
     }
-    // Cancelling a read must not cancel writes already accepted by the queue,
-    // and must first let any in-flight classification finish enqueueing.
+    // Cancelling a read must not cancel writes already accepted by the queue.
+    // Origin verdicts resolve inside the queue, so a plain flush already
+    // covers them.
     await this.#drain();
     options.signal?.throwIfAborted();
     const head = await this.journal.head(this.id, options.signal);
@@ -363,12 +357,12 @@ class DshSessionHandle implements SessionHandle {
   }
 
   /**
-   * Classify one batch's records for extraction (RFC 0004) and group them
-   * into contiguous runs of equal eligibility. Memory-tool calls and results —
-   * identified by exact registered name, plugin marker or call association —
-   * are never extractable; an unverifiable origin keeps the row but skips
-   * extraction. The classification itself is synchronous; only unknown
-   * origins await the journal's bounded committed-range lookup.
+   * Classify one batch's records for extraction (RFC 0004). Memory-tool calls
+   * and results — identified by exact registered name, plugin marker or call
+   * association — are never extractable; an unverifiable origin keeps the row
+   * but skips extraction. The classification itself is synchronous; unknown
+   * origins resolve through one bounded committed-range lookup that the queue
+   * drives and waits for like any pending write.
    */
   #classify(batch: SessionEvent[]): string[] {
     const origin = this.journal.toolOrigin;
@@ -379,44 +373,6 @@ class DshSessionHandle implements SessionHandle {
         payload: event as unknown as { type: string; data?: Record<string, unknown> },
       }),
     );
-  }
-
-  /** Group verdicts into contiguous runs of equal extraction eligibility. */
-  #runsOf(
-    batch: SessionEvent[],
-    verdicts: string[],
-  ): Array<{ start: number; count: number; extractable: boolean }> {
-    const runs: Array<{ start: number; count: number; extractable: boolean }> = [];
-    for (let start = 0; start < verdicts.length;) {
-      let end = start;
-      while (end < verdicts.length && verdicts[end] === verdicts[start]) end++;
-      runs.push({ start, count: end - start, extractable: verdicts[start] === 'foreign' });
-      start = end;
-    }
-    return runs;
-  }
-
-  /** Queue the runs at their own positions; the queue re-merges contiguous ones. */
-  #enqueueRuns(
-    batch: SessionEvent[],
-    runs: Array<{ start: number; count: number; extractable: boolean }>,
-    options: { signal?: AbortSignal },
-    allowExtraction: boolean,
-  ): Promise<void> {
-    const pendings: Promise<void>[] = [];
-    for (const run of runs) {
-      const runEvents = batch.slice(run.start, run.start + run.count);
-      pendings.push(
-        this.writer.append(
-          records(runEvents),
-          runEvents[0]!.seq,
-          undefined,
-          options.signal,
-          allowExtraction && run.extractable,
-        ),
-      );
-    }
-    return pendings.length === 1 ? pendings[0]! : Promise.all(pendings).then(() => {});
   }
 
   async #append(
@@ -438,42 +394,28 @@ class DshSessionHandle implements SessionHandle {
       throw persistenceError(this.id, error);
     }
     if (this.deferredSeed) return this.#appendSeed(batch, options);
-    let pending: Promise<void>;
-    // Fast path: a fully synchronous classification keeps the enqueue inside
-    // the caller's tick, so same-tick events still coalesce into one request.
-    // Only an unknown origin (or a busy chain) takes the serialized slow path,
-    // where a bounded lookup may await before the enqueue.
-    const verdicts = this.#classify(batch);
-    if (this.serializing === undefined && !verdicts.includes('unknown')) {
-      try {
-        pending = this.#enqueueRuns(batch, this.#runsOf(batch, verdicts), options, allowExtraction);
-      } catch (error) {
-        if (live) this.writer.fail(error);
-        throw persistenceError(this.id, error);
-      }
-    } else {
-      const previous = this.serializing;
-      let release!: () => void;
-      this.serializing = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      await previous;
-      try {
-        for (const [index, verdict] of verdicts.entries()) {
-          if (verdict !== 'unknown') continue;
-          const callId = (batch[index]!.data as { message?: { toolCallId?: unknown } })?.message
-            ?.toolCallId;
-          if (typeof callId === 'string') {
-            verdicts[index] = await this.journal.lookupToolCall(this.id, callId);
-          }
-        }
-        pending = this.#enqueueRuns(batch, this.#runsOf(batch, verdicts), options, allowExtraction);
-      } catch (error) {
-        if (live) this.writer.fail(error);
-        throw persistenceError(this.id, error);
-      } finally {
-        release();
-      }
+    let pending: Promise<{ events: unknown[] }>;
+    try {
+      // Everything before the enqueue is synchronous, so the batch reserves
+      // the queue's capacity and snapshots the identity at event reception —
+      // an origin lookup can no longer delay either (and its wait cannot
+      // bypass the 2048-record / 16 MiB backlog limits). Rows the whitelist
+      // never selects need no remote verdict at all.
+      const classified = this.#classify(batch);
+      const verdicts = this.journal.extractFor('tool/result')
+        ? classified
+        : classified.map((verdict) => (verdict === 'unknown' ? 'foreign' : verdict));
+      pending = this.writer.append(
+        records(batch),
+        batch[0].seq,
+        undefined,
+        options.signal,
+        allowExtraction,
+        verdicts,
+      );
+    } catch (error) {
+      if (live) this.writer.fail(error);
+      throw persistenceError(this.id, error);
     }
     try {
       await pending;
@@ -516,9 +458,8 @@ class DshSessionHandle implements SessionHandle {
     }
   }
 
-  /** Drain the classify-and-enqueue chain, then the queue itself. */
+  /** Drain the queue: origin verdicts and identity checks resolve inside it. */
   async #drain(): Promise<void> {
-    await this.serializing;
     await this.writer?.flush();
   }
   waitForDurability(): Promise<void> {
@@ -541,9 +482,8 @@ class DshSessionHandle implements SessionHandle {
   async finalize(failure?: unknown): Promise<void> {
     try {
       try {
-        // Let an in-flight classification finish enqueueing before the close
-        // flush: its events were accepted by this handle.
-        await this.serializing;
+        // Origin verdicts and identity checks resolve inside the queue, so the
+        // close flush already waits for events this handle accepted.
         await this.writer?.close();
       } catch (error) {
         failure ??= error;

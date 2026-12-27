@@ -6,10 +6,13 @@ import {
   CHARS_PER_TOKEN,
   createRecallMessage,
   extractQuery,
-  renderPreferenceBlock,
   renderRecallBlock,
-  selectPreferences,
 } from '../../../../packages/dsh-agentarts-memory/src/memory/recall.js';
+import {
+  preferenceConflict,
+  renderPreferenceBlock,
+  selectPreferences,
+} from '../../../../packages/dsh-agentarts-memory/src/memory/preferences.js';
 
 const LIMITS = { tokenBudget: 600, minScore: 0.35 };
 
@@ -171,13 +174,36 @@ test('the search-tool hint is omitted when the tool is not registered', () => {
   assert.match(unspecified.block, /huawei_memory_search/);
 });
 
-test('selectPreferences orders by trusted time, drops conflicting no-time leftovers', () => {
-  const pref = (content: string, extra: Partial<MemoryHit> = {}) => ({
-    content,
-    score: 0,
-    strategyType: 'user_preference',
-    ...extra,
-  });
+test('selectPreferences resolves language conflicts by trusted time and keeps unknown pairs apart', () => {
+  const pref = (content: string, extra: Partial<MemoryHit> = {}): MemoryHit =>
+    ({
+      content,
+      score: 0,
+      strategyType: 'user_preference',
+      id: '',
+      ...extra,
+    }) as MemoryHit;
+  // S6/S7: only structurally exclusive slots conflict — the reply language.
+  // Both carry a trusted time: the newer one wins; the older is dropped.
+  assert.equal(
+    preferenceConflict(
+      pref('回复用中文', { version: '2026-12-01T00:00:00.000000000Z' }),
+      pref('回复用英文', { version: '2026-12-02T00:00:00.000000000Z' }),
+    ),
+    'keep-second',
+  );
+  // No trusted time to order by: the conflicting pair is omitted entirely.
+  assert.equal(preferenceConflict(pref('回复用中文'), pref('回复用英文')), 'drop-both');
+  assert.equal(preferenceConflict(pref('用中文'), pref('用英文')), 'drop-both');
+  const sameTime = { version: '2026-12-01T00:00:00.000000000Z' };
+  assert.equal(
+    preferenceConflict(pref('默认使用中文回复。', sameTime), pref('默认使用英文回复', sameTime)),
+    'drop-both',
+  );
+  assert.equal(preferenceConflict(pref('回复用中文'), pref('回复用 English')), 'drop-both');
+  assert.equal(preferenceConflict(pref('输出用 Markdown'), pref('输出用 markdown')), undefined);
+  assert.equal(preferenceConflict(pref('回复用中文'), pref('代码改动后先跑测试再汇报')), undefined);
+
   const selected = selectPreferences([
     pref('回复用中文', { id: 'a', version: '2026-12-01T00:00:00.000000000Z' }),
     pref('回复用英文', { id: 'b', version: '2026-12-02T00:00:00.000000000Z' }),
@@ -185,12 +211,38 @@ test('selectPreferences orders by trusted time, drops conflicting no-time leftov
     pref('输出用 markdown'),
     pref('无关偏好', { id: 'c' }),
   ]);
-  // Trusted times win in newest-first order; the untrusted near-duplicates are
-  // both dropped as contradictory; the unrelated one survives.
+  // The corrected language wins; the case-variant formatting pair is not a
+  // provable conflict and both survive (conservative rule, S6/S7).
   assert.deepEqual(
     selected.map((hit) => hit.content),
-    ['回复用英文', '无关偏好'],
+    ['回复用英文', '输出用 Markdown', '输出用 markdown', '无关偏好'],
   );
+});
+
+test('selectPreferences drops a no-time language conflict entirely', () => {
+  const pref = (content: string) => ({
+    content,
+    score: 0,
+    strategyType: 'user_preference',
+  });
+  const selected = selectPreferences([pref('回复用中文'), pref('回复用英文'), pref('无关偏好')]);
+  assert.deepEqual(
+    selected.map((hit) => hit.content),
+    ['无关偏好'],
+  );
+});
+
+test('selectPreferences treats zh aliases as the same language, not a conflict', () => {
+  const pref = (content: string, extra: Partial<MemoryHit> = {}): MemoryHit =>
+    ({
+      content,
+      score: 0,
+      strategyType: 'user_preference',
+      id: '',
+      ...extra,
+    }) as MemoryHit;
+  assert.equal(preferenceConflict(pref('回复用简体中文'), pref('reply in english')), 'drop-both');
+  assert.equal(preferenceConflict(pref('回复用简体中文'), pref('请用中文回复')), undefined);
 });
 
 test('selectPreferences dedupes by id and ignores non-preference strategies', () => {

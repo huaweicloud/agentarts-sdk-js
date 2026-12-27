@@ -81,8 +81,11 @@ export class MemoryToolOrigin {
     }
     if (record.type === 'tool/result') {
       const marker = (data.meta as { agentartsMemory?: unknown } | undefined)?.agentartsMemory;
-      if (marker !== null && typeof marker === 'object') return 'memory';
       const callId = (data.message as { toolCallId?: unknown } | undefined)?.toolCallId;
+      if (marker !== null && typeof marker === 'object') {
+        if (typeof callId === 'string') this.sessions.get(sessionId)?.delete(callId);
+        return 'memory';
+      }
       if (typeof callId !== 'string' || !CALL_ID.test(callId)) return 'unknown';
       const table = this.sessions.get(sessionId);
       const known = table?.get(callId);
@@ -95,18 +98,6 @@ export class MemoryToolOrigin {
       return known ? 'memory' : 'foreign';
     }
     return 'foreign';
-  }
-
-  /** Fold a bounded committed-range verdict back into the table. */
-  learn(sessionId: string, callId: string, isMemory: boolean): void {
-    if (!CALL_ID.test(callId)) return;
-    const table = this.table(sessionId);
-    table.delete(callId);
-    table.set(callId, isMemory);
-    if (table.size > MAX_TRACKED_CALLS) {
-      const oldest = table.keys().next().value;
-      if (oldest !== undefined) table.delete(oldest);
-    }
   }
 
   /** Drop one session's association table (writer closed or session removed). */

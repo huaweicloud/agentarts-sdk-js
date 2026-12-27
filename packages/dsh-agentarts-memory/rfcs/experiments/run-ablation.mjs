@@ -62,6 +62,13 @@ const RECORDS = [
   { id: 'pref-lang-inactive', active: false, strategy_type: 'user_preference', content: '回复用英文', keywords: ['语言', '回复', 'lang'] },
   { id: 'pref-format', active: true, strategy_type: 'user_preference', content: '代码改动后先跑测试再汇报', keywords: [] },
   { id: 'fact-ts', active: true, strategy_type: 'semantic', content: '用户偏好 TypeScript 做新项目', keywords: ['typescript', '项目', '类型'] },
+  // T8: a preference the task query also matches — both lanes return it.
+  { id: 'pref-shared', active: true, strategy_type: 'user_preference', content: '构建前先阅读 CONTRIBUTING 文档', keywords: ['构建', '文档', '打包'] },
+  // T9: an active correction pair (newest 中文 supersedes older 英文).
+  { id: 'pref-lang-new', active: true, strategy_type: 'user_preference', content: '回复用中文', keywords: [], updated_at: '2026-12-26T02:00:00.000000001Z' },
+  { id: 'pref-lang-old', active: true, strategy_type: 'user_preference', content: '回复用英文', keywords: [], updated_at: '2026-12-26T01:00:00.000000001Z' },
+  // T10: deactivatable inside the cache TTL.
+  { id: 'fact-cache', active: true, strategy_type: 'semantic', content: '缓存有效期内的边界事实', keywords: ['缓存', '边界'] },
 ];
 
 async function startPlane() {
@@ -160,6 +167,12 @@ async function runRecallScenario(plugin, plane, overrides, turns) {
     followupCorrect: 0,
     followupWrong: 0,
     correctedPrefChars: 0,
+    // T8: extra occurrences of one memory injected twice in a single block.
+    crossLaneDupChars: 0,
+    // T9: superseded active preference text that leaked into a block anyway.
+    supersededPrefChars: 0,
+    // T10: deactivated-record text still injected from a warm cache.
+    staleCacheChars: 0,
   };
   const visibleRecords = new Set();
 
@@ -197,6 +210,17 @@ async function runRecallScenario(plugin, plane, overrides, turns) {
       if (/Standing user preferences/.test(block)) metrics.prefTurns += 1;
       const inactive = RECORDS.find((record) => !record.active);
       if (inactive && block.includes(inactive.content)) metrics.correctedPrefChars += inactive.content.length;
+      const shared = RECORDS.find((record) => record.id === 'pref-shared');
+      if (shared) {
+        const seen = block.split(shared.content).length - 1;
+        if (seen > 1) metrics.crossLaneDupChars += (seen - 1) * shared.content.length;
+      }
+      const superseded = RECORDS.find((record) => record.id === 'pref-lang-old');
+      if (superseded && block.includes(superseded.content))
+        metrics.supersededPrefChars += superseded.content.length;
+      const stale = RECORDS.find((record) => record.id === 'fact-cache');
+      if (stale && !stale.active && block.includes(stale.content))
+        metrics.staleCacheChars += stale.content.length;
       for (const record of RECORDS) {
         const marker = record.content.split('\n')[0];
         if (record.strategy_type === 'user_preference' || !block.includes(marker)) continue;
@@ -227,7 +251,13 @@ async function runRecallScenario(plugin, plane, overrides, turns) {
     const rendered = BUILDS.RFC.recall.renderRecallBlock(hits, { tokenBudget: 600, minScore: 0 });
     return BUILDS.RFC.recall.createRecallMessage(rendered.block, rendered.refs);
   };
-  await turns({ run, makeSession, craft, markVisible: (ids) => ids.forEach((id) => visibleRecords.add(id)) });
+  await turns({
+    run,
+    makeSession,
+    craft,
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    markVisible: (ids) => ids.forEach((id) => visibleRecords.add(id)),
+  });
   return metrics;
 }
 
@@ -304,6 +334,56 @@ const TASKS = [
       const state = makeSession();
       await run(state, '今天天气怎么样，顺便讲个笑话');
       await run(state, '讲另一个笑话');
+    },
+  },
+  {
+    id: 'T7 short topic switch (0003)',
+    overrides: { minQueryChars: 8, minScore: 0.3, cacheMs: 0 },
+    async turns({ run, makeSession }) {
+      const state = makeSession();
+      await run(state, '修复 SDK 的构建问题，从测试命令 pnpm vitest run tests/unit/dsh 开始排查');
+      // A short NEW task with its own object: must not inherit the old query.
+      await run(state, '改个标题', { expectQuery: null });
+    },
+  },
+  {
+    id: 'T8 both lanes one memory (0001/0005)',
+    overrides: { minQueryChars: 1, minScore: 0.3, cacheMs: 0 },
+    async turns({ run, makeSession }) {
+      const state = makeSession();
+      // The task query matches pref-shared, and the preference lane returns it
+      // too: one turn, one injection.
+      await run(state, '构建插件前要看什么文档');
+    },
+  },
+  {
+    id: 'T9 visible preference correction (0005)',
+    overrides: { minQueryChars: 8, minScore: 0.3, cacheMs: 0 },
+    async turns({ run, makeSession }) {
+      const state = makeSession();
+      // run() commits the injected block itself; the newer 回复用中文 is now
+      // visible, so the superseded 回复用英文 must not come back to fill the
+      // gap on the next turn.
+      await run(state, '帮我构建这个插件');
+      await run(state, '再帮我完整构建一次插件');
+    },
+  },
+  {
+    id: 'T10 deactivation inside cache TTL (0002 boundary)',
+    overrides: { minQueryChars: 1, minScore: 0.3, cacheMs: 400 },
+    async turns({ run, makeSession, sleep }) {
+      const first = makeSession();
+      await run(first, '缓存边界在哪里');
+      const record = RECORDS.find((entry) => entry.id === 'fact-cache');
+      record.active = false;
+      // Same instance, same query, fresh session: served from the warm cache.
+      const second = makeSession();
+      await run(second, '缓存边界在哪里');
+      await sleep(450);
+      // TTL expired: only_actived now filters the record on the server side.
+      const third = makeSession();
+      await run(third, '缓存边界在哪里');
+      record.active = true;
     },
   },
 ];

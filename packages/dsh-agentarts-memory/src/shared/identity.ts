@@ -36,6 +36,15 @@ export interface MemoryIdentityProvider {
 /** How the plugin resolves the identity of a session. */
 export type IdentityMode = 'static' | 'provider';
 
+/**
+ * A collision-free map key for one identity. A plain `a|b` join lets an
+ * `actorId` containing the separator collide with a different pair; the JSON
+ * tuple cannot.
+ */
+export function identityKey(identity: { actorId: string; assistantId?: string }): string {
+  return JSON.stringify([identity.actorId, identity.assistantId ?? '']);
+}
+
 /** Stable error codes of {@link SessionIdentityError}. */
 export type SessionIdentityErrorCode =
   'SESSION_IDENTITY_UNBOUND' | 'SESSION_IDENTITY_CONFLICT' | 'SESSION_IDENTITY_UNATTRIBUTED';
@@ -144,6 +153,23 @@ export class SessionIdentities {
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * Re-confirm that `identity` is still the session's binding — the check
+   * search paths run again after their awaits (the HTTP query, the session
+   * reads) before returning anything to the caller. A binding revoked or
+   * changed while a search was in flight must not leak its results into the
+   * session anymore; static mode never changes and always confirms.
+   */
+  async confirmBinding(sessionId: string | undefined, identity: MemoryIdentity): Promise<boolean> {
+    if (this.#mode === 'static') return true;
+    const current = await this.searchIdentity(sessionId);
+    return (
+      current !== undefined &&
+      current.actorId === identity.actorId &&
+      (current.assistantId ?? '') === (identity.assistantId ?? '')
+    );
   }
 
   async resolveWriter(
