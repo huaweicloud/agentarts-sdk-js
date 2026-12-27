@@ -1,14 +1,17 @@
 /**
  * Client half of the plugin: the Desktop configuration page.
  *
- * Registers one `plugins.row.config` entry keyed `<package>#<row id>` so the
- * bundle's row in the DSH plugin manager gains a configure control; the page
- * owns the form (Host-resolved section values plus one atomic mutate). This
- * module is compiled by the package build and wrapped into the
- * `window.__ModuleLoader__.load` registration (see scripts/build-client.mjs),
- * so it must stay free of import/export syntax and of top-level side effects
- * — the only `require` word used is the module table's `react`, resolved
- * inside functions so importing this file in Node tests stays safe.
+ * Registers the same configuration component under two ui-plugin-manager
+ * slots: `plugins.bundle.config` (keyed by the package name — the page the
+ * bundle's 设置 tab renders between the header and the rows) and
+ * `plugins.row.config` (keyed `<package>#<row id>` — the configure control
+ * the bundle's row gains). The page owns the form (Host-resolved section
+ * values plus one atomic mutate). This module is compiled by the package
+ * build and wrapped into the `window.__ModuleLoader__.load` registration
+ * (see scripts/build-client.mjs), so it must stay free of import/export
+ * syntax and of top-level side effects — the only `require` word used is the
+ * module table's `react`, resolved inside functions so importing this file
+ * in Node tests stays safe.
  *
  * @module dsh-agentarts-memory/client
  */
@@ -21,6 +24,9 @@ export const ROW_ID = 'dsh-agentarts-memory';
 
 /** The slot cell key: `<package name>#<row id>` (ui-plugin-manager contract). */
 export const ROW_CONFIG_KEY = `${PACKAGE_NAME}#${ROW_ID}`;
+
+/** The `plugins.bundle.config` cell key: the bundle's package name. */
+export const BUNDLE_CONFIG_KEY = PACKAGE_NAME;
 
 /** One field the form edits. */
 export interface FieldSpec {
@@ -297,13 +303,24 @@ const restartStyle = {
 const actionsStyle = { display: 'flex', gap: 12, alignItems: 'center' } as const;
 const messageStyle = { fontSize: 13 } as const;
 
-/** The client plugin entry: register this row's configuration page. */
+/**
+ * Services this client entry needs from the client tree. `slots` is what the
+ * ui-plugin-manager slot registry rides on — without declaring it here the
+ * Loader activates the entry without the service and every registration
+ * below throws, leaving the 设置 tab blank.
+ */
+export const inject = ['slots'];
+
+/** The client plugin entry: register the bundle and row configuration pages. */
 export function apply(ctx: {
   slots: {
     inject: (name: string, register: () => unknown) => unknown;
     register: (options: { name: string; key: string }, component: unknown) => unknown;
   };
 }): void {
+  ctx.slots.inject('plugins.bundle.config', () =>
+    ctx.slots.register({ name: 'plugins.bundle.config', key: BUNDLE_CONFIG_KEY }, MemoryRowConfig),
+  );
   ctx.slots.inject('plugins.row.config', () =>
     ctx.slots.register({ name: 'plugins.row.config', key: ROW_CONFIG_KEY }, MemoryRowConfig),
   );

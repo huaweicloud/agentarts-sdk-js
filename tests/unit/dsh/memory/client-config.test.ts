@@ -36,9 +36,11 @@ function loadRegistration() {
 }
 
 type Exports = {
+  inject: readonly string[];
   apply: (ctx: unknown) => void;
   ROW_ID: string;
   ROW_CONFIG_KEY: string;
+  BUNDLE_CONFIG_KEY: string;
   FIELDS: ReadonlyArray<{ key: string; type?: string }>;
   buildOps: (draft: Record<string, string>) => Array<{ op: string; path: string[]; value: string }>;
   summaryLine: (value: Record<string, unknown> | undefined) => string;
@@ -57,7 +59,11 @@ type Component = (props: {
   };
 }) => { type: unknown; props: Record<string, unknown> | null; children: unknown[] };
 
-function mountComponent(): { component: Component; slot: { name: string; key: string } } {
+function mountComponent(): {
+  component: Component;
+  slot: { name: string; key: string };
+  bundleSlot: { name: string; key: string };
+} {
   const { registration, require } = loadRegistration();
   const clientExports = registration.factory(require) as Exports;
   const registered: Array<{ opts: { name: string; key: string }; comp: Component }> = [];
@@ -69,22 +75,38 @@ function mountComponent(): { component: Component; slot: { name: string; key: st
       register: (opts: { name: string; key: string }, comp: Component) => ({ opts, comp }),
     },
   });
-  assert.equal(registered.length, 1);
-  return { component: registered[0]!.comp, slot: registered[0]!.opts };
+  assert.equal(registered.length, 2, 'bundle.config and row.config both register');
+  const row = registered.find(entry => entry.opts.name === 'plugins.row.config');
+  const bundle = registered.find(entry => entry.opts.name === 'plugins.bundle.config');
+  assert.ok(row !== undefined, 'row.config registration present');
+  assert.ok(bundle !== undefined, 'bundle.config registration present');
+  return { component: row.comp, slot: row.opts, bundleSlot: bundle.opts };
 }
 
-test('the built registration targets this package and the row-config slot', () => {
+test('the built registration targets this package and both config slots', () => {
   const { registration, require } = loadRegistration();
   assert.equal(registration.id, '@huaweicloud/dsh-agentarts-memory');
   const clientExports = registration.factory(require) as Exports;
+  assert.deepEqual(
+    [...clientExports.inject].sort(),
+    ['slots'],
+    'the Loader entry must inject the slots service or ctx.slots is undefined',
+  );
   assert.equal(clientExports.ROW_ID, 'dsh-agentarts-memory');
   assert.equal(
     clientExports.ROW_CONFIG_KEY,
     '@huaweicloud/dsh-agentarts-memory#dsh-agentarts-memory',
   );
-  const { slot } = mountComponent();
+  assert.equal(clientExports.BUNDLE_CONFIG_KEY, '@huaweicloud/dsh-agentarts-memory');
+  const { slot, bundleSlot } = mountComponent();
   assert.equal(slot.name, 'plugins.row.config');
   assert.equal(slot.key, '@huaweicloud/dsh-agentarts-memory#dsh-agentarts-memory');
+  assert.equal(bundleSlot.name, 'plugins.bundle.config');
+  assert.equal(
+    bundleSlot.key,
+    '@huaweicloud/dsh-agentarts-memory',
+    'the bundle.config cell key is the package name (ledger.bundles / openPkg.name)',
+  );
 });
 
 test('the summary line reports pending and configured states', () => {
