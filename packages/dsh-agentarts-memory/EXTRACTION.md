@@ -1,6 +1,6 @@
 # DSH 会话消息参与记忆抽取
 
-Cordis 配置 `extract.enabled` 默认为 `false`。环境变量 `DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED` 非空时优先，接受 true、false、1、0，忽略大小写和首尾空格。其他非空值在初始化时报错。每个插件实例独立持有开关。
+Cordis 配置 `extract.enabled` 默认为 `true`，显式设为 `false` 可关闭提取。环境变量 `DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED` 非空时优先，接受 true、false、1、0，忽略大小写和首尾空格。其他非空值在初始化时报错。每个插件实例独立持有开关。
 
 `extract.types` 从 user/message、assistant/message、tool/call、tool/result 中选择参与抽取的事件类型，未配置时四种全选，显式 `[]` 表示全部跳过；未知类型或非法配置在初始化时报错。环境变量 `DSH_AGENTARTS_MEMORY_EXTRACT_TYPES` 去首尾空格后非空时优先，英文逗号分隔，逐项去首尾空格并去重。各类型可独立选择。白名单只作用于新增普通事件：未选中的事件照常无损持久化并保持 `skip_extract=true`，不生成提取文本。不做通用工具名过滤，也不强制抽取。
 

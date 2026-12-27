@@ -116,7 +116,7 @@ export function extractOptions(
     }
     enabled = /^(true|1)$/i.test(enabledRaw);
   } else {
-    enabled = liveOf(config?.enabled) === true;
+    enabled = liveOf(config?.enabled) ?? true;
   }
 
   const typesRaw = env[EXTRACT_TYPES_ENV];
@@ -214,7 +214,7 @@ export const Config = Schema.object({
   }).description('How the platform identity of a session is selected.'),
   extract: Schema.object({
     enabled: Schema.boolean()
-      .default(false)
+      .default(true)
       .volatile()
       .description(
         'Allow the memory service to extract memories from newly written session-log rows. Live.',

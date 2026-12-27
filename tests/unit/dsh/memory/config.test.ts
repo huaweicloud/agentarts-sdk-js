@@ -184,6 +184,7 @@ test('the bundle takes over local persistence and ships the linked documentation
   const manifest = JSON.parse(await read('package.json'));
   assert.equal(row.name, manifest.name);
   assert.equal(row.id, 'dsh-agentarts-memory');
+  assert.equal(row.config.extract.enabled, true);
   for (const path of ['README.md', 'CODEC.md', 'EXTRACTION.md']) {
     assert.ok(manifest.files.includes(path));
     assert.ok((await read(path)).length);

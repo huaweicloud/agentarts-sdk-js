@@ -21,7 +21,7 @@
         actorId: ''                  # overridden by AGENTARTS_MEMORY_USER_ID in static mode
         assistantId: dsh             # also used when the provider omits assistantId
         extract:
-          enabled: false               # false: every row keeps skip_extract
+          enabled: true                # false: every row keeps skip_extract
           # types:                     # unset: all four event types;
           #  - user/message            # []: skip everything; unknown types
           #  - assistant/message       #     fail startup

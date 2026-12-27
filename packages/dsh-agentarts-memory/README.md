@@ -20,9 +20,9 @@ dsh plugin --profile tui add /absolute/path/to/huaweicloud-dsh-agentarts-memory-
 
 ### Desktop 配置方法
 
-本插件自带客户端半区：在 Desktop 插件管理页的 **设置** 标签页即可完成全部配置。表单可编辑所有字段（记忆库 ID、接入地址、认证方式、API 密钥，以及「高级设置」中的凭证引用、用户身份、用户 ID 和助手 ID），**所有保存都是热生效**：保存提交进运行中插件的配置引用，插件逐请求重读，下一个请求即用新值。刚安装、尚未配置的插件在保存后约一秒内自动完成接线（注册持久化与记忆工具），全程无需重启、无需改配置文件。
+在 Desktop 插件管理页的 **设置** 标签页可配置记忆库 ID、接入地址、认证方式和 API 密钥。「高级设置」可配置凭证引用、用户身份、用户 ID 和助手 ID。**连接和身份配置保存后热生效**，后续请求使用新值。首次补齐配置后，插件约一秒内注册持久化和记忆工具。
 
-高级开关（`memory.*`、`extract.types` 等注册期结构参数）不在此表单中，仍通过 profile 补丁层配置：`$DSH_HOME/profiles/desktop/cordis.patch.yml`（默认 `~/.dsh/profiles/desktop/cordis.patch.yml`；文件不存在时创建，内容为 YAML 列表）。在列表中加入下列条目、填入你的参数后，重启 Desktop：
+提取和召回策略（如 `extract.enabled`、`extract.types` 和 `memory.*`）通过 profile 补丁文件配置。文件位于 `$DSH_HOME/profiles/desktop/cordis.patch.yml`，默认为 `~/.dsh/profiles/desktop/cordis.patch.yml`。文件不存在时可创建一个 YAML 列表。在列表中加入下列条目、填入你的参数后，重启 Desktop：
 
 ```yaml
 - id: dsh-agentarts-memory
@@ -64,13 +64,13 @@ dsh --profile tui
 
 1. 检查 DSH 的插件列表，确认 `dsh-agentarts-memory` 正在运行。若日志显示 `setup pending`，说明仍在待配置状态，请按第 1 节补齐参数。
 2. 新建会话并发送消息。在记忆库中按 DSH 会话 ID 查看会话和消息，重启 DSH 后重新打开该会话。
-3. 如果记忆库中已有该用户的长期记忆，请让模型调用 `huawei_memory_search` 查询相关内容。默认配置下，发送消息只会保存会话日志，不会触发记忆提取。
+3. 记忆库按提取策略和阈值处理符合条件的新消息。已有长期记忆时，可让模型调用 `huawei_memory_search` 验证检索。
 
 ## 配置插件
 
 命令行用户可以编辑 `$DSH_HOME/profiles/tui/cordis.patch.yml`（默认在 `~/.dsh/profiles/tui/` 下）。将下列条目加入 YAML 列表。如果文件只有 `[]`，用下列内容替换它。如果已有相同 ID 的条目，修改其中的 `config`。保存后重启 DSH。
 
-以下示例开启用户和助手消息的记忆提取及自动召回。
+以下示例将提取范围限于用户消息和助手回复，并开启自动召回。
 
 ```yaml
 - id: dsh-agentarts-memory
@@ -93,7 +93,7 @@ dsh --profile tui
 | `HUAWEICLOUD_SDK_REGION`               | —                 | IAM 签名区域，未设置时依次读取 `HUAWEICLOUD_REGION`、`OS_REGION_NAME`，默认 `cn-southwest-2` |
 | `AGENTARTS_MEMORY_USER_ID`             | `actorId`         | 仅在 `static` 模式下指定用户                                                                 |
 | `AGENTARTS_MEMORY_RERANK`              | `memory.rerank`   | 开启或关闭检索重排，默认开启                                                                 |
-| `DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED` | `extract.enabled` | 开启或关闭记忆提取，默认关闭                                                                 |
+| `DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED` | `extract.enabled` | 开启或关闭记忆提取，默认开启                                                                 |
 | `DSH_AGENTARTS_MEMORY_EXTRACT_TYPES`   | `extract.types`   | 用英文逗号分隔的事件类型                                                                     |
 
 非空环境变量优先于对应配置项，只有 API Key 优先使用非空的 `apiKey`。开关类环境变量接受 `true`、`false`、`1` 和 `0`。
@@ -102,7 +102,7 @@ dsh --profile tui
 
 ### 记忆提取
 
-将 `extract.enabled` 设为 `true` 后，记忆库按策略从符合条件的新消息中提取记忆。修改配置不会重新处理历史消息。
+记忆提取默认开启，记忆库按策略从符合条件的新消息中提取记忆。将 `extract.enabled` 设为 `false` 或设置环境变量 `DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED=false` 可关闭提取。修改配置只影响之后写入的消息。
 
 `extract.types` 可包含 `user/message`、`assistant/message`、`tool/call` 和 `tool/result`。省略时选择全部四种类型，空列表 `[]` 跳过全部类型。未知类型会导致插件启动失败。**工具参数和结果可能包含敏感信息**，如只需提取对话，请使用上面的两种消息类型。插件自身注册的记忆工具（`huawei_memory_search`、`huawei_memory_save`）的调用与结果始终跳过提取，避免检索输出被再次当作新事实；无法确认工具来源的结果也会保留在日志中并跳过提取。具体条件见 [EXTRACTION.md](EXTRACTION.md)。
 

@@ -2,6 +2,7 @@ import { test } from 'vitest';
 import assert from 'node:assert/strict';
 
 import {
+  Config,
   extractOptions,
   name as pluginName,
 } from '../../../../packages/dsh-agentarts-memory/src/index.js';
@@ -86,10 +87,14 @@ const asRecord = (
   payload,
 });
 
-test('extract.enabled defaults to false and the config alone turns it on', () => {
-  assert.deepEqual(extractOptions(), { extractEnabled: false }, 'the shipped default is off');
-  assert.equal(extractOptions({ enabled: true }).extractEnabled, true);
-  assert.equal(extractOptions({ enabled: false }).extractEnabled, false);
+test('extraction defaults to on and an explicit false disables it', () => {
+  assert.deepEqual(extractOptions(undefined, {}), { extractEnabled: true });
+  assert.equal(extractOptions(Config({}).extract, {}).extractEnabled, true);
+  assert.equal(
+    extractOptions(Config({ extract: { enabled: false } }).extract, {}).extractEnabled,
+    false,
+  );
+  assert.equal(extractOptions({ enabled: false }, {}).extractEnabled, false);
 });
 
 test('a non-blank environment value overrides the config', () => {
