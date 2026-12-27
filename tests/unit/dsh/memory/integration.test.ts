@@ -148,6 +148,74 @@ test('present-but-invalid configuration still fails fast', async () => {
   );
 });
 
+test('the launch-environment snapshot supplies values and outranks the process environment', async () => {
+  const { ctx, log } = makeCtx({
+    launchEnvironment: {
+      get: (n: string) =>
+        n === 'AGENTARTS_MEMORY_SPACE_ID'
+          ? { value: 'space-launch' }
+          : n === 'AGENTARTS_MEMORY_DATA_ENDPOINT'
+            ? { value: 'https://memory.launch.example.com' }
+            : n === 'AGENTARTS_MEMORY_USER_ID'
+              ? { value: 'actor-launch' }
+              : undefined,
+    },
+  });
+  // The process environment alone would be invalid: the snapshot must win.
+  vi.stubEnv('AGENTARTS_MEMORY_SPACE_ID', 'space-process');
+  vi.stubEnv('AGENTARTS_MEMORY_DATA_ENDPOINT', 'not a url');
+  vi.stubEnv('AGENTARTS_MEMORY_USER_ID', 'actor-process');
+  vi.stubEnv('HUAWEICLOUD_SDK_MEMORY_API_KEY', 'stub-key');
+  await apply(ctx, {});
+  assert.ok(log.tools.length > 0, 'the launch snapshot configured the plugin');
+  assert.ok(log.journal !== undefined, 'the persistence service registered');
+});
+
+test('a credentials service answers the key reference per request', async (t) => {
+  const stub = await startStub();
+  t.onTestFinished(stub.close);
+  let stored = 'key-first';
+  const { ctx, log } = makeCtx({
+    credentials: {
+      resolve: async () => ({ value: stored }),
+      describe: async () => ({ configured: stored !== undefined, writable: true }),
+    },
+    launchEnvironment: {
+      get: (n: string) =>
+        n === 'AGENTARTS_MEMORY_SPACE_ID'
+          ? { value: 'space-1' }
+          : n === 'AGENTARTS_MEMORY_DATA_ENDPOINT'
+            ? { value: stub.url }
+            : undefined,
+    },
+  });
+  await apply(ctx, {});
+  assert.ok(log.tools.length > 0, 'a configured reference does not park the plugin');
+  const search = log.tools.find((tool) => tool.name === 'huawei_memory_search')!;
+  await search.execute({ query: 'q' }, undefined);
+  assert.match(stub.requests[0]!.authorization ?? '', /key-first/);
+  // Rotating the stored credential reaches the next request, no restart.
+  stored = 'key-rotated';
+  await search.execute({ query: 'q2' }, undefined);
+  assert.match(stub.requests[1]!.authorization ?? '', /key-rotated/);
+});
+
+test('an invalid credential-reference name fails fast', async () => {
+  const { ctx } = makeCtx();
+  await assert.rejects(
+    apply(
+      ctx,
+      Config({
+        spaceId: 'space-1',
+        apiKey: 'stub-key',
+        endpoint: 'https://memory.example.com',
+        apiKeyEnv: 'not a ref',
+      }) as DshConfig,
+    ),
+    /credential reference name/,
+  );
+});
+
 test('an environment-only deployment is ready and reaches the stub', async () => {
   const stub = await startStub();
   try {

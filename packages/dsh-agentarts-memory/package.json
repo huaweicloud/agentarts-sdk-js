@@ -11,7 +11,7 @@
       "import": "./dist/index.js"
     },
     "./package.json": "./package.json",
-    "./locale/*": "./locale/*"
+    "./locale/*.json": "./locale/*.json"
   },
   "icon": "icon.svg",
   "files": [

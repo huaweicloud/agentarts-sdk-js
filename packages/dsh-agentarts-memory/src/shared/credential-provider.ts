@@ -19,7 +19,15 @@ export interface Credentials {
 export interface CredentialProviderOptions {
   authType?: 'API_KEY' | 'IAM';
   apiKey?: string;
-  env?: Record<string, string | undefined>;
+  /**
+   * Resolves the API key per request through the credential-reference seam
+   * (a DSH `credentials` service, the launch environment, or the process
+   * environment). A literal {@link apiKey} wins; the reference is read again
+   * on every request, so a rotated credential reaches the next request
+   * without any plugin restart. Missing here is not a configuration error —
+   * the request fails instead when neither source holds a key.
+   */
+  resolveApiKey?: () => string | undefined | Promise<string | undefined>;
   fetchMetadata?: (url: string, init?: RequestInit) => Promise<Response>;
   now?: () => number;
 }
@@ -38,7 +46,9 @@ function nonemptyString(value: unknown): string {
 
 /** API-Key or IAM credentials for the AgentArts memory data plane. */
 export class CredentialProvider {
-  #apiKeyCredentials?: Credentials;
+  #iam = false;
+  #apiKey?: string;
+  #resolveApiKey?: () => string | undefined | Promise<string | undefined>;
   #metadataCredentials?: Credentials;
   #refreshAt = 0;
   #pendingRefresh?: Promise<Credentials>;
@@ -48,24 +58,38 @@ export class CredentialProvider {
   constructor({
     authType = 'API_KEY',
     apiKey,
-    env = process.env,
+    resolveApiKey,
     fetchMetadata = globalThis.fetch,
     now = Date.now,
   }: CredentialProviderOptions = {}) {
     this.#fetchMetadata = fetchMetadata;
     this.#now = now;
-    if (authType === 'IAM') return;
+    if (authType === 'IAM') {
+      this.#iam = true;
+      return;
+    }
     if (authType !== 'API_KEY')
       throw new Error('Session persistence authType must be API_KEY or IAM');
 
-    const key = apiKey?.trim() || env[MEMORY_API_KEY_ENV]?.trim();
-    if (!key) throw new Error(`Set ${MEMORY_API_KEY_ENV} for the AgentArts memory endpoint`);
-    this.#apiKeyCredentials = { authType, apiKey: key };
+    this.#apiKey = apiKey?.trim() || undefined;
+    this.#resolveApiKey = resolveApiKey;
   }
 
   async getCredentials(signal?: AbortSignal): Promise<Credentials> {
     signal?.throwIfAborted();
-    if (this.#apiKeyCredentials) return this.#apiKeyCredentials;
+    if (this.#iam) return this.#getIamCredentials(signal);
+    if (this.#apiKey !== undefined) return { authType: 'API_KEY', apiKey: this.#apiKey };
+    // Per-request resolution: a rotated key reaches the next request with no
+    // restart; an absent key is a request-time failure, never a fallthrough
+    // to the IAM metadata path.
+    const key = this.#resolveApiKey !== undefined ? (await this.#resolveApiKey())?.trim() : '';
+    if (key) return { authType: 'API_KEY', apiKey: key };
+    throw new Error(
+      `No AgentArts memory API key: configure "apiKey" or store the credential referenced by apiKeyEnv (default ${MEMORY_API_KEY_ENV})`,
+    );
+  }
+
+  async #getIamCredentials(signal?: AbortSignal): Promise<Credentials> {
     if (this.#metadataCredentials && this.#now() < this.#refreshAt)
       return this.#metadataCredentials;
 

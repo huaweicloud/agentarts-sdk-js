@@ -16,6 +16,31 @@ function metadata(expiresAt: number, token = 'fixture-token') {
   };
 }
 
+test('the API-key credential reference resolves per request', async () => {
+  // A missing key no longer fails construction: the pending state in apply()
+  // owns that diagnosis; the request fails instead when nothing holds a key.
+  let current: string | undefined;
+  const provider = new CredentialProvider({ resolveApiKey: () => current });
+  await assert.rejects(provider.getCredentials(), /No AgentArts memory API key/);
+
+  // Rotation reaches the very next request — no restart, no caching.
+  current = 'stub-key';
+  assert.equal((await provider.getCredentials()).apiKey, 'stub-key');
+  current = '{{SECRET_uoc9mu2h}}';
+  assert.equal((await provider.getCredentials()).apiKey, '{{SECRET_uoc9mu2h}}');
+
+  // A literal key always wins over the reference.
+  const literal = new CredentialProvider({
+    apiKey: '{{SECRET_ojpwxb5h}}',
+    resolveApiKey: () => '{{SECRET_uoc9mu2h}}',
+  });
+  assert.equal((await literal.getCredentials()).apiKey, '{{SECRET_ojpwxb5h}}');
+
+  // No key source at all is still a request-time failure with guidance.
+  const none = new CredentialProvider({});
+  await assert.rejects(none.getCredentials(), /No AgentArts memory API key/);
+});
+
 test('concurrent requests share metadata refresh and cancellation only stops one waiter', async () => {
   let respond!: (response: Response) => void;
   const firstResponse = new Promise<Response>((resolve) => {
@@ -66,7 +91,6 @@ test('IAM rejects invalid metadata and retries without using configured keys', a
   const provider = new CredentialProvider({
     authType: 'IAM',
     apiKey: 'fixture-api-key',
-    env: { HUAWEICLOUD_SDK_AK: 'env-ak', HUAWEICLOUD_SDK_SK: 'env-sk' },
     now: () => now,
     fetchMetadata: async () => responses.shift()!,
   });

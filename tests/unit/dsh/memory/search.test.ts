@@ -239,13 +239,9 @@ test('a slow search is cut by the caller-supplied deadline signal', async () => 
   }
 });
 
-test('a client without credentials fails at construction, not mid-call', () => {
-  assert.throws(
-    () =>
-      new CredentialProvider({
-        authType: 'API_KEY',
-        env: {},
-      }),
-    /HUAWEICLOUD_SDK_MEMORY_API_KEY/,
-  );
+test('a client without any key source fails per call with guidance, never silently', async () => {
+  // Construction succeeds: the setup-pending state in apply() owns the
+  // missing-key diagnosis; an absent key surfaces at request time instead.
+  const provider = new CredentialProvider({ authType: 'API_KEY' });
+  await assert.rejects(provider.getCredentials(), /No AgentArts memory API key/);
 });

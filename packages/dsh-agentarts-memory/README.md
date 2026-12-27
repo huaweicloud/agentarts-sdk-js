@@ -46,6 +46,18 @@ dsh --profile tui
 
 默认的 `static` 模式为所有会话使用同一个用户和助手。用户 ID 依次取非空的 `AGENTARTS_MEMORY_USER_ID`、`actorId` 和默认值 `dsh-user`。助手 ID 取 `assistantId`，默认为 `dsh`。检索已有记忆时，请使用写入记忆时的身份。
 
+### 凭证引用（推荐）
+
+`apiKey` 支持两种提供方式。推荐使用**凭证引用**：配置里只写引用名（`apiKeyEnv`，默认 `AGENTARTS_MEMORY_API_KEY`），密钥本体保存在 DSH 的凭证服务或启动环境中，配置文件不落密文。引用按请求解析：通过凭证服务轮换密钥后，下一个请求立即使用新值，插件无需重启。字面量 `apiKey` 仍然可用，优先级高于引用。环境变量按以下顺序读取：宿主挂载的 `launchEnvironment` 快照（包含 Desktop 启动器捕获的值）→ 进程环境。
+
+### 切换数据范围（spaceId / actorId）
+
+`spaceId` 和 `actorId` 不是普通参数，它们决定**数据的存放和可见范围**，插件只在重启后应用其变更，切换前请理解影响：
+
+- **`spaceId`**：所有会话日志和记忆都存放在该 Space 下。切换后新会话写入新 Space；原 Space 里的会话日志与长期记忆原地保留，但当前配置下不可见——按 DSH 会话 ID 恢复旧会话会因新 Space 中无此会话而失败，长期记忆的召回和检索也只覆盖新 Space。切回原 `spaceId` 即恢复旧数据的可见性。两个 Space 之间没有数据迁移；如需迁移请使用 AgentArts 控制台的导出导入能力。
+- **`actorId`**（`identity.mode: static`）：记忆按用户隔离，写入的每条会话行和记忆都带 `actor_id`。切换后新数据归属新用户，旧用户的记忆对新用户不可见（这是隔离特性，不是数据丢失）；同一会话中途不允许更换用户身份，`provider` 模式下身份解析冲突会直接拒绝该操作。
+- **`endpoint`/`authType`** 变更同样只在新会话上生效；进行中的会话在重启前排空并写入原端点。
+
 ### 验证安装
 
 1. 检查 DSH 的插件列表，确认 `dsh-agentarts-memory` 正在运行。若日志显示 `setup pending`，说明仍在待配置状态，请按第 1 节补齐参数。
@@ -75,7 +87,7 @@ dsh --profile tui
 | -------------------------------------- | ----------------- | -------------------------------------------------------------------------------------------- |
 | `AGENTARTS_MEMORY_SPACE_ID`            | `spaceId`         | 必填，记忆库 Space ID                                                                        |
 | `AGENTARTS_MEMORY_DATA_ENDPOINT`       | `endpoint`        | 必填，数据面 HTTPS 地址或域名                                                                |
-| `HUAWEICLOUD_SDK_MEMORY_API_KEY`       | `apiKey`          | `authType: API_KEY` 时必填，建议通过环境变量提供                                             |
+| `HUAWEICLOUD_SDK_MEMORY_API_KEY`       | `apiKey`          | `authType: API_KEY` 时必填；`apiKeyEnv` 引用名（默认此变量）或字面量 `apiKey`，字面量优先    |
 | `HUAWEICLOUD_SDK_REGION`               | —                 | IAM 签名区域，未设置时依次读取 `HUAWEICLOUD_REGION`、`OS_REGION_NAME`，默认 `cn-southwest-2` |
 | `AGENTARTS_MEMORY_USER_ID`             | `actorId`         | 仅在 `static` 模式下指定用户                                                                 |
 | `AGENTARTS_MEMORY_RERANK`              | `memory.rerank`   | 开启或关闭检索重排，默认开启                                                                 |

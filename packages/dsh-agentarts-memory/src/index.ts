@@ -13,7 +13,9 @@ import {
   type DeploymentConfig,
   DEFAULT_ACTOR_ID,
   ENV_ENDPOINT,
+  ENV_RERANK,
   ENV_SPACE_ID,
+  ENV_USER_ID,
   resolveConfig,
   type RawMemoryConfig,
 } from './memory/memory-config.js';
@@ -61,6 +63,8 @@ const EXTRACT_TYPES_HELP = `extract.types must be a subset of ${EXTRACT_EVENT_TY
 export interface DshConfig extends DeploymentConfig {
   authType?: 'API_KEY' | 'IAM';
   apiKey?: string;
+  /** Credential reference for the API key; defaults to {@link MEMORY_API_KEY_ENV}. */
+  apiKeyEnv?: string;
   identity?: {
     mode?: IdentityMode;
   };
@@ -127,21 +131,38 @@ export function extractOptions(
   return { extractEnabled: enabled, ...(types !== undefined && { extractTypes: types }) };
 }
 
+/**
+ * Settings namespace of this plugin's row: the id `cordis.patch.yml` inserts
+ * and the key configuration surfaces address this plugin's config by. Changing
+ * `spaceId` or `actorId` switches the *data scope* (which sessions and memories
+ * exist and are visible); the plugin applies them only by restart, never
+ * live — see the README's "切换数据范围" section before changing either.
+ */
+export const MEMORY_SETTINGS_NAMESPACE = 'dsh-agentarts-memory';
+
 export const Config = Schema.object({
   endpoint: Schema.string().description(
     `AgentArts memory data-plane endpoint, e.g. https://memory.cn-southwest-2.huaweicloud-agentarts.com (or ${ENV_ENDPOINT}).`,
   ),
   spaceId: Schema.string().description(
-    `AgentArts memory Space ID from the console (or ${ENV_SPACE_ID}).`,
+    `AgentArts memory Space ID from the console (or ${ENV_SPACE_ID}). Changing it switches the data scope: existing sessions and memories stay in the old Space and become invisible until you switch back — effective only after a restart.`,
   ),
   authType: Schema.union(['API_KEY', 'IAM'])
     .default('API_KEY')
     .description('AgentArts memory data-plane authentication.'),
   apiKey: Schema.string()
     .role('secret')
-    .description(`AgentArts memory API key; defaults to ${MEMORY_API_KEY_ENV}.`),
+    .description(
+      'Literal AgentArts memory API key; prefer apiKeyEnv so no secret enters configuration files.',
+    ),
+  apiKeyEnv: Schema.string()
+    .role('credential-ref')
+    .default(MEMORY_API_KEY_ENV)
+    .description(
+      `Credential reference resolved per request through the credentials service and the launch environment; defaults to ${MEMORY_API_KEY_ENV}.`,
+    ),
   actorId: Schema.string().description(
-    `Static actor id, overridden by AGENTARTS_MEMORY_USER_ID; default (${DEFAULT_ACTOR_ID}).`,
+    `Static actor id, overridden by AGENTARTS_MEMORY_USER_ID; default (${DEFAULT_ACTOR_ID}). Changing it switches the visible memory scope to another user's; effective only after a restart.`,
   ),
   assistantId: Schema.string().description(
     'Platform assistant id stamped on sessions and messages (default dsh).',
@@ -233,9 +254,73 @@ function memoryIdentityService(ctx: ToolContext): MemoryIdentityProvider {
  * @param ctx - Cordis plugin context
  * @param config - the row's `config` from the bundle patch
  */
+/** A POSIX-identifier credential reference, validated locally (credentialRef parity). */
+const REF_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** Read one optional Cordis service without a hard dependency on its package. */
+function serviceOf(ctx: ToolContext, name: string): Record<string, unknown> | undefined {
+  const service =
+    (ctx.get as ((key: string) => unknown) | undefined)?.(name) ??
+    (ctx.reflect?.get as ((key: string) => unknown) | undefined)?.(name);
+  return service !== null && typeof service === 'object'
+    ? (service as Record<string, unknown>)
+    : undefined;
+}
+
 export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<void> {
-  const memoryConfig = resolveConfig(config.memory, process.env, config);
+  // Environment values read through the launch-environment snapshot when the
+  // host provides one: values the Desktop launcher captured reach plugins
+  // started from the GUI, where process.env of the shell is not inherited.
+  const launchEnv = serviceOf(ctx, 'launchEnvironment') as
+    { get?: (name: string) => { value?: string } | undefined } | undefined;
+  const envOf = (name: string): string | undefined =>
+    launchEnv?.get?.(name)?.value ?? process.env[name];
+  const memoryConfig = resolveConfig(
+    config.memory,
+    {
+      [ENV_SPACE_ID]: envOf(ENV_SPACE_ID),
+      [ENV_ENDPOINT]: envOf(ENV_ENDPOINT),
+      [ENV_USER_ID]: envOf(ENV_USER_ID),
+      [ENV_RERANK]: envOf(ENV_RERANK),
+    },
+    config,
+  );
   const { spaceId, actorId, assistantId } = memoryConfig;
+
+  // The API key is a credential *reference* (credentialRef parity): the value
+  // never enters configuration files, and resolution is per request — a key
+  // stored or rotated through the credentials service reaches the next
+  // request without restarting this plugin.
+  const apiKeyRef = (config.apiKeyEnv?.trim() || MEMORY_API_KEY_ENV).trim();
+  if (!REF_NAME.test(apiKeyRef))
+    throw new Error(`apiKeyEnv "${apiKeyRef}" is not a credential reference name`);
+  const credentials = serviceOf(ctx, 'credentials') as
+    | {
+        resolve?: (ref: string) => Promise<{ value?: string } | undefined>;
+        describe?: (ref: string) => Promise<{ configured?: boolean }>;
+      }
+    | undefined;
+  const resolveApiKey = async (): Promise<string | undefined> => {
+    // A mounted credentials service is authoritative, including when it holds
+    // no value for the reference; the environment is read only when the host
+    // mounts no service.
+    if (credentials?.resolve !== undefined) {
+      return (await credentials.resolve(apiKeyRef))?.value?.trim() || undefined;
+    }
+    return envOf(apiKeyRef)?.trim() || undefined;
+  };
+  const apiKeyConfigured = async (): Promise<boolean> => {
+    if (config.apiKey?.trim()) return true;
+    if (credentials?.describe !== undefined) {
+      try {
+        return (await credentials.describe(apiKeyRef))?.configured === true;
+      } catch {
+        return false;
+      }
+    }
+    return Boolean(envOf(apiKeyRef)?.trim());
+  };
+
   // A freshly installed plugin has no connection parameters yet. Throwing
   // here unloads the fiber and surfaces a raw error in the installer; instead
   // stay loaded in a setup-pending state that registers nothing and says
@@ -249,11 +334,11 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
       `endpoint — the data-plane base URL, e.g. https://memory.cn-southwest-2.huaweicloud-agentarts.com ` +
         `(field "endpoint" or ${ENV_ENDPOINT})`,
     );
-  if (
-    (config.authType ?? 'API_KEY') === 'API_KEY' &&
-    !(config.apiKey?.trim() || process.env[MEMORY_API_KEY_ENV]?.trim())
-  )
-    missing.push(`apiKey — an AgentArts memory API key (field "apiKey" or ${MEMORY_API_KEY_ENV})`);
+  if ((config.authType ?? 'API_KEY') === 'API_KEY' && !(await apiKeyConfigured()))
+    missing.push(
+      `apiKey — an AgentArts memory API key: the field "apiKey", or a value stored for the ` +
+        `credential reference "${apiKeyRef}" (field "apiKeyEnv", environment, or the credentials service)`,
+    );
   if (missing.length) {
     createLogger(ctx, name).warn(
       'setup pending: required configuration is missing, so nothing is registered — ' +
@@ -281,6 +366,7 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
   const credentialProvider = new CredentialProvider({
     authType: config.authType,
     apiKey: config.apiKey,
+    resolveApiKey,
   });
   const client = new AgentArtsMemoryClient(endpoint, spaceId, credentialProvider);
   const codec = createDshCodec(mode === 'static' ? { actorId, assistantId } : undefined);
