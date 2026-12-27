@@ -59,6 +59,18 @@ export interface AguiAgentOptions extends ProtocolSessionOptions {
    * deployments. Authentication and identity/session isolation are unchanged.
    */
   replayByRunId?: boolean;
+  /**
+   * Keep an active run executing when its HTTP connection closes. The run
+   * remains attachable through the same threadId/runId until it finishes or is
+   * explicitly stopped. Defaults to false, where a disconnect cancels the run.
+   */
+  detachOnDisconnect?: boolean;
+  /**
+   * Allow a request for the active thread/run to attach to the existing event
+   * stream instead of returning 409. Fingerprint checks still apply unless
+   * `replayByRunId` is also enabled.
+   */
+  attachRunning?: boolean;
   path?: string;
   namespace?: string;
   maxBodyBytes?: number;
@@ -80,7 +92,14 @@ interface RunRecord {
 }
 interface ThreadRecord { owner?: string; checkpoint?: unknown; interrupts: Interrupt[]; runs: RunRecord[] }
 interface HistoryRecord { messages: Message[] }
-interface FoundRun { threadId: string; run: RunRecord }
+interface LiveRun {
+  threadId: string;
+  runId: string;
+  fingerprint: string;
+  cancel(): void;
+  done: Promise<void>;
+  journal: ProtocolEventJournal<Event>;
+}
 function compact(record: ThreadRecord): ThreadRecord {
   const snapshot = { ...record, runs: [...record.runs] };
   while (snapshot.runs.length > 1 && Buffer.byteLength(JSON.stringify(snapshot)) > 3 * 1024 * 1024) snapshot.runs.shift();
@@ -110,6 +129,9 @@ async function writeThread(storage: ProtocolStorage, scope: string, key: string,
   }
 }
 const eventWindowBytes = 512 * 1024;
+// A reconnect must replay the run from its first event. The byte budget below
+// follows maxOutputBytes, while this count keeps many small deltas attachable.
+const eventWindowEvents = 8192;
 const instances = new Map<string, Set<string>>();
 
 /** A retention budget of 0 disables the limit; other values must be bounded. */
@@ -146,15 +168,23 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
   instances.set(instance, new Set());
   let stopping = false;
   const claims = new Set<Promise<void>>();
-  const live = new Map<string, { cancel(): void; done: Promise<void> }>();
+  const live = new Map<string, LiveRun>();
   const encoder = new EventEncoder({ accept: 'text/event-stream' });
   boundedInteger(options.executionTimeoutMs ?? 120000, 'executionTimeoutMs', 2147483647);
-  boundedInteger(options.maxOutputBytes ?? 1024 * 1024, 'maxOutputBytes', 16 * 1024 * 1024);
+  const maxOutputBytes = options.maxOutputBytes ?? 1024 * 1024;
+  boundedInteger(maxOutputBytes, 'maxOutputBytes', 16 * 1024 * 1024);
   if (typeof options.authenticate !== 'function' || typeof options.execute !== 'function') throw new TypeError('authenticate and execute are required');
   if (options.replayByRunId !== undefined && typeof options.replayByRunId !== 'boolean')
     throw new TypeError('replayByRunId must be a boolean');
+  if (options.detachOnDisconnect !== undefined && typeof options.detachOnDisconnect !== 'boolean')
+    throw new TypeError('detachOnDisconnect must be a boolean');
+  if (options.attachRunning !== undefined && typeof options.attachRunning !== 'boolean')
+    throw new TypeError('attachRunning must be a boolean');
   const replayByRunId = options.replayByRunId === true;
+  const detachOnDisconnect = options.detachOnDisconnect === true;
+  const attachRunning = options.attachRunning === true;
   const historyPath = `${path}/history`;
+  const stopPath = `${path}/stop`;
   const readHistory = options.readHistory ?? options.history;
   if (readHistory !== undefined && typeof readHistory !== 'function') throw new TypeError('readHistory must be a function');
   const historyStorage = options.historyStorage ?? storage;
@@ -173,38 +203,45 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
     const record = await historyStorage.get<HistoryRecord>(historyScopeFor(principal, session), query.threadId);
     return paginateHistory(validateHistoryMessages(record?.messages ?? []), query);
   }
-  async function findRuns(scope: string, target: AguiReplayTarget): Promise<{ matches: FoundRun[]; thread?: ThreadRecord }> {
-    if (target.threadId !== undefined) {
-      const record = await storage.get<ThreadRecord>(scope, target.threadId);
-      const run = record?.runs?.find(candidate => candidate.id === target.runId);
-      return { matches: run ? [{ threadId: target.threadId, run }] : [], thread: record };
-    }
-    const matches = new Map<string, RunRecord>();
-    for (const record of await storage.list<ThreadRecord>(scope)) {
-      if (!Array.isArray(record.value?.runs)) continue;
-      const run = record.value.runs.find(candidate => candidate.id === target.runId);
-      if (run) matches.set(record.key, run);
-    }
-    return { matches: [...matches.entries()].map(([threadId, run]) => ({ threadId, run })) };
+  async function findRun(scope: string, target: AguiReplayTarget): Promise<{ run?: RunRecord; thread?: ThreadRecord }> {
+    const thread = await storage.get<ThreadRecord>(scope, target.threadId);
+    const run = thread?.runs?.find(candidate => candidate.id === target.runId);
+    return { run, thread };
   }
-  function replayResponse(threadId: string, run: RunRecord, headers: Record<string, string>): StreamingResponse {
-    const replay = replayEvents(threadId, run);
+  function replayResponse(threadId: string, run: RunRecord, headers: Record<string, string>, matchingInput?: RunAgentInput): StreamingResponse {
+    // Older records lack the parent ID. Only a matching request can supply it.
+    const parentRunId = run.parentRunId ?? matchingInput?.parentRunId;
+    const replay = replayEvents(threadId, { ...run, parentRunId });
     return new StreamingResponse((async function* () { for (const event of replay) yield encoder.encodeSSE(event); })(), {
       headers: { ...headers, 'cache-control': 'no-store' },
     });
   }
-  function runForIdReplay(raw: unknown, run: RunRecord, logger: ProtocolHost['logger']): RunRecord {
-    if (!hasMessagesField(raw)) return run;
+  /** A reconnect only observes the live run; closing this stream never cancels it. */
+  function attachResponse(entry: LiveRun, headers: Record<string, string>, signal: AbortSignal): StreamingResponse {
+    const events = entry.journal.subscribe(0, signal);
+    const stream = (async function* () {
+      try {
+        for await (const event of events) yield encoder.encodeSSE(event);
+      } catch {
+        if (!signal.aborted)
+          yield encoder.encodeSSE({ type: EventType.RUN_ERROR, message: 'Event history unavailable', code: 'HISTORY_LOST' });
+      } finally {
+        await events.return?.();
+      }
+    })();
+    return new StreamingResponse(stream, {
+      headers: { ...headers, 'cache-control': 'no-store', 'x-accel-buffering': 'no' },
+    });
+  }
+  function checkReplayInput(raw: unknown, run: RunRecord, logger: ProtocolHost['logger']): RunAgentInput | undefined {
+    if (!hasMessagesField(raw)) return;
     try {
       const candidate = textInput(raw, () => {}, true);
-      if (protocolFingerprint(candidate) !== run.fingerprint)
-        logger.warn('AG-UI replayed a run with a mismatched input fingerprint');
-      else if (!run.parentRunId && candidate.parentRunId)
-        return { ...run, parentRunId: candidate.parentRunId };
+      if (protocolFingerprint(candidate) === run.fingerprint) return candidate;
+      logger.warn('AG-UI replayed a run with a mismatched input fingerprint');
     } catch {
       // Replay deliberately accepts input that is not a complete AG-UI request.
     }
-    return run;
   }
   // The built-in transcript is separate from run retention, so deleting old
   // runs for size never truncates the conversation. It is also best-effort:
@@ -221,7 +258,11 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
     }
   }
   return {
-    routes: [{ path, methods: ['POST', 'OPTIONS'] }, { path: historyPath, methods: ['GET', 'OPTIONS'] }],
+    routes: [
+      { path, methods: ['POST', 'OPTIONS'] },
+      { path: historyPath, methods: ['GET', 'OPTIONS'] },
+      { path: stopPath, methods: ['POST', 'OPTIONS'] },
+    ],
     authentication: { authenticate: options.authenticate, protocol: 'ag-ui' },
     maxRequests: options.maxRequests,
     async shutdown() {
@@ -234,10 +275,49 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
       let cors: Record<string, string> = {};
       try {
         const historyRequest = request.path === historyPath;
+        const stopRequest = request.path === stopPath;
         cors = protocolCors(request, origins, historyRequest ? ['GET'] : ['POST'], allowedHeaders);
         if (request.method === 'OPTIONS') return new Response({ statusCode: 204, headers: cors });
         if (stopping) throw new ProtocolHttpError(503, 'SHUTTING_DOWN', 'Agent is shutting down');
         const { principal, session: sessionScope } = await authenticateProtocolSession(request, options.authenticate, options.resolveSessionScope, 'ag-ui');
+        const scope = scopeFor(principal, sessionScope);
+        if (stopRequest) {
+          const raw = await request.json(options.maxBodyBytes, options.bodyTimeoutMs);
+          if (raw === null || typeof raw !== 'object' || Array.isArray(raw))
+            throw new ProtocolHttpError(400, 'INVALID_INPUT', 'Invalid stop input');
+          const body = raw as Record<string, unknown>;
+          const threadId = requireIdentifier(body.threadId, 'threadId');
+          const runId = requireIdentifier(body.runId, 'runId');
+          const local = `${scope}:${threadId}`;
+          const active = live.get(local);
+          if (active && active.runId === runId) {
+            active.cancel();
+            await active.done;
+            const record = await storage.get<ThreadRecord>(scope, threadId);
+            const final = record?.runs?.find(run => run.id === runId);
+            if (final?.status === 'finished' && final.outcome?.type === 'cancelled') {
+              return new JsonResponse({
+                content: {
+                  request_id: randomUUID(), ok: true, data: { result: {
+                    event_type: 'agui.stop_result', threadId, runId, success: true, outcome: { type: 'cancelled' },
+                  } },
+                },
+                headers: { ...cors, 'cache-control': 'no-store' },
+              });
+            }
+          }
+          const record = await storage.get<ThreadRecord>(scope, threadId);
+          const run = record?.runs?.find(candidate => candidate.id === runId);
+          if (!run) throw new ProtocolHttpError(404, 'RUN_NOT_FOUND', 'Run not found');
+          return new JsonResponse({
+            content: {
+              request_id: randomUUID(), ok: false, data: { result: {
+                event_type: 'agui.stop_result', success: false, message: 'No active run',
+              } },
+            },
+            headers: { ...cors, 'cache-control': 'no-store' },
+          });
+        }
         if (historyRequest) {
           const url = new URL(request.url ?? request.path, 'http://localhost');
           const threadIds = url.searchParams.getAll('threadId');
@@ -266,7 +346,6 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
             headers: { ...cors, 'cache-control': 'no-store' },
           });
         }
-        const scope = scopeFor(principal, sessionScope);
         const raw = await request.json(options.maxBodyBytes, options.bodyTimeoutMs);
         // A replay lookup runs before the strict input validation so a client can
         // query a retained run without resending the original request.
@@ -275,22 +354,20 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
         if (replayByRunId) {
           const target = parseReplayTarget(raw);
           if (target) {
-            const found = await findRuns(scope, target);
+            const found = await findRun(scope, target);
             knownThread = found.thread;
             knownThreadId = target.threadId;
-            if (found.matches.length > 1) {
-              return new JsonResponse({
-                statusCode: 409,
-                content: { error: 'AMBIGUOUS_RUN', threadIds: found.matches.map(match => match.threadId).sort() },
-                headers: { ...cors, 'cache-control': 'no-store' },
-              });
-            }
-            const match = found.matches[0];
-            if (match) {
-              if (match.run.status === 'running')
+            if (found.run) {
+              if (found.run.status === 'running') {
+                const active = live.get(`${scope}:${target.threadId}`);
+                if (attachRunning && active?.runId === found.run.id) {
+                  checkReplayInput(raw, found.run, host.logger);
+                  return attachResponse(active, cors, request.signal);
+                }
                 throw new ProtocolHttpError(409, 'RUN_INTERRUPTED', 'Interrupted execution requires a new run id');
-              const run = runForIdReplay(raw, match.run, host.logger);
-              return replayResponse(match.threadId, run, cors);
+              }
+              const matchingInput = checkReplayInput(raw, found.run, host.logger);
+              return replayResponse(target.threadId, found.run, cors, matchingInput);
             }
             if (!hasMessagesField(raw)) throw new ProtocolHttpError(404, 'RUN_NOT_FOUND', 'Run not found');
           }
@@ -299,8 +376,15 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
         requireIdentifier(input.threadId, 'threadId'); requireIdentifier(input.runId, 'runId');
         const key = input.threadId;
         const local = `${scope}:${key}`;
-        if (live.has(local)) throw new ProtocolHttpError(409, 'RUN_ALREADY_ACTIVE', 'Thread already has an active run');
         const fingerprint = protocolFingerprint(input);
+        const active = live.get(local);
+        if (active) {
+          if (!attachRunning || active.runId !== input.runId)
+            throw new ProtocolHttpError(409, 'RUN_ALREADY_ACTIVE', 'Thread already has an active run');
+          if (active.fingerprint !== fingerprint)
+            throw new ProtocolHttpError(409, 'RUN_CONFLICT', 'Run id already used with different input');
+          return attachResponse(active, cors, request.signal);
+        }
         // Reuse the record read by the lookup instead of reading it twice.
         const previous = knownThreadId === key ? knownThread : await storage.get<ThreadRecord>(scope, key);
         const old = previous?.runs?.find(run => run.id === input.runId);
@@ -310,9 +394,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
             host.logger.warn('AG-UI replayed a run with a mismatched input fingerprint');
           }
           if (old.status === 'running') throw new ProtocolHttpError(409, 'RUN_INTERRUPTED', 'Interrupted execution requires a new run id');
-          // Older records lack the parent ID. Only a matching request can supply it.
-          const parentRunId = old.parentRunId ?? (old.fingerprint === fingerprint ? input.parentRunId : undefined);
-          return replayResponse(input.threadId, { ...old, parentRunId }, cors);
+          return replayResponse(input.threadId, old, cors, old.fingerprint === fingerprint ? input : undefined);
         }
         const openInterrupts = previous?.interrupts ?? [];
         const supplied = new Map(input.resume?.map(entry => [entry.interruptId, entry]) ?? []);
@@ -329,7 +411,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
         if (stopping) throw new ProtocolHttpError(503, 'SHUTTING_DOWN', 'Agent is shutting down');
         const lease = host.acquireSlot();
         const controller = new AbortController();
-        const journal = new ProtocolEventJournal<Event>(256, eventWindowBytes);
+        const journal = new ProtocolEventJournal<Event>(eventWindowEvents, Math.max(eventWindowBytes, maxOutputBytes));
         let done!: () => void;
         const finished = new Promise<void>(resolve => { done = resolve; });
         let releaseClaim!: () => void;
@@ -353,12 +435,12 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
         for (const failed of instances.values()) failed.delete(local);
         if (input.state === undefined) input.state = claimedPrior?.runs.at(-1)?.state ?? {};
         input.resume = [...supplied.values()].filter(entry => claimedPrior?.interrupts.some(interrupt => interrupt.id === entry.interruptId));
-        live.set(local, { cancel: () => controller.abort(), done: finished });
+        live.set(local, { threadId: key, runId: input.runId, fingerprint, cancel: () => controller.abort(), done: finished, journal });
         claims.delete(claim); releaseClaim();
         const events = journal.subscribe(0, request.signal);
         const cancel = () => controller.abort();
-        request.signal.addEventListener('abort', cancel, { once: true });
-        if (stopping || request.signal.aborted) cancel();
+        if (!detachOnDisconnect) request.signal.addEventListener('abort', cancel, { once: true });
+        if (stopping || (!detachOnDisconnect && request.signal.aborted)) cancel();
         const timeout = setTimeout(cancel, options.executionTimeoutMs ?? 120000); timeout.unref();
         void (async () => {
           let session: AguiSession | undefined;
@@ -370,7 +452,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
           try {
             session = new AguiSession(input, event => {
               outputBytes += Buffer.byteLength(JSON.stringify(event));
-              if (outputBytes > (options.maxOutputBytes ?? 1024 * 1024)) throw new Error('Run output limit');
+              if (outputBytes > maxOutputBytes) throw new Error('Run output limit');
               if (event.type === 'RUN_FINISHED' || event.type === 'RUN_ERROR') {
                 terminal = protocolSnapshot(event, eventWindowBytes);
               } else journal.publish(event);
@@ -456,11 +538,18 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
         const stream = (async function* () {
           try { for await (const event of events) yield encoder.encodeSSE(event); }
           catch { if (!request.signal.aborted) yield encoder.encodeSSE({ type: EventType.RUN_ERROR, message: 'Event history unavailable', code: 'HISTORY_LOST' }); }
-          finally { await events.return?.(); if (live.has(local)) { cancel(); await finished; } }
+          finally {
+            await events.return?.();
+            if (!detachOnDisconnect && live.has(local)) { cancel(); await finished; }
+          }
         })();
         const owned: AsyncIterableIterator<string> = {
           [Symbol.asyncIterator]() { return this; }, next: () => stream.next(),
-          async return() { cancel(); await events.return?.(); await finished; return stream.return(); },
+          async return() {
+            await events.return?.();
+            if (!detachOnDisconnect) { cancel(); await finished; }
+            return stream.return();
+          },
         };
         return new StreamingResponse(owned, { headers: { ...cors, 'cache-control': 'no-store', 'x-accel-buffering': 'no' } });
       } catch (error) { const failure = protocolFailure(error); Object.assign(failure.headers, cors); throw failure; }

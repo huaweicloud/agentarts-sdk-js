@@ -9,14 +9,15 @@
 | 方面 | A2A 1.0 | AG-UI 1.0 |
 | --- | --- | --- |
 | 传输 | 官方 JSON-RPC、HTTP+JSON REST、gRPC，共享任务引擎 | HTTP/SSE，官方 schema、分块转换、时序验证与客户端 reducer |
-| 基础 | 发现、发送、流式发送、查询、过滤分页、取消、活跃任务订阅 | 生命周期、文本、错误、取消；完成 run 的快照重放 |
-| 续接 | 同一 taskId 的 INPUT_REQUIRED / AUTH_REQUIRED 多轮消息，context、历史和 checkpoint | 新 runId + 相同 threadId 的 interrupt/resume，校验答案覆盖、重复与过期 |
+| 基础 | 发现、发送、流式发送、查询、过滤分页、取消、活跃任务订阅 | 生命周期、文本、错误、取消；完成 run 的快照重放与可选断连保活 |
+| 续接 | 同一 taskId 的 INPUT_REQUIRED / AUTH_REQUIRED 多轮消息，context、历史和 checkpoint | 新 runId + 相同 threadId 的 interrupt/resume，校验答案覆盖、重复与过期；可选的运行中接入 |
+| 运行生命周期 | — | 可选断连保活与运行中接入；`POST {path}/stop` 显式取消活跃 run |
 | 内容 | text/raw/url/data parts，文件 artifacts、append/lastChunk，MIME 协商 | 文本和多模态输入、工具调用/参数/结果、共享状态快照与 JSON Patch |
 | 扩展事件 | 扩展 URI 协商、required 校验和激活；业务解释扩展语义 | reasoning、activity、step、subagent、CUSTOM、RAW；包括官方 chunk 转换 |
 | Card / 推送 | 认证扩展 Card、签名/验签工具；Webhook 配置 CRUD/分页与投递 | 由应用回调产生业务结果与中断 |
 | 持久化 | 身份隔离的任务、幂等索引、checkpoint、推送配置 | 身份隔离的线程、近期 run 快照、状态、checkpoint、待处理 interrupts、独立线程历史 |
-| 扩展路由 | — | AgentArts `GET {path}/history`（非 AG-UI 标准，分页返回 AG-UI 消息） |
-| 调试回放 | — | `replayByRunId` 按 runId 取回已保留 run 的快照，默认关闭 |
+| 扩展路由 | — | AgentArts `GET {path}/history`、`POST {path}/stop`（非 AG-UI 标准；历史分页返回 AG-UI 消息） |
+| 调试回放 | — | `replayByRunId` 按 `threadId`+`runId` 取回已保留 run 的快照，默认关闭 |
 
 基于 `@a2a-js/sdk@1.3.0` 和 `@ag-ui/core/client/encoder@1.0.5`。这是具体版本的实现及本地互操作验收，不代表通过官方完整 TCK 或支持后续所有协议版本。A2A 不提供 0.3 兼容绑定。
 
@@ -137,7 +138,7 @@ Authorization: Bearer <token>
 
 响应为 `{ messages, pageIdx, pageSize, totalPages }`。`threadId` 必填；`pageIdx` 从 1 开始，默认 1、最大 10000；`pageSize` 默认 50、范围 1 至 1000。`totalPages` 为 1 至 10000，空会话返回一个空页。每页按时间从旧到新排列，客户端按页序读取即可还原对话。
 
-接口复用运行入口的认证与会话解析；历史按已验证身份、平台会话和 `threadId` 隔离，查询参数不能改变身份。只读接口不参与 run 或 resume 状态机，也不提供活跃 run 的网络重连。
+接口复用运行入口的认证与会话解析；历史按已验证身份、平台会话和 `threadId` 隔离，查询参数不能改变身份。只读接口不参与 run 或 resume 状态机，也不提供活跃 run 的网络重连；活跃 run 接入见下文的生命周期选项。
 
 未提供 `readHistory`（别名 `history`）时，协议层把已完成 run 的服务端校验结果记录在该线程的独立存储 scope 中，不受“仅保留最近 8 个 run”限制；默认复用 `storage`，可用 `historyStorage` 单独限制配额。历史写入是尽力而为，失败不会改变 run 结果。历史记录计入所选存储的条数上限，线程较多时应为历史单独配置存储，避免挤占 run 的保留空间。
 
@@ -153,17 +154,41 @@ Authorization: Bearer <token>
 POST /ag-ui
 Authorization: Bearer <token>
 
-{ "runId": "..." }
+{ "threadId": "...", "runId": "..." }
 ```
 
 命中后返回原有快照流：`RUN_STARTED`、`MESSAGES_SNAPSHOT`、`STATE_SNAPSHOT`，最后是 `RUN_FINISHED` 或 `RUN_ERROR`，不会调用 `execute`。
 
-- 查询限定在当前已验证身份、平台会话和 namespace 内。可选 `threadId` 直接定位线程；省略时扫描当前 scope 内保留的线程记录，会读取该 scope 的全部保留记录，因此只用于调试路径。
-- 开启后放宽输入必填项和指纹比较；请求带 `messages` 字段且规范化指纹不同时回放并记录警告。关闭时保持原有校验与 `409 RUN_CONFLICT` 行为。
-- 仅查询形式（请求没有 `messages` 字段）且 runId 未被保留时返回 `404 RUN_NOT_FOUND`，不会启动新 run。带完整 `RunAgentInput` 且 runId 未保留时仍按新 run 执行；空 `messages` 数组仍属于正常输入路径。
-- run 仍为 `running` 时返回 `409 RUN_INTERRUPTED`，不暴露不完整的进行中快照。
-- 未提供 `threadId` 且同一 runId 保留在多个线程时返回 `409 AMBIGUOUS_RUN` 及候选 `threadIds`。
+- `threadId` 是存储主键，必须提供；查询限定在当前已验证身份、平台会话和 namespace 内。
+- 开启后放宽 `messages`/`state`/`tools` 等输入必填项和指纹比较；请求带 `messages` 字段且规范化指纹不同时回放并记录警告。关闭时保持原有校验与 `409 RUN_CONFLICT` 行为。
+- 仅查询形式（请求没有 `messages` 字段）且 runId 未被保留时返回 `404 RUN_NOT_FOUND`，不会启动新 run。带完整 `RunAgentInput` 且 runId 未保留时仍按新 run 执行；空 `messages` 数组仍属于正常输入路径。缺少 `threadId` 时返回 `400 INVALID_INPUT`。
+- run 仍为 `running` 时，默认返回 `409 RUN_INTERRUPTED`，不暴露不完整的进行中快照；开启 `attachRunning` 并命中当前进程内活跃 run 时改为接入续流，见下文。
 - 仅能查询当前保留窗口内的 run（每个线程最多 8 条）；被淘汰的 run 返回 `404`。这里只做快照回放，不提供 token 级或持久化事件回放。
+
+### 断连保活、运行中接入与显式中止（AgentArts 扩展）
+
+`createAguiAgent` 提供两个默认关闭的生命周期选项，环境变量等开关由宿主读取后传入：
+
+- `detachOnDisconnect`：HTTP 连接关闭时只结束当前 SSE 订阅，不取消执行；run 继续运行并正常落盘为 `success`。默认 `false`，即断连取消。
+- `attachRunning`：允许 `threadId` 和 `runId` 相同的请求接入当前活跃 run，而不是返回 `409 RUN_ALREADY_ACTIVE`。完整 AG-UI 输入仍校验规范化指纹；同时开启 `replayByRunId` 时允许用 `{ threadId, runId }` 定位并放宽指纹比较。接入只订阅已有事件流，不再次调用 `execute`。
+
+接入流从已保留的第 1 个事件开始补发并继续接收直到终态。事件保留窗口默认最多 8192 条、字节上限取 `maxOutputBytes` 与 512 KiB 的较大值；超出时以 `RUN_ERROR` / `HISTORY_LOST` 明确告知，不会静默丢失。`executionTimeoutMs` 仍是硬超时。`live` 状态在进程内维护，多副本部署需要会话粘性或共享活跃状态。
+
+`POST {path}/stop`（默认 `/ag-ui/stop`，playground 为 `/ag-ui/playground/stop`）只执行 cancel，不引入 `intent` 字段：
+
+```http
+POST /ag-ui/stop
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{ "threadId": "t-1", "runId": "r-1" }
+```
+
+- 活跃 run：取消并等待落盘，返回 `200`，`{"request_id":"...","ok":true,"data":{"result":{"event_type":"agui.stop_result","threadId":"t-1","runId":"r-1","success":true,"outcome":{"type":"cancelled"}}}}`。
+- 已结束 run：返回 `200`，`{"request_id":"...","ok":false,"data":{"result":{"event_type":"agui.stop_result","success":false,"message":"No active run"}}}`。
+- runId 不存在：`404 RUN_NOT_FOUND`。接口复用运行入口的认证与平台会话解析；不负责取消已经以 interrupt 结束的暂停轮次。
+
+`attachRunning` 与 `detachOnDisconnect` 为独立选项；通常同时开启。未开启时保持原有关闭连接即取消、活跃 run 返回冲突的语义。
 
 文件 url 和 AG-UI provider/file 来源保持为引用，不自动下载、不读本地路径。需要消费文件时，应在业务侧增加大小、类型、来源与权限控制。structured data 支持 null；二进制 raw 使用官方 protobuf/ProtoJSON 编码。
 

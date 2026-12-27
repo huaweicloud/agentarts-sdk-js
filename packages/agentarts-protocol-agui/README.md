@@ -17,13 +17,13 @@ runtime.run();
 
 The full producer accepts validated multimodal input and all standard message roles. It supports tools/results, state snapshots/patches, interrupt/resume, reasoning/activity/subagent/step/custom/raw events and official chunk expansion. Official sequencing validation and state/message reduction run before durable completion.
 
-`context.interrupt(interrupts, checkpoint)` ends the run with an interrupt outcome. Resume using a new runId, the same threadId and an explicit answer for each pending interrupt. Checkpoints, state and completed snapshots survive reopening FileProtocolStorage. Active-run reconnect is not provided: interrupted execution requires a new runId and explicit business recovery.
+`context.interrupt(interrupts, checkpoint)` ends the run with an interrupt outcome. Resume using a new runId, the same threadId and an explicit answer for each pending interrupt. Checkpoints, state and completed snapshots survive reopening FileProtocolStorage. By default, disconnecting cancels the active run; with `detachOnDisconnect` and `attachRunning`, an in-flight run can outlive its HTTP stream and be attached again by the same threadId and runId. An interrupted execution still requires a new runId and explicit business recovery.
 
 `callTool` emits a tool invocation, never executes untrusted client code. Frontend results return in subsequent tool messages. Application code must authorize tools, state and privileged messages. Media references are preserved without automatic URL access.
 
-Authentication is required; identities are derived from verified credentials, not payload IDs. CORS is exact allowlist only. Disconnect requests cancellation and retains the shared runtime permit until cleanup really finishes. Output, replay, stored data and authentication are bounded. Local persistence supports optional AES-GCM; one OS process per directory, no distributed ownership guarantee.
+Authentication is required; identities are derived from verified credentials, not payload IDs. CORS is exact allowlist only. By default a disconnect requests cancellation and retains the shared runtime permit until cleanup really finishes; `detachOnDisconnect` decouples the execution from the HTTP stream while still retaining the permit until the run ends. Output, replay, stored data and authentication are bounded. Local persistence supports optional AES-GCM; one OS process per directory, no distributed ownership guarantee.
 
-`createAguiAdapter()` remains the legacy text-only convenience profile. Use createAguiAgent for the full producer. Example: `pnpm --filter agentarts-protocol-example start:full` after building and configuring AGENTARTS_PROTOCOL_TOKEN. See docs/cn/sdk_user_guide/runtime_protocols.md for limits and contracts. Packages are not yet published; cloud gateway and multi-instance deployment are unverified.
+`createAguiAdapter()` remains the legacy text-only convenience profile and keeps its existing disconnect-cancel behavior. Use createAguiAgent for the full producer and the lifecycle controls above. Example: `pnpm --filter agentarts-protocol-example start:full` after building and configuring AGENTARTS_PROTOCOL_TOKEN. See docs/cn/sdk_user_guide/runtime_protocols.md for limits and contracts. Packages are not yet published; cloud gateway and multi-instance deployment are unverified.
 
 ## History (AgentArts extension)
 
@@ -75,7 +75,8 @@ Authorization: Bearer <token>
   contain more messages than the requested `pageSize`, and invalid provider
   output is rejected.
 - The endpoint is read-only and does not participate in run or resume state. It
-  does not provide active-run reconnect.
+  does not provide active-run reconnect; use the lifecycle options below for an
+  active-run attach.
 
 ```ts
 import { AgentArtsRuntimeContext } from '@huaweicloud/agentarts-sdk/sdk/runtime';
@@ -106,32 +107,78 @@ itself and pass this option explicitly.
 POST /ag-ui
 Authorization: Bearer <token>
 
-{ "runId": "..." }
+{ "threadId": "...", "runId": "..." }
 ```
 
 The response is the existing snapshot stream: `RUN_STARTED`,
 `MESSAGES_SNAPSHOT`, `STATE_SNAPSHOT`, then `RUN_FINISHED` or `RUN_ERROR`. The
 agent's `execute` callback is not called.
 
-- The lookup stays inside the verified identity, platform session and namespace
-  that runs use. An optional `threadId` selects one thread directly; without it,
-  the current scope's retained thread records are scanned, which reads every
-  retained thread record and is therefore a debug-only path.
-- `replayByRunId` relaxes the input requirements and the fingerprint comparison.
-  When the request carries a `messages` field and its normalized fingerprint
-  differs, the run is replayed and a warning is logged. With the option disabled,
-  validation and `409 RUN_CONFLICT` behavior are unchanged.
+- `threadId` is the storage key and remains required. The lookup stays inside the
+  verified identity, platform session and namespace that runs use.
+- `replayByRunId` relaxes the other input requirements and the fingerprint
+  comparison. When the request carries a `messages` field and its normalized
+  fingerprint differs, the run is replayed and a warning is logged. With the
+  option disabled, validation and `409 RUN_CONFLICT` behavior are unchanged.
 - A lookup-only request (no `messages` field) whose `runId` is not retained
-  returns `404 RUN_NOT_FOUND` and never starts a run. A complete `RunAgentInput`
-  whose `runId` is not retained still starts a new run; an empty `messages`
-  array remains part of that normal input path.
-- A retained run that is still `running` returns `409 RUN_INTERRUPTED`; partial
-  live output is not exposed as a replay snapshot.
-- If the same `runId` is retained in several threads and no `threadId` was
-  supplied, the response is `409 AMBIGUOUS_RUN` with a `threadIds` array.
+  returns `404 RUN_NOT_FOUND` and never starts a run. A request missing
+  `threadId` returns `400 INVALID_INPUT`. A complete `RunAgentInput` whose `runId`
+  is not retained still starts a new run; an empty `messages` array remains part
+  of that normal input path.
+- A retained run that is still `running` returns `409 RUN_INTERRUPTED`; when
+  `attachRunning` is enabled and the run is live in this process, the request
+  attaches to it instead (see below).
 - Only retained runs can be looked up (currently up to eight per thread). Evicted
   runs return `404`. This is snapshot replay, not token-level or persisted event
   replay.
+
+## Detach, attach and stop (AgentArts extension)
+
+Two opt-in options decouple an AG-UI run from the HTTP connection:
+
+```ts
+createAguiAgent({
+  authenticate,
+  execute,
+  detachOnDisconnect: true, // default false: disconnect cancels the run
+  attachRunning: true,      // default false: active run returns 409
+})
+```
+
+`detachOnDisconnect` makes connection loss stop only the current SSE subscriber.
+The run continues to completion (or `executionTimeoutMs`) and is stored normally.
+`attachRunning` lets a request for the same `threadId` and `runId` join the live
+run and replay its retained events from the start, then continue streaming. A
+full AG-UI input must still match the original normalized fingerprint;
+`replayByRunId` allows a `{ threadId, runId }` attach target with its relaxed
+fingerprint check. Attaching never calls `execute` again.
+
+The live event window keeps up to 8192 events; its byte limit is the greater of
+`maxOutputBytes` and 512 KiB. If an attaching client falls behind that window,
+the stream reports `RUN_ERROR` with code `HISTORY_LOST` rather than silently
+dropping events. Live state is per process; multi-instance deployments need
+session affinity or a shared coordinator. A stored `running` record left behind
+by a process crash cannot be attached or stopped in the new process; host
+storage reconciliation or a new runId is required.
+
+`POST {path}/stop` (for example `/ag-ui/stop`; a custom `path` such as
+`/ag-ui/playground` yields `/ag-ui/playground/stop`) cancels one active run and
+only supports cancel:
+
+```http
+POST /ag-ui/stop
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{ "threadId": "t-1", "runId": "r-1" }
+```
+
+An active run is cancelled and awaited before the response:
+`{"request_id":"…","ok":true,"data":{"result":{"event_type":"agui.stop_result","threadId":"t-1","runId":"r-1","success":true,"outcome":{"type":"cancelled"}}}}`.
+A run that exists but is not active returns HTTP 200 with `ok: false` and
+`"No active run"`; an unknown run returns `404 RUN_NOT_FOUND`. The route uses the
+same authentication and platform-session checks as runs. It does not cancel a
+run that already ended with an interrupt and is waiting for an explicit resume.
 
 ## Terminal usage and public errors
 

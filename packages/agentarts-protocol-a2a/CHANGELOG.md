@@ -1,5 +1,13 @@
 # @huaweicloud/agentarts-protocol-a2a
 
+## 0.0.18
+
+### Patch Changes
+
+- agui run id
+- Updated dependencies
+  - @huaweicloud/agentarts-sdk@0.0.18
+
 ## 0.0.17
 
 ### Patch Changes

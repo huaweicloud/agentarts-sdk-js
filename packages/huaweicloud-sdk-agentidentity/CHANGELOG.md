@@ -1,5 +1,11 @@
 # @huaweicloud/huaweicloud-sdk-agentidentity
 
+## 0.0.10
+
+### Patch Changes
+
+- agui run id
+
 ## 0.0.9
 
 ### Patch Changes

@@ -93,7 +93,7 @@ it('keeps strict replay semantics when runId replay is disabled', async () => {
   expect(executions).toBe(1);
 });
 
-it('replays a stored run by runId alone and with an explicit threadId', async () => {
+it('replays a stored run by threadId and runId and requires threadId', async () => {
   let executions = 0;
   const { base } = await aguiServer((_input, context) => {
     executions += 1;
@@ -103,22 +103,23 @@ it('replays a stored run by runId alone and with an explicit threadId', async ()
   await events(await post(base, input('thread', 'run-1', [user('u1', 'hello')], { state: { count: 1 } })));
   expect(executions).toBe(1);
 
-  const byId = await events(await post(base, { runId: 'run-1' }));
-  expect(byId.map((event) => event.type)).toEqual([
+  const missing = await post(base, { runId: 'run-1' });
+  expect(missing.status).toBe(400);
+  await missing.json();
+
+  const byThread = await events(await post(base, { runId: 'run-1', threadId: 'thread' }));
+  expect(byThread.map((event) => event.type)).toEqual([
     EventType.RUN_STARTED,
     EventType.MESSAGES_SNAPSHOT,
     EventType.STATE_SNAPSHOT,
     EventType.RUN_FINISHED,
   ]);
-  expect(byId[0]).toMatchObject({ threadId: 'thread', runId: 'run-1' });
-  expect(byId[1].messages.map(({ role, content }: { role: string; content?: string }) => [role, content])).toEqual([
+  expect(byThread[0]).toMatchObject({ threadId: 'thread', runId: 'run-1' });
+  expect(byThread[1].messages.map(({ role, content }: { role: string; content?: string }) => [role, content])).toEqual([
     ['user', 'hello'],
     ['assistant', 'answer'],
   ]);
-  expect(byId[2].snapshot).toEqual({ count: 1 });
-
-  const byThread = await events(await post(base, { runId: 'run-1', threadId: 'thread' }));
-  expect(byThread[0]).toMatchObject({ threadId: 'thread', runId: 'run-1' });
+  expect(byThread[2].snapshot).toEqual({ count: 1 });
   expect(executions).toBe(1);
 });
 
@@ -129,11 +130,12 @@ it('returns 404 for an unknown lookup and still starts a new run', async () => {
     context.emitText('answer');
   }, { replayByRunId: true });
 
-  for (const body of [{ runId: 'missing' }, { runId: 'missing', threadId: 'thread' }]) {
-    const response = await post(base, body);
-    expect(response.status).toBe(404);
-    expect(await response.json()).toMatchObject({ error: 'RUN_NOT_FOUND' });
-  }
+  const missing = await post(base, { runId: 'missing' });
+  expect(missing.status).toBe(400);
+  await missing.json();
+  const targeted = await post(base, { runId: 'missing', threadId: 'thread' });
+  expect(targeted.status).toBe(404);
+  expect(await targeted.json()).toMatchObject({ error: 'RUN_NOT_FOUND' });
   expect(executions).toBe(0);
 
   const created = await events(await post(base, input('thread', 'run-new', [user('u1', 'hello')])));
@@ -189,7 +191,7 @@ it('does not replay a run that is still running', async () => {
   const stream = await post(base, input('thread', 'run-1', [user('u1', 'hello')]));
   try {
     await began;
-    const lookup = await post(base, { runId: 'run-1' });
+    const lookup = await post(base, { threadId: 'thread', runId: 'run-1' });
     expect(lookup.status).toBe(409);
     expect(await lookup.json()).toMatchObject({ error: 'RUN_INTERRUPTED' });
   } finally {
@@ -199,7 +201,7 @@ it('does not replay a run that is still running', async () => {
   expect(completed.at(-1)?.type).toBe(EventType.RUN_FINISHED);
 });
 
-it('reports ambiguous runIds across threads and accepts an explicit threadId', async () => {
+it('requires threadId to select a runId that repeats across threads', async () => {
   let executions = 0;
   const { base } = await aguiServer((_input, context) => {
     executions += 1;
@@ -209,12 +211,9 @@ it('reports ambiguous runIds across threads and accepts an explicit threadId', a
   await events(await post(base, input('thread-a', 'dup', [user('ua', 'alpha')])));
   await events(await post(base, input('thread-b', 'dup', [user('ub', 'beta')])));
 
-  const ambiguous = await post(base, { runId: 'dup' });
-  expect(ambiguous.status).toBe(409);
-  expect(await ambiguous.json()).toMatchObject({
-    error: 'AMBIGUOUS_RUN',
-    threadIds: ['thread-a', 'thread-b'],
-  });
+  const missing = await post(base, { runId: 'dup' });
+  expect(missing.status).toBe(400);
+  await missing.json();
 
   const targeted = await events(await post(base, { runId: 'dup', threadId: 'thread-b' }));
   expect(targeted[0]).toMatchObject({ threadId: 'thread-b', runId: 'dup' });
@@ -240,7 +239,7 @@ it('keeps replay lookup inside the verified identity and platform session', asyn
     { 'x-test-session': 'session-a' },
   ));
 
-  const same = await post(base, { runId: 'run-1' }, 'alice', { 'x-test-session': 'session-a' });
+  const same = await post(base, { threadId: 'thread', runId: 'run-1' }, 'alice', { 'x-test-session': 'session-a' });
   expect(same.status).toBe(200);
   await events(same);
 
@@ -249,7 +248,7 @@ it('keeps replay lookup inside the verified identity and platform session', asyn
     ['alice', { 'x-test-session': 'session-b' }],
     ['alice', {}],
   ] as const) {
-    const denied = await post(base, { runId: 'run-1' }, token, headers);
+    const denied = await post(base, { threadId: 'thread', runId: 'run-1' }, token, headers);
     expect(denied.status).toBe(404);
     expect(await denied.json()).toMatchObject({ error: 'RUN_NOT_FOUND' });
   }
@@ -264,11 +263,11 @@ it('returns 404 after the run has been evicted from the thread', async () => {
     await events(await post(base, input('thread', `run-${index}`, [user(`u${index}`, `question ${index}`)])));
   }
 
-  const evicted = await post(base, { runId: 'run-1' });
+  const evicted = await post(base, { threadId: 'thread', runId: 'run-1' });
   expect(evicted.status).toBe(404);
   expect(await evicted.json()).toMatchObject({ error: 'RUN_NOT_FOUND' });
 
-  const retained = await post(base, { runId: 'run-9' });
+  const retained = await post(base, { threadId: 'thread', runId: 'run-9' });
   expect(retained.status).toBe(200);
   await events(retained);
 });
@@ -281,7 +280,7 @@ it('replays retained failures as RUN_ERROR and validates the option', async () =
   const initial = await events(await post(base, input('thread', 'run-failed', [user('u1', 'hello')])));
   expect(initial.at(-1)?.type).toBe(EventType.RUN_ERROR);
 
-  const replay = await events(await post(base, { runId: 'run-failed' }));
+  const replay = await events(await post(base, { threadId: 'thread', runId: 'run-failed' }));
   expect(replay.at(-1)).toMatchObject({ type: EventType.RUN_ERROR, code: 'EXECUTION_FAILED' });
   expect(JSON.stringify(replay)).not.toContain('private failure');
 

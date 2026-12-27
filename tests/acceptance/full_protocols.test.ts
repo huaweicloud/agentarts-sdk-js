@@ -1158,7 +1158,7 @@ it.each([false, true])('preserves AG-UI parentRunId after restart (replayByRunId
   await first.close();
 
   const reopened = await aguiServer(execute, new FileProtocolStorage(dir), { replayByRunId });
-  const replay = await frames(await post(reopened.url, replayByRunId ? { runId: 'child' } : child));
+  const replay = await frames(await post(reopened.url, replayByRunId ? { threadId: 'thread', runId: 'child' } : child));
   expect(replay[0]).toMatchObject(started);
   expect(replay.at(-1).result).toBe('done');
   if (replayByRunId) {
@@ -1190,7 +1190,7 @@ it.each(['RUN_FINISHED', 'RUN_ERROR'])('recovers a legacy parent only from match
 
   const execute = vi.fn(() => {});
   const reopened = await aguiServer(execute, new FileProtocolStorage(dir), { replayByRunId: true });
-  for (const request of [{ runId: 'child' }, { ...child, parentRunId: 'other' }]) {
+  for (const request of [{ threadId: 'thread', runId: 'child' }, { ...child, parentRunId: 'other' }]) {
     const replay = await frames(await post(reopened.url, request));
     expect(replay[0]).not.toHaveProperty('parentRunId');
   }

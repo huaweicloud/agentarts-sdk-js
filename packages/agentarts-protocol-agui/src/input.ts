@@ -29,24 +29,24 @@ const sources: Record<string, ObjectSchema> = {
 
 /** Identifiers needed to find a stored run without validating a full AG-UI input. */
 export interface AguiReplayTarget {
+  readonly threadId: string;
   readonly runId: string;
-  readonly threadId?: string;
 }
 
 /**
- * Extract a replay target from a raw request body. This deliberately does not
- * require `messages`, so a client can look up a run by `runId` alone. Values are
- * never used for authentication or scope selection.
+ * Extract a replay target from a raw request body. `threadId` is the storage
+ * key and stays required, while `messages` is not needed by a lookup. Values
+ * are never used for authentication or scope selection.
  */
 export function parseReplayTarget(raw: unknown): AguiReplayTarget | undefined {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const value = raw as Record<string, unknown>;
-  if (typeof value.runId !== 'string') return undefined;
+  if (typeof value.runId !== 'string' || typeof value.threadId !== 'string') return undefined;
   try {
-    const runId = requireIdentifier(value.runId, 'runId');
-    if (value.threadId === undefined) return { runId };
-    if (typeof value.threadId !== 'string') return undefined;
-    return { runId, threadId: requireIdentifier(value.threadId, 'threadId') };
+    return {
+      threadId: requireIdentifier(value.threadId, 'threadId'),
+      runId: requireIdentifier(value.runId, 'runId'),
+    };
   } catch {
     return undefined;
   }

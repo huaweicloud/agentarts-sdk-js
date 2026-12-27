@@ -1,0 +1,354 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { once } from 'node:events';
+import type { AddressInfo } from 'node:net';
+import { AgentArtsRuntimeApp } from 'agentarts-sdk/sdk/runtime';
+import {
+  EventType, createAguiAgent, type AguiAgentOptions,
+} from '../../packages/agentarts-protocol-agui/src/index.js';
+
+const cleanup: Array<() => Promise<unknown>> = [];
+afterEach(async () => {
+  for (const close of cleanup.splice(0).reverse()) await close();
+});
+
+const authenticate = ({ headers }: { headers: Readonly<Record<string, unknown>> }) =>
+  headers.authorization === 'Bearer alice'
+    ? { tenantId: 'tenant', subject: 'alice' }
+    : headers.authorization === 'Bearer bob'
+      ? { tenantId: 'tenant', subject: 'bob' }
+      : null;
+
+async function aguiServer(
+  execute: AguiAgentOptions['execute'],
+  options: Partial<AguiAgentOptions> = {},
+) {
+  const app = new AgentArtsRuntimeApp();
+  app.use(createAguiAgent({ authenticate, execute, ...options }));
+  const server = app.run('127.0.0.1', 0);
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/ag-ui`;
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await app.shutdown();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  };
+  cleanup.push(close);
+  return { base, app, close };
+}
+
+async function frames(response: globalThis.Response) {
+  expect(response.status).toBe(200);
+  return (await response.text())
+    .split('\n\n')
+    .filter((frame) => frame.startsWith('data:'))
+    .map((frame) => JSON.parse(frame.slice(5).trim()));
+}
+
+function post(
+  base: string,
+  body: unknown,
+  signal: AbortSignal = AbortSignal.timeout(5000),
+) {
+  return fetch(base, {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer alice',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify(body),
+    signal,
+  });
+}
+
+const user = (id: string, content: string) => ({ id, role: 'user', content });
+const input = (threadId: string, runId: string, content: string) => ({
+  threadId, runId, messages: [user('u1', content)],
+});
+
+async function completedReplay(base: string, body: unknown) {
+  let last = '';
+  await vi.waitFor(async () => {
+    const response = await post(base, body);
+    last = await response.text();
+    expect(response.status, last).toBe(200);
+    expect(last).toContain('"type":"RUN_FINISHED"');
+  }, { timeout: 5000, interval: 20 });
+  return last.split('\n\n')
+    .filter((frame) => frame.startsWith('data:'))
+    .map((frame) => JSON.parse(frame.slice(5).trim()));
+}
+
+it('keeps an active run alive after disconnect when detachOnDisconnect is enabled', async () => {
+  let executions = 0;
+  let sawAbort = false;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const begun = new Promise<void>((resolve) => { started = resolve; });
+  const { base } = await aguiServer(async (_input, context) => {
+    executions += 1;
+    context.signal.addEventListener('abort', () => { sawAbort = true; }, { once: true });
+    context.emitText('working');
+    started();
+    await gate;
+    context.emitText(' done');
+  }, { detachOnDisconnect: true });
+
+  const body = input('thread', 'run-1', 'hello');
+  const abort = new AbortController();
+  await post(base, body, abort.signal);
+  await begun;
+  abort.abort();
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  expect(sawAbort).toBe(false);
+  release();
+
+  const replay = await completedReplay(base, body);
+  expect(replay.at(-1)).toMatchObject({
+    type: EventType.RUN_FINISHED,
+    outcome: { type: 'success' },
+  });
+  const snapshot = replay.find((event) => event.type === EventType.MESSAGES_SNAPSHOT);
+  expect(snapshot?.messages.at(-1)).toMatchObject({
+    role: 'assistant',
+    content: 'working done',
+  });
+  expect(executions).toBe(1);
+});
+
+it('attaches a reconnecting request to a detached run without executing again', async () => {
+  let executions = 0;
+  let sawAbort = false;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const begun = new Promise<void>((resolve) => { started = resolve; });
+  const { base } = await aguiServer(async (_input, context) => {
+    executions += 1;
+    context.signal.addEventListener('abort', () => { sawAbort = true; }, { once: true });
+    context.emitText('working');
+    started();
+    await gate;
+    context.emitText(' done');
+  }, { detachOnDisconnect: true, attachRunning: true });
+
+  const body = input('thread', 'run-1', 'hello');
+  const abort = new AbortController();
+  await post(base, body, abort.signal);
+  await begun;
+  abort.abort();
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  expect(sawAbort).toBe(false);
+
+  const conflict = await post(base, input('thread', 'run-1', 'changed'));
+  expect(conflict.status).toBe(409);
+  expect(await conflict.json()).toMatchObject({ error: 'RUN_CONFLICT' });
+
+  const attached = await post(base, body);
+  const attachedEvents = frames(attached);
+  release();
+  const events = await attachedEvents;
+
+  expect(events[0]).toMatchObject({
+    type: EventType.RUN_STARTED,
+    threadId: 'thread',
+    runId: 'run-1',
+  });
+  expect(events.filter((event) => event.type === EventType.TEXT_MESSAGE_CONTENT)
+    .map((event) => event.delta).join('')).toBe('working done');
+  expect(events.at(-1)).toMatchObject({
+    type: EventType.RUN_FINISHED,
+    outcome: { type: 'success' },
+  });
+  expect(executions).toBe(1);
+});
+
+it('attaches by replay target when replayByRunId and attachRunning are both enabled', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const begun = new Promise<void>((resolve) => { started = resolve; });
+  const { base } = await aguiServer(async (_input, context) => {
+    context.emitText('working');
+    started();
+    await gate;
+    context.emitText(' done');
+  }, { detachOnDisconnect: true, attachRunning: true, replayByRunId: true });
+
+  const abort = new AbortController();
+  await post(base, input('thread', 'run-1', 'hello'), abort.signal);
+  await begun;
+  abort.abort();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  const attached = await post(base, { threadId: 'thread', runId: 'run-1' });
+  const attachedEvents = frames(attached);
+  release();
+  const events = await attachedEvents;
+  expect(events.filter((event) => event.type === EventType.TEXT_MESSAGE_CONTENT)
+    .map((event) => event.delta).join('')).toBe('working done');
+  expect(events.at(-1)).toMatchObject({
+    type: EventType.RUN_FINISHED,
+    outcome: { type: 'success' },
+  });
+});
+
+it('retains enough live events for a long-running run to attach again', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const begun = new Promise<void>((resolve) => { started = resolve; });
+  const { base } = await aguiServer(async (_input, context) => {
+    for (let index = 0; index < 300; index += 1) context.emitText('x');
+    started();
+    await gate;
+    context.emitText('y');
+  }, { detachOnDisconnect: true, attachRunning: true });
+
+  const abort = new AbortController();
+  await post(base, input('thread', 'run-1', 'hello'), abort.signal);
+  await begun;
+  abort.abort();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  const attached = await post(base, input('thread', 'run-1', 'hello'));
+  const attachedEvents = frames(attached);
+  release();
+  const events = await attachedEvents;
+  expect(events.filter((event) => event.type === EventType.TEXT_MESSAGE_CONTENT)
+    .map((event) => event.delta).join('')).toBe('x'.repeat(300) + 'y');
+  expect(events.some((event) => event.type === EventType.RUN_ERROR)).toBe(false);
+  expect(events.at(-1)).toMatchObject({
+    type: EventType.RUN_FINISHED,
+    outcome: { type: 'success' },
+  });
+});
+
+it('keeps disconnect cancellation and active-run rejection as the default', async () => {
+  let executions = 0;
+  let failed = false;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const begun = new Promise<void>((resolve) => { started = resolve; });
+  const { base } = await aguiServer(async (_input, context) => {
+    executions += 1;
+    context.signal.addEventListener('abort', () => { failed = true; }, { once: true });
+    context.emitText('working');
+    started();
+    await Promise.race([
+      gate,
+      new Promise<void>((resolve) => context.signal.addEventListener('abort', () => resolve(), { once: true })),
+    ]);
+  });
+
+  const body = input('thread', 'run-1', 'hello');
+  const abort = new AbortController();
+  await post(base, body, abort.signal);
+  await begun;
+  const duplicate = await post(base, body);
+  expect(duplicate.status).toBe(409);
+  expect(await duplicate.json()).toMatchObject({ error: 'RUN_ALREADY_ACTIVE' });
+
+  abort.abort();
+  await vi.waitFor(() => expect(failed).toBe(true), { timeout: 5000 });
+  release();
+
+  const replay = await completedReplay(base, body);
+  expect(replay.at(-1)).toMatchObject({
+    type: EventType.RUN_FINISHED,
+    outcome: { type: 'cancelled' },
+  });
+  expect(executions).toBe(1);
+});
+
+it('stops an active run with the managed-chat-compatible envelope', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const begun = new Promise<void>((resolve) => { started = resolve; });
+  const { base } = await aguiServer(async (_input, context) => {
+    context.emitText('working');
+    started();
+    await Promise.race([
+      gate,
+      new Promise<void>((resolve) => context.signal.addEventListener('abort', () => resolve(), { once: true })),
+    ]);
+  });
+  const body = input('thread', 'run-1', 'hello');
+  const response = await post(base, body);
+  const running = frames(response);
+  await begun;
+
+  const stopped = await fetch(base + '/stop', {
+    method: 'POST',
+    headers: { authorization: 'Bearer alice', 'content-type': 'application/json' },
+    body: JSON.stringify({ threadId: 'thread', runId: 'run-1' }),
+    signal: AbortSignal.timeout(5000),
+  });
+  expect(stopped.status).toBe(200);
+  expect(await stopped.json()).toMatchObject({
+    request_id: expect.any(String),
+    ok: true,
+    data: { result: {
+      event_type: 'agui.stop_result', threadId: 'thread', runId: 'run-1',
+      success: true, outcome: { type: 'cancelled' },
+    } },
+  });
+  expect((await running).at(-1)).toMatchObject({
+    type: EventType.RUN_FINISHED,
+    outcome: { type: 'cancelled' },
+  });
+  release();
+
+  const inactive = await fetch(base + '/stop', {
+    method: 'POST',
+    headers: { authorization: 'Bearer alice', 'content-type': 'application/json' },
+    body: JSON.stringify({ threadId: 'thread', runId: 'run-1' }),
+    signal: AbortSignal.timeout(5000),
+  });
+  expect(inactive.status).toBe(200);
+  expect(await inactive.json()).toMatchObject({
+    request_id: expect.any(String),
+    ok: false,
+    data: { result: {
+      event_type: 'agui.stop_result', success: false, message: 'No active run',
+    } },
+  });
+});
+
+it('returns 404 for a stop on an unknown run and keeps stop authenticated', async () => {
+  const { base } = await aguiServer(() => {});
+  const missing = await fetch(base + '/stop', {
+    method: 'POST',
+    headers: { authorization: 'Bearer alice', 'content-type': 'application/json' },
+    body: JSON.stringify({ threadId: 'missing', runId: 'run-1' }),
+    signal: AbortSignal.timeout(5000),
+  });
+  expect(missing.status).toBe(404);
+  expect(await missing.json()).toMatchObject({ error: 'RUN_NOT_FOUND' });
+
+  const anonymous = await fetch(base + '/stop', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ threadId: 'missing', runId: 'run-1' }),
+    signal: AbortSignal.timeout(5000),
+  });
+  expect(anonymous.status).toBe(401);
+});
+
+it('validates the lifecycle options', () => {
+  expect(() => createAguiAgent({
+    authenticate,
+    execute: () => {},
+    detachOnDisconnect: 'yes' as never,
+  })).toThrow(TypeError);
+  expect(() => createAguiAgent({
+    authenticate,
+    execute: () => {},
+    attachRunning: 1 as never,
+  })).toThrow(TypeError);
+});
