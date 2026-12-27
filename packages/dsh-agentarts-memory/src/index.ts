@@ -59,17 +59,32 @@ const EXTRACT_ENABLED_ENV = 'DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED';
 const EXTRACT_TYPES_ENV = 'DSH_AGENTARTS_MEMORY_EXTRACT_TYPES';
 const EXTRACT_TYPES_HELP = `extract.types must be a subset of ${EXTRACT_EVENT_TYPES.join(', ')}`;
 
-/** Configuration accepted from the Cordis patch row. */
+/** A live setting reference (schemastery `.volatile()` field) or its plain value. */
+type Live<T> = T | { get(): T };
+
+/** Read the current value of a possibly-live field. */
+function liveOf<T>(value: Live<T> | undefined): T | undefined {
+  if (
+    value !== null &&
+    typeof value === 'object' &&
+    typeof (value as { get?: unknown }).get === 'function'
+  ) {
+    return (value as { get(): T }).get();
+  }
+  return value as T | undefined;
+}
+
+/** Configuration accepted from the Cordis patch row. Volatile fields arrive as live references. */
 export interface DshConfig extends DeploymentConfig {
   authType?: 'API_KEY' | 'IAM';
-  apiKey?: string;
+  apiKey?: Live<string>;
   /** Credential reference for the API key; defaults to {@link MEMORY_API_KEY_ENV}. */
-  apiKeyEnv?: string;
+  apiKeyEnv?: Live<string>;
   identity?: {
     mode?: IdentityMode;
   };
   extract?: {
-    enabled?: boolean;
+    enabled?: Live<boolean>;
     types?: string[];
   };
   memory?: RawMemoryConfig;
@@ -97,7 +112,7 @@ export function extractOptions(
     }
     enabled = /^(true|1)$/i.test(enabledRaw);
   } else {
-    enabled = config?.enabled === true;
+    enabled = liveOf(config?.enabled) === true;
   }
 
   const typesRaw = env[EXTRACT_TYPES_ENV];
@@ -133,39 +148,50 @@ export function extractOptions(
 
 /**
  * Settings namespace of this plugin's row: the id `cordis.patch.yml` inserts
- * and the key configuration surfaces address this plugin's config by. Changing
- * `spaceId` or `actorId` switches the *data scope* (which sessions and memories
- * exist and are visible); the plugin applies them only by restart, never
- * live — see the README's "切换数据范围" section before changing either.
+ * and the key configuration surfaces address this plugin's config by.
+ *
+ * Which fields are live and which are restart-scoped is deliberate:
+ * `endpoint`, `apiKey`, `apiKeyEnv` and the memory feature toggles are
+ * `.volatile()` — saving them in a configuration surface commits into the
+ * running fiber's references with no restart (a rotated key or a new
+ * endpoint reaches the next request). The data-scope keys (`spaceId`,
+ * `actorId`, `assistantId`, `authType`, `identity.mode`) stay non-volatile:
+ * the DSH settings write path refuses non-volatile fields, so they can only
+ * change through the profile patch + a plugin restart — exactly the safety
+ * the data-scope semantics require (see README "切换数据范围").
  */
 export const MEMORY_SETTINGS_NAMESPACE = 'dsh-agentarts-memory';
 
 export const Config = Schema.object({
   endpoint: Schema.string().description(
-    `AgentArts memory data-plane endpoint, e.g. https://memory.cn-southwest-2.huaweicloud-agentarts.com (or ${ENV_ENDPOINT}).`,
+    `AgentArts memory data-plane endpoint, e.g. https://memory.cn-southwest-2.huaweicloud-agentarts.com (or ${ENV_ENDPOINT}). Restart-scoped: edit the profile patch and restart, so in-flight sessions finish against the endpoint they started on.`,
   ),
   spaceId: Schema.string().description(
-    `AgentArts memory Space ID from the console (or ${ENV_SPACE_ID}). Changing it switches the data scope: existing sessions and memories stay in the old Space and become invisible until you switch back — effective only after a restart.`,
+    `AgentArts memory Space ID from the console (or ${ENV_SPACE_ID}). Changing it switches the data scope: existing sessions and memories stay in the old Space and become invisible until you switch back — effective only after a restart, so the field is not editable in settings surfaces; edit the profile patch instead.`,
   ),
   authType: Schema.union(['API_KEY', 'IAM'])
     .default('API_KEY')
-    .description('AgentArts memory data-plane authentication.'),
+    .description(
+      'AgentArts memory data-plane authentication. Restart-scoped: edit the profile patch.',
+    ),
   apiKey: Schema.string()
     .role('secret')
+    .volatile()
     .description(
-      'Literal AgentArts memory API key; prefer apiKeyEnv so no secret enters configuration files.',
+      'Literal AgentArts memory API key; prefer apiKeyEnv so no secret enters configuration files. Live: saving commits without a restart.',
     ),
   apiKeyEnv: Schema.string()
     .role('credential-ref')
     .default(MEMORY_API_KEY_ENV)
+    .volatile()
     .description(
-      `Credential reference resolved per request through the credentials service and the launch environment; defaults to ${MEMORY_API_KEY_ENV}.`,
+      `Credential reference resolved per request through the credentials service and the launch environment; defaults to ${MEMORY_API_KEY_ENV}. Live: saving commits without a restart.`,
     ),
   actorId: Schema.string().description(
-    `Static actor id, overridden by AGENTARTS_MEMORY_USER_ID; default (${DEFAULT_ACTOR_ID}). Changing it switches the visible memory scope to another user's; effective only after a restart.`,
+    `Static actor id, overridden by AGENTARTS_MEMORY_USER_ID; default (${DEFAULT_ACTOR_ID}). Changing it switches the visible memory scope to another user's; restart-scoped, so the field is not editable in settings surfaces.`,
   ),
   assistantId: Schema.string().description(
-    'Platform assistant id stamped on sessions and messages (default dsh).',
+    'Platform assistant id stamped on sessions and messages (default dsh). Restart-scoped.',
   ),
   identity: Schema.object({
     mode: Schema.union(['static', 'provider'])
@@ -180,8 +206,9 @@ export const Config = Schema.object({
   extract: Schema.object({
     enabled: Schema.boolean()
       .default(false)
+      .volatile()
       .description(
-        'Allow the memory service to extract memories from newly written session-log rows.',
+        'Allow the memory service to extract memories from newly written session-log rows. Live.',
       ),
     types: Schema.any().description(
       'Event types allowed to participate; defaults to all four; [] skips everything.',
@@ -190,22 +217,25 @@ export const Config = Schema.object({
   memory: Schema.object({
     enabled: Schema.boolean()
       .default(true)
+      .volatile()
       .description('Master switch of the memory features (session persistence keeps running).'),
-    timeoutMs: Schema.number(),
-    rerank: Schema.boolean(),
+    timeoutMs: Schema.number().volatile(),
+    rerank: Schema.boolean().volatile(),
     recall: Schema.object({
-      mode: Schema.union(['auto', 'tool', 'off']),
-      timeoutMs: Schema.number(),
-      topK: Schema.number(),
-      minScore: Schema.number(),
-      tokenBudget: Schema.number(),
-      cacheMs: Schema.number(),
-      minQueryChars: Schema.number(),
-      preferenceTokenBudget: Schema.number().description(
-        'Tokens reserved for standing preferences on the first admitted user input (0 disables).',
-      ),
+      mode: Schema.union(['auto', 'tool', 'off']).volatile(),
+      timeoutMs: Schema.number().volatile(),
+      topK: Schema.number().volatile(),
+      minScore: Schema.number().volatile(),
+      tokenBudget: Schema.number().volatile(),
+      cacheMs: Schema.number().volatile(),
+      minQueryChars: Schema.number().volatile(),
+      preferenceTokenBudget: Schema.number()
+        .volatile()
+        .description(
+          'Tokens reserved for standing preferences on the first admitted user input (0 disables).',
+        ),
     }),
-    tools: Schema.object({ enabled: Schema.boolean() }),
+    tools: Schema.object({ enabled: Schema.boolean().volatile() }),
   }).default({}),
 });
 
@@ -290,8 +320,10 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
   // The API key is a credential *reference* (credentialRef parity): the value
   // never enters configuration files, and resolution is per request — a key
   // stored or rotated through the credentials service reaches the next
-  // request without restarting this plugin.
-  const apiKeyRef = (config.apiKeyEnv?.trim() || MEMORY_API_KEY_ENV).trim();
+  // request without restarting this plugin. Both the literal key and the
+  // reference are live fields: a settings save commits them into the running
+  // fiber's references, and the reader below sees the new value immediately.
+  const apiKeyRef = (liveOf(config.apiKeyEnv)?.trim() || MEMORY_API_KEY_ENV).trim();
   if (!REF_NAME.test(apiKeyRef))
     throw new Error(`apiKeyEnv "${apiKeyRef}" is not a credential reference name`);
   const credentials = serviceOf(ctx, 'credentials') as
@@ -301,6 +333,8 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
       }
     | undefined;
   const resolveApiKey = async (): Promise<string | undefined> => {
+    const literal = liveOf(config.apiKey)?.trim();
+    if (literal) return literal;
     // A mounted credentials service is authoritative, including when it holds
     // no value for the reference; the environment is read only when the host
     // mounts no service.
@@ -310,7 +344,7 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     return envOf(apiKeyRef)?.trim() || undefined;
   };
   const apiKeyConfigured = async (): Promise<boolean> => {
-    if (config.apiKey?.trim()) return true;
+    if (liveOf(config.apiKey)?.trim()) return true;
     if (credentials?.describe !== undefined) {
       try {
         return (await credentials.describe(apiKeyRef))?.configured === true;
@@ -365,7 +399,7 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
   });
   const credentialProvider = new CredentialProvider({
     authType: config.authType,
-    apiKey: config.apiKey,
+    apiKey: liveOf(config.apiKey),
     resolveApiKey,
   });
   const client = new AgentArtsMemoryClient(endpoint, spaceId, credentialProvider);

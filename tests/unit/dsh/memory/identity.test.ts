@@ -194,16 +194,13 @@ async function mount(
       return () => {};
     },
   });
-  await ctx.plugin(
-    { name, inject, apply } as Parameters<Context['plugin']>[0],
-    Config({
-      spaceId: 'space-1',
-      apiKey: KEY,
-      endpoint: plane.url,
-      assistantId: 'cfg-bot',
-      ...extraConfig,
-    }) as DshConfig,
-  );
+  await ctx.plugin({ name, inject, apply, Config } as unknown as Parameters<Context['plugin']>[0], {
+    spaceId: 'space-1',
+    apiKey: KEY,
+    endpoint: plane.url,
+    assistantId: 'cfg-bot',
+    ...extraConfig,
+  });
   return {
     ctx,
     tools,
@@ -262,15 +259,12 @@ test('provider mode without the memoryIdentity service fails initialization', as
   });
   await assert.rejects(
     Promise.resolve(
-      ctx.plugin(
-        { name, inject, apply } as Parameters<Context['plugin']>[0],
-        Config({
-          spaceId: 'space-1',
-          apiKey: KEY,
-          endpoint: plane.url,
-          identity: { mode: 'provider' },
-        }) as DshConfig,
-      ),
+      ctx.plugin({ name, inject, apply, Config } as unknown as Parameters<Context['plugin']>[0], {
+        spaceId: 'space-1',
+        apiKey: KEY,
+        endpoint: plane.url,
+        identity: { mode: 'provider' },
+      }),
     ),
     /memoryIdentity/,
   );
@@ -287,15 +281,12 @@ test('a memoryIdentity service without resolve fails initialization', async (t) 
   ctx.provide('memoryIdentity', {});
   await assert.rejects(
     Promise.resolve(
-      ctx.plugin(
-        { name, inject, apply } as Parameters<Context['plugin']>[0],
-        Config({
-          spaceId: 'space-1',
-          apiKey: KEY,
-          endpoint: plane.url,
-          identity: { mode: 'provider' },
-        }) as DshConfig,
-      ),
+      ctx.plugin({ name, inject, apply, Config } as unknown as Parameters<Context['plugin']>[0], {
+        spaceId: 'space-1',
+        apiKey: KEY,
+        endpoint: plane.url,
+        identity: { mode: 'provider' },
+      }),
     ),
     /memoryIdentity/,
   );
@@ -633,12 +624,7 @@ test('static mode ignores a provided memoryIdentity service', async (t) => {
   await plane.ready;
   const mock = mockProvider();
   mock.bindings.set('session-s', { actorId: 'provider-actor' });
-  const { persistence, tools } = await mount(
-    t,
-    plane,
-    mock.service,
-    Config({ actorId: 'row-actor' }) as Record<string, unknown>,
-  );
+  const { persistence, tools } = await mount(t, plane, mock.service, { actorId: 'row-actor' });
 
   const writer = await persistence.create(header('session-s'));
   await writer.close();

@@ -63,30 +63,48 @@ export const ENV_RERANK = 'AGENTARTS_MEMORY_RERANK';
 /** Default actor id when neither the environment nor the config sets one. */
 export const DEFAULT_ACTOR_ID = 'dsh-user';
 
-/** Raw, unvalidated config row shape accepted by {@link resolveConfig}. */
+/**
+ * Raw, unvalidated config row shape accepted by {@link resolveConfig}. Fields
+ * may arrive as plain values or as schemastery volatile references
+ * (`{ get() }`); the resolvers unwrap both, so the declared types stay loose.
+ */
 export interface RawMemoryConfig {
-  enabled?: boolean;
-  timeoutMs?: number;
-  rerank?: boolean;
+  enabled?: unknown;
+  timeoutMs?: unknown;
+  rerank?: unknown;
   recall?: {
-    mode?: string;
-    timeoutMs?: number;
-    topK?: number;
-    minScore?: number;
-    tokenBudget?: number;
-    cacheMs?: number;
-    minQueryChars?: number;
-    preferenceTokenBudget?: number;
+    mode?: unknown;
+    timeoutMs?: unknown;
+    topK?: unknown;
+    minScore?: unknown;
+    tokenBudget?: unknown;
+    cacheMs?: unknown;
+    minQueryChars?: unknown;
+    preferenceTokenBudget?: unknown;
   };
-  tools?: { enabled?: boolean };
+  tools?: { enabled?: unknown };
+}
+
+/** Unwrap a schemastery volatile reference ({ get() }) into its current value. */
+function unwrap(value: unknown): unknown {
+  if (
+    value !== null &&
+    typeof value === 'object' &&
+    typeof (value as { get?: unknown }).get === 'function'
+  ) {
+    return (value as { get(): unknown }).get();
+  }
+  return value;
 }
 
 function asString(value: unknown, fallback = ''): string {
-  return typeof value === 'string' ? value.trim() : fallback;
+  const raw = unwrap(value);
+  return typeof raw === 'string' ? raw.trim() : fallback;
 }
 
 function asBool(value: unknown, fallback: boolean): boolean {
-  return typeof value === 'boolean' ? value : fallback;
+  const raw = unwrap(value);
+  return typeof raw === 'boolean' ? raw : fallback;
 }
 
 function asNumber(
@@ -94,8 +112,9 @@ function asNumber(
   fallback: number,
   { min = Number.NEGATIVE_INFINITY, max = Number.POSITIVE_INFINITY } = {},
 ): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
-  return Math.min(max, Math.max(min, value));
+  const raw = unwrap(value);
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback;
+  return Math.min(max, Math.max(min, raw));
 }
 
 /**

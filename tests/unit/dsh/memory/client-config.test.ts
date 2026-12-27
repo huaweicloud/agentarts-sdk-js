@@ -94,11 +94,14 @@ test('the summary line reports pending and configured states', () => {
   assert.match(summaryLine({}), /未配置/);
   assert.equal(
     summaryLine({ spaceId: 's1', endpoint: 'https://m.example.com' }),
-    's1 · https://m.example.com',
+    '密钥未配置（待配置状态：会话等待持久化服务）',
+    'restart-scoped coordinates do not appear in the volatile projection',
   );
+  assert.equal(summaryLine({ apiKey: 'k' }), 'API 密钥已配置');
+  assert.equal(summaryLine({ apiKeyEnv: 'MY_KEY' }), '凭证引用 MY_KEY');
 });
 
-test('the page renders all fields and the pending hint', () => {
+test('the page renders the live fields, the restart-scoped block and the pending hint', () => {
   const { component } = mountComponent();
   const page = component({
     view: 'page',
@@ -109,35 +112,43 @@ test('the page renders all fields and the pending hint', () => {
   });
   assert.equal(page.type, 'div');
   const text = JSON.stringify(page);
-  for (const key of [
-    'Space ID',
-    'Endpoint',
-    '认证方式',
-    'API Key',
-    '凭证引用',
-    '用户 ID',
-    '助手 ID',
-  ]) {
-    assert.ok(text.includes(key), `field label ${key}`);
+  // Live fields only: the form edits the volatile key fields.
+  for (const key of ['API Key', '凭证引用']) {
+    assert.ok(text.includes(key), `live field label ${key}`);
   }
-  assert.match(text, /待配置/);
-  // Every field carries its data-scope hint where the docs promise it.
+  // Inputs exist only for the two live fields, never for restart-scoped keys.
+  assert.equal((text.match(/"type":"input"/g) ?? []).length, 2);
+  assert.doesNotMatch(text, /"type":"select"/);
+  // Restart-scoped coordinates render as the guidance block, not inputs.
+  for (const key of ['Space ID', 'Endpoint', '认证方式', '用户 ID', '助手 ID']) {
+    assert.ok(text.includes(key), `restart field label ${key}`);
+  }
+  assert.match(text, /需通过配置文件修改/);
   assert.match(text, /数据范围/);
   assert.match(text, /记忆按用户隔离/);
+  assert.match(text, /尚无可用密钥/);
 });
 
-test('buildOps emits one ordered set per touched field', () => {
+test('without a form the page explains the bootstrap path instead of an empty page', () => {
+  const { component } = mountComponent();
+  const page = component({ view: 'page', form: undefined });
+  assert.match(JSON.stringify(page), /配置暂不可用/);
+  assert.match(JSON.stringify(page), /cordis\.patch\.yml/);
+});
+
+test('buildOps emits one ordered set per touched live field', () => {
   const { registration, require } = loadRegistration();
   const { buildOps } = registration.factory(require) as Exports;
   assert.deepEqual(buildOps({}), []);
-  assert.deepEqual(buildOps({ spaceId: 's1' }), [{ op: 'set', path: ['spaceId'], value: 's1' }]);
+  // Restart-scoped keys are not form fields: they never produce operations.
+  assert.deepEqual(buildOps({ spaceId: 's1' }), []);
+  assert.deepEqual(buildOps({ apiKey: 'k' }), [{ op: 'set', path: ['apiKey'], value: 'k' }]);
   // A field cleared back to empty is an explicit set of '' (unset semantics).
-  assert.deepEqual(buildOps({ endpoint: '' }), [{ op: 'set', path: ['endpoint'], value: '' }]);
-  const both = buildOps({ actorId: 'u9', apiKey: 'k' });
-  assert.equal(both.length, 2);
+  assert.deepEqual(buildOps({ apiKeyEnv: '' }), [{ op: 'set', path: ['apiKeyEnv'], value: '' }]);
+  const both = buildOps({ apiKeyEnv: 'REF', apiKey: 'k' });
   assert.deepEqual(
     both.map((op) => op.path[0]),
-    ['apiKey', 'actorId'],
+    ['apiKey', 'apiKeyEnv'],
     'field order follows FIELDS',
   );
 });
