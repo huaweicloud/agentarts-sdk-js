@@ -20,7 +20,7 @@ dsh plugin --profile tui add /absolute/path/to/huaweicloud-dsh-agentarts-memory-
 
 ### Desktop 配置方法
 
-本插件自带客户端半区：在 Desktop 插件管理页的 **设置** 标签页即可完成全部配置。表单可编辑所有字段（Space ID、接入点、认证方式、身份模式、用户 ID、助手 ID、API Key、凭证引用），**所有保存都是热生效**：保存提交进运行中插件的配置引用，插件逐请求重读，下一个请求即用新值。刚安装、尚未配置的插件在保存后约一秒内自动完成接线（注册持久化与记忆工具），全程无需重启、无需改配置文件。
+本插件自带客户端半区：在 Desktop 插件管理页的 **设置** 标签页即可完成全部配置。表单可编辑所有字段（记忆库 ID、接入地址、认证方式、API 密钥，以及「高级设置」中的凭证引用、用户身份、用户 ID 和助手 ID），**所有保存都是热生效**：保存提交进运行中插件的配置引用，插件逐请求重读，下一个请求即用新值。刚安装、尚未配置的插件在保存后约一秒内自动完成接线（注册持久化与记忆工具），全程无需重启、无需改配置文件。
 
 高级开关（`memory.*`、`extract.types` 等注册期结构参数）不在此表单中，仍通过 profile 补丁层配置：`$DSH_HOME/profiles/desktop/cordis.patch.yml`（默认 `~/.dsh/profiles/desktop/cordis.patch.yml`；文件不存在时创建，内容为 YAML 列表）。在列表中加入下列条目、填入你的参数后，重启 Desktop：
 

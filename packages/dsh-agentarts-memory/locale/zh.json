@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "AgentArts 记忆",
-    "description": "将 DSH 会话持久化到华为云 AgentArts，支持按会话日志提取记忆、自动召回和主动检索。安装后在插件「设置」页填写 Space ID、接入点和 API Key 并保存即自动开始工作（无需重启、无需改配置文件）。",
+    "description": "将 DSH 会话保存到华为云 AgentArts 记忆库，支持跨会话检索和召回。",
     "detail": "README.md"
   }
 }

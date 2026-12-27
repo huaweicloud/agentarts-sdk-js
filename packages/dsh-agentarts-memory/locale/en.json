@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "AgentArts memory",
-    "description": "Persist DSH sessions to Huawei Cloud AgentArts with optional log-based memory extraction, automatic recall and search. After installing, fill Space ID, endpoint and API key in the plugin's Settings page and save — the plugin starts working within a second (no restart, no config files).",
+    "description": "Save DSH sessions to a Huawei Cloud AgentArts memory space for cross-session search and recall.",
     "detail": "README.md"
   }
 }

@@ -89,7 +89,7 @@ export interface DshConfig extends Omit<DeploymentConfig, 'spaceId' | 'endpoint'
   };
   extract?: {
     enabled?: Live<boolean>;
-    types?: string[];
+    types?: Live<string[]>;
   };
   memory?: RawMemoryConfig;
 }
@@ -156,15 +156,10 @@ export function extractOptions(
  * Settings namespace of this plugin's row: the id `cordis.patch.yml` inserts
  * and the key configuration surfaces address this plugin's config by.
  *
- * Every field is `.volatile()` so the DSH settings write path accepts writes
- * for all of them and the Desktop form can own the whole configuration. Two
- * effect classes exist: `apiKey`/`apiKeyEnv` are re-read per request, so a
- * save reaches the next request with no restart (house-style
- * `resolveOptions`). The deployment coordinates (`endpoint`, `spaceId`,
- * `authType`, `actorId`, `assistantId`, `identity.mode`) are captured once at
- * activation — they take effect after the plugin row restarts, which the
- * configuration page triggers with its 应用&重启 button (save, then toggle
- * the row off and on through the plugin manager remote).
+ * The connection fields are volatile so the DSH settings service can
+ * update them in the running plugin. Operations read the current values
+ * through accessors. On first setup, the plugin starts its services once
+ * the required fields become available.
  */
 export const MEMORY_SETTINGS_NAMESPACE = 'dsh-agentarts-memory';
 
@@ -172,17 +167,17 @@ export const Config = Schema.object({
   endpoint: Schema.string()
     .volatile()
     .description(
-      `AgentArts memory data-plane endpoint, e.g. https://memory.cn-southwest-2.huaweicloud-agentarts.com (or ${ENV_ENDPOINT}). Takes effect after 应用&重启.`,
+      `AgentArts memory data-plane endpoint, e.g. https://memory.cn-southwest-2.huaweicloud-agentarts.com (or ${ENV_ENDPOINT}). Live: saving applies to subsequent requests.`,
     ),
   spaceId: Schema.string()
     .volatile()
     .description(
-      `AgentArts memory Space ID from the console (or ${ENV_SPACE_ID}). Data-scope key: switching it moves subsequent reads and writes to another Space — existing sessions and memories stay in the old Space and become invisible until you switch back. Takes effect after 应用&重启.`,
+      `AgentArts memory Space ID from the console (or ${ENV_SPACE_ID}). Data-scope key: switching it moves subsequent reads and writes to another Space — existing sessions and memories stay in the old Space and become invisible until you switch back. Live: saving applies to subsequent requests.`,
     ),
   authType: Schema.union(['API_KEY', 'IAM'])
     .default('API_KEY')
     .volatile()
-    .description('AgentArts memory data-plane authentication (IAM requires an HTTPS endpoint). Takes effect after 应用&重启.'),
+    .description('AgentArts memory data-plane authentication (IAM requires an HTTPS endpoint). Live: saving applies to subsequent requests.'),
   apiKey: Schema.string()
     .role('secret')
     .volatile()
@@ -199,12 +194,12 @@ export const Config = Schema.object({
   actorId: Schema.string()
     .volatile()
     .description(
-      `Static actor id, overridden by AGENTARTS_MEMORY_USER_ID; default (${DEFAULT_ACTOR_ID}). Memories are isolated per user, so switching it switches the visible scope. Takes effect after 应用&重启.`,
+      `Static actor id, overridden by AGENTARTS_MEMORY_USER_ID; default (${DEFAULT_ACTOR_ID}). Memories are isolated per user, so switching it switches the visible scope. Live: saving applies to subsequent requests.`,
     ),
   assistantId: Schema.string()
     .volatile()
     .description(
-      'Platform assistant id stamped on sessions and messages (default dsh); keep it the same when reading back what was written. Takes effect after 应用&重启.',
+      'Platform assistant id stamped on sessions and messages (default dsh); keep it the same when reading back what was written. Live: saving applies to subsequent requests.',
     ),
   identity: Schema.object({
     mode: Schema.union(['static', 'provider'])
@@ -214,7 +209,7 @@ export const Config = Schema.object({
         'static: use AGENTARTS_MEMORY_USER_ID, then actorId, then ' +
           `${DEFAULT_ACTOR_ID}. provider: resolve the actor per DSH session id from the ` +
           `"${MEMORY_IDENTITY_SERVICE}" Cordis service (MemoryIdentityProvider); unresolvable ` +
-          'or conflicting identities refuse the operation instead of falling back. Takes effect after 应用&重启.',
+          'or conflicting identities refuse the operation instead of falling back. Live: saving applies to subsequent requests.',
       ),
   }).description('How the platform identity of a session is selected.'),
   extract: Schema.object({

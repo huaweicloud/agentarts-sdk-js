@@ -6,8 +6,8 @@
  *
  * esbuild (a transitive devDependency of vitest) strips the TypeScript
  * syntax; this script then appends the factory head that runs the file's
- * body once and returns module.exports. React is a module-table word the
- * factory requires at call time, so no dependency bundling is needed.
+ * body once and returns module.exports. React and the UI primitives resolve
+ * from DSH's module table. The settings stylesheet is scoped to the plugin.
  */
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -34,6 +34,7 @@ if (esbuildEntry === undefined)
 const { transformSync } = createRequire(import.meta.url)(esbuildEntry);
 
 const source = readFileSync(resolve(here, '../src/client/index.ts'), 'utf8');
+const css = readFileSync(resolve(here, '../src/client/settings.css'), 'utf8');
 // A plain script body (no module wrapper): exports go through the moduleExports
 // bridge the source maintains, and the registration wrapper owns the factory.
 const { code } = transformSync(source, { loader: 'ts', format: 'cjs', target: 'es2022' });
@@ -41,6 +42,7 @@ const { code } = transformSync(source, { loader: 'ts', format: 'cjs', target: 'e
 mkdirSync(resolve(here, '../dist/client'), { recursive: true });
 const id = '@huaweicloud/dsh-agentarts-memory';
 const registration = `window.__ModuleLoader__.load({id:${JSON.stringify(id)},factory:require=>{var module={exports:{}};var exports=module.exports;
+const memorySettingsCss=${JSON.stringify(css)};
 ${code}
 ;return module.exports;},meta:()=>({})});
 `;

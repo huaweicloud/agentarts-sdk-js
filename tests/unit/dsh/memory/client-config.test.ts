@@ -47,17 +47,20 @@ function loadRegistration() {
   let hooksIndex = 0;
   let rerender: () => void = () => {};
   const react = {
+    useId: () => 'settings-test',
     createElement: (
       type: unknown,
       props: Record<string, unknown> | null,
       ...children: unknown[]
     ) => ({ type, props, children }),
-    useState: <S>(initial: S): [S, (value: S) => void] => {
+    useSyncExternalStore: <S>(_subscribe: unknown, getSnapshot: () => S): S => getSnapshot(),
+    useState: <S>(initial: S): [S, (value: S | ((previous: S) => S)) => void] => {
       const slot = hooks[hooksIndex] ?? { value: initial };
       hooks[hooksIndex] = slot;
       hooksIndex += 1;
-      const setter = (value: S): void => {
-        slot.value = typeof value === 'function' ? (value as (prev: S) => S)(slot.value) : value;
+      const setter = (value: S | ((previous: S) => S)): void => {
+        slot.value =
+          typeof value === 'function' ? (value as (prev: S) => S)(slot.value as S) : value;
         rerender();
       };
       return [slot.value as S, setter];
@@ -65,6 +68,7 @@ function loadRegistration() {
   };
   const require = (id: string): unknown => {
     if (id === 'react') return react;
+    if (id === '@deepseek-ai/dsh-client-ui-primitives/client') return { Button: 'button' };
     throw new Error(`unexpected module-table word: ${id}`);
   };
   new Function('require', code)(require);
@@ -87,48 +91,72 @@ type Exports = {
   ROW_ID: string;
   ROW_CONFIG_KEY: string;
   BUNDLE_CONFIG_KEY: string;
-  FIELDS: ReadonlyArray<{ key: string; type?: string }>;
+  FIELDS: ReadonlyArray<{ key: string }>;
   buildOps: (draft: Record<string, string>) => Array<{ op: string; path: string[]; value: string }>;
-  summaryLine: (value: Record<string, unknown> | undefined) => string;
+  summaryLine: (value: Record<string, unknown> | undefined, t: (key: string) => string) => string;
+};
+
+type Snapshot = {
+  status: 'loading' | 'ready' | 'unavailable';
+  value: Record<string, unknown> | undefined;
+  revision?: number;
+  writable: boolean;
 };
 
 type Form = {
-  state: {
-    status: string;
-    value: Record<string, unknown> | undefined;
-    revision?: number;
-    writable: boolean;
-  };
+  getSnapshot: () => Snapshot;
+  subscribe: (listener: () => void) => () => void;
   mutate: (ops: ReadonlyArray<unknown>, revision?: number) => Promise<boolean>;
 };
 
-type Component = (props: { view: 'summary' | 'page'; form?: Form }) => Element;
+type Slot = { name: string; key: string; locale: string; inject: () => Form };
+type Component = (
+  props: { view: 'summary' | 'page'; t: (key: string) => string } & Form,
+) => Element;
 
-function mountComponent(): {
-  component: Component;
-  slot: { name: string; key: string };
-  bundleSlot: { name: string; key: string };
-  setRerender: (fn: () => void) => void;
-  resetHooks: () => void;
-} {
+function mountComponent(
+  snapshot: Snapshot = { status: 'ready', value: {}, revision: 1, writable: true },
+  mutate: Form['mutate'] = async () => true,
+) {
   const { registration, require, setRerender, resetHooks } = loadRegistration();
   const clientExports = registration.factory(require) as Exports;
-  const registered: Array<{ opts: { name: string; key: string }; comp: Component }> = [];
+  const registered: Array<{ opts: Slot; comp: Component }> = [];
+  const dictionaries: Record<string, Record<string, Record<string, string>>> = {};
   clientExports.apply({
+    effect: (install: () => () => void) => install(),
+    locale: {
+      register: (namespace: string, copy: Record<string, Record<string, string>>) => {
+        dictionaries[namespace] = copy;
+        return () => {
+          delete dictionaries[namespace];
+        };
+      },
+    },
+    configForms: {
+      get: (namespace: string): Form => {
+        assert.equal(namespace, 'dsh-agentarts-memory');
+        return { getSnapshot: () => snapshot, subscribe: () => () => {}, mutate };
+      },
+    },
     slots: {
-      inject: (name: string, register: () => unknown) => {
+      inject: (_name: string, register: () => unknown) => {
         registered.push(register() as (typeof registered)[number]);
       },
-      register: (opts: { name: string; key: string }, comp: Component) => ({ opts, comp }),
+      register: (opts: Slot, comp: Component) => ({ opts, comp }),
     },
   });
   assert.equal(registered.length, 2, 'bundle.config and row.config both register');
-  const row = registered.find(entry => entry.opts.name === 'plugins.row.config');
-  const bundle = registered.find(entry => entry.opts.name === 'plugins.bundle.config');
+  const row = registered.find((entry) => entry.opts.name === 'plugins.row.config');
+  const bundle = registered.find((entry) => entry.opts.name === 'plugins.bundle.config');
   assert.ok(row !== undefined, 'row.config registration present');
   assert.ok(bundle !== undefined, 'bundle.config registration present');
   return {
-    component: row.comp,
+    renderBundle: (locale = 'zh') =>
+      bundle.comp({
+        view: 'page',
+        t: (key) => dictionaries[bundle.opts.locale]![locale]![key]!,
+        ...bundle.opts.inject(),
+      }),
     slot: row.opts,
     bundleSlot: bundle.opts,
     setRerender,
@@ -140,11 +168,7 @@ test('the built registration targets this package and both config slots', () => 
   const { registration, require } = loadRegistration();
   assert.equal(registration.id, '@huaweicloud/dsh-agentarts-memory');
   const clientExports = registration.factory(require) as Exports;
-  assert.deepEqual(
-    [...clientExports.inject],
-    ['slots'],
-    'the Loader entry must inject the slots service or ctx.slots is undefined',
-  );
+  assert.deepEqual([...clientExports.inject], ['slots', 'configForms', 'locale']);
   assert.equal(clientExports.ROW_ID, 'dsh-agentarts-memory');
   assert.equal(
     clientExports.ROW_CONFIG_KEY,
@@ -152,6 +176,7 @@ test('the built registration targets this package and both config slots', () => 
   );
   assert.equal(clientExports.BUNDLE_CONFIG_KEY, '@huaweicloud/dsh-agentarts-memory');
   const { slot, bundleSlot } = mountComponent();
+  assert.equal(bundleSlot.inject(), slot.inject(), 'both views share the same configuration form');
   assert.equal(slot.name, 'plugins.row.config');
   assert.equal(slot.key, '@huaweicloud/dsh-agentarts-memory#dsh-agentarts-memory');
   assert.equal(bundleSlot.name, 'plugins.bundle.config');
@@ -162,45 +187,32 @@ test('the built registration targets this package and both config slots', () => 
   );
 });
 
-test('the summary line reports pending and configured states', () => {
+test('the summary reports the destination without disclosing credentials', () => {
   const { registration, require } = loadRegistration();
   const { summaryLine } = registration.factory(require) as Exports;
-  assert.equal(summaryLine(undefined), '');
-  assert.match(summaryLine({}), /未配置/);
+  const t = (key: string): string =>
+    ({ spaceId: 'Space ID', unconfigured: 'Setup required' })[key]!;
+  assert.equal(summaryLine(undefined, t), '');
+  assert.equal(summaryLine({}, t), 'Setup required');
   assert.equal(
-    summaryLine({ spaceId: 's1', endpoint: 'https://m.example.com' }),
-    'Space s1 · 密钥未配置',
-    'all fields are volatile now, so the projection carries the coordinates',
-  );
-  assert.equal(
-    summaryLine({ spaceId: 's1', endpoint: 'https://m.example.com', apiKey: 'k' }),
-    'Space s1 · API 密钥已配置',
-  );
-  assert.equal(
-    summaryLine({ spaceId: 's1', endpoint: 'https://m.example.com', apiKeyEnv: 'MY_KEY' }),
-    'Space s1 · 凭证引用 MY_KEY',
+    summaryLine({ spaceId: 's1', endpoint: 'https://m.example.com', apiKey: 'private-key' }, t),
+    'Space ID · s1',
   );
 });
 
-test('the page renders every editable field', () => {
-  const { component } = mountComponent();
-  const page = component({
-    view: 'page',
-    form: {
-      state: { status: 'ready', value: {}, revision: 1, writable: true },
-      mutate: async () => true,
-    },
-  });
-  assert.equal(page.type, 'div');
+test('the bundle page renders all fields using the injected form', () => {
+  const { renderBundle } = mountComponent();
+  const page = renderBundle();
+  assert.equal(page.type, 'form');
   const text = JSON.stringify(page);
   for (const key of [
-    'Space ID',
-    '接入点',
+    '记忆库 ID',
+    '接入地址',
     '认证方式',
-    '身份模式',
+    '用户身份',
     '用户 ID',
     '助手 ID',
-    'API Key',
+    'API 密钥',
     '凭证引用',
   ]) {
     assert.ok(text.includes(key), `field label ${key}`);
@@ -211,16 +223,50 @@ test('the page renders every editable field', () => {
   // The restart guidance block is gone: every save is hot.
   assert.doesNotMatch(text, /需通过配置文件修改/);
   assert.doesNotMatch(text, /应用并重启/);
-  assert.match(text, /插件尚未完成配置/);
-  assert.match(text, /无需重启/);
+  assert.match(text, /填写记忆库信息，配置认证后保存/);
+  assert.ok(deepFind(page, (el) => el.type === 'details'));
 });
 
-test('without a form the page explains the state instead of an empty page', () => {
-  const { component } = mountComponent();
-  const page = component({ view: 'page', form: undefined });
+test('the bundle page explains an unavailable settings namespace', () => {
+  const { renderBundle } = mountComponent({
+    status: 'unavailable',
+    value: undefined,
+    writable: false,
+  });
+  const page = renderBundle();
   const text = JSON.stringify(page);
-  assert.match(text, /配置暂不可用/);
+  assert.match(text, /设置暂不可用/);
   assert.doesNotMatch(text, /cordis\.patch\.yml/);
+});
+
+test('the form follows DSH language and does not render the saved key as an input value', () => {
+  const { renderBundle } = mountComponent({
+    status: 'ready',
+    value: { apiKey: 'stored-secret' },
+    writable: true,
+  });
+  const page = renderBundle('en');
+  const password = deepFind(page, (el) => el.type === 'input' && el.props?.type === 'password');
+  assert.equal(password?.props?.value, '');
+  assert.match(String(password?.props?.placeholder), /Saved/);
+  assert.match(JSON.stringify(page), /Advanced settings/);
+  assert.doesNotMatch(JSON.stringify(page), /stored-secret/);
+});
+
+test('IAM explains its launch requirements and omits API-key inputs', () => {
+  const { renderBundle } = mountComponent({
+    status: 'ready',
+    value: { authType: 'IAM' },
+    writable: true,
+  });
+  const page = renderBundle();
+  assert.match(JSON.stringify(page), /接入地址须使用 HTTPS/);
+  for (const field of ['apiKey', 'apiKeyEnv']) {
+    assert.equal(
+      deepFind(page, (el) => el.type === 'input' && el.props?.name === field),
+      undefined,
+    );
+  }
 });
 
 test('buildOps emits one ordered set per touched field, nested paths included', () => {
@@ -242,40 +288,36 @@ test('buildOps emits one ordered set per touched field, nested paths included', 
 });
 
 test('a save is one hot mutation, no restart anywhere', async () => {
-  const { component, setRerender, resetHooks } = mountComponent();
   const mutateCalls: Array<[ReadonlyArray<unknown>, number | undefined]> = [];
-  const form: Form = {
-    state: { status: 'ready', value: { spaceId: 's1' }, revision: 7, writable: true },
-    mutate: async (ops, revision) => {
+  const { renderBundle, setRerender, resetHooks } = mountComponent(
+    { status: 'ready', value: { spaceId: 's1' }, revision: 7, writable: true },
+    async (ops, revision) => {
       mutateCalls.push([ops, revision]);
       return true;
     },
-  };
-  let tree: Element;
-  const render = (): Element => {
+  );
+  let tree = renderBundle();
+  setRerender(() => {
     resetHooks();
-    tree = component({ view: 'page', form });
-    return tree;
-  };
-  setRerender(render);
-  render();
+    tree = renderBundle();
+  });
 
   // Edit the Space ID (the first input) to a new value and save.
-  const spaceInput = deepFind(tree, el => el.type === 'input');
+  const spaceInput = deepFind(tree, (el) => el.type === 'input');
   assert.ok(spaceInput !== undefined, 'spaceId input rendered');
-  (spaceInput.props!.onChange as (event: { target: { value: string } }) => void)({
-    target: { value: 's2' },
+  (spaceInput.props!.onChange as (event: { currentTarget: { value: string } }) => void)({
+    currentTarget: { value: 's2' },
   });
-  const button = deepFind(tree, el => el.type === 'button');
+  const button = deepFind(tree, (el) => el.type === 'button');
   assert.ok(button !== undefined, 'save button rendered');
-  assert.equal(button.children[0], '保存配置', 'one hot save button, no restart label');
-  (button.props!.onClick as () => void)();
+  assert.equal(button.children[0], '保存设置');
+  (tree.props!.onSubmit as (event: { preventDefault(): void }) => void)({ preventDefault() {} });
 
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(mutateCalls.length, 1);
   assert.equal(mutateCalls[0]![1], 7, 'revision fenced');
   assert.deepEqual(mutateCalls[0]![0], [{ op: 'set', path: ['spaceId'], value: 's2' }]);
-  assert.match(JSON.stringify(tree), /立即生效/);
+  assert.match(JSON.stringify(tree), /已保存，后续请求将使用新设置/);
 });
 
 test('the registration rebuilds reproducibly', () => {
