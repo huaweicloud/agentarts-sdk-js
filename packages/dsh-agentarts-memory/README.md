@@ -16,7 +16,23 @@
 dsh plugin --profile tui add /absolute/path/to/huaweicloud-dsh-agentarts-memory-0.1.0.tgz
 ```
 
-安装后插件会以 `AgentArts 记忆`（`AgentArts memory`）显示。未配置 Space ID、数据面地址或 API Key 时，插件不会报错卸载，而是进入待配置状态：日志会列出缺失的配置项和对应的环境变量，此时不注册任何功能，会话等待持久化服务就绪。在插件配置（Desktop 的插件配置页或 TUI 的 `cordis.patch.yml`）中补齐参数并保存后，插件自动重启并生效。配置值已填写但格式非法（例如数据面地址不是 HTTPS origin）时仍会在启动时报错。
+安装后插件会以 `AgentArts 记忆`（`AgentArts memory`）显示。未配置 Space ID、数据面地址或 API Key 时，插件不会报错卸载，而是进入待配置状态：日志会列出缺失的配置项和对应的环境变量，此时不注册任何功能，会话等待持久化服务就绪。配置值已填写但格式非法（例如数据面地址不是 HTTPS origin）时仍会在启动时报错。
+
+### Desktop 配置方法
+
+Desktop 的插件管理页目前不提供本插件的配置表单（第三方纯宿主插件没有客户端半区，配置页需要插件提供客户端 UI）。Desktop 用户通过 profile 的补丁层配置，编辑 `$DSH_HOME/profiles/desktop/cordis.patch.yml`（默认 `~/.dsh/profiles/desktop/cordis.patch.yml`；文件不存在时创建，内容为 YAML 列表）。在列表中加入下列条目、填入你的参数后，重启 Desktop：
+
+```yaml
+- id: dsh-agentarts-memory
+  config:
+    spaceId: your-space-id
+    endpoint: https://memory.cn-southwest-2.huaweicloud-agentarts.com
+    authType: API_KEY
+    apiKey: your-api-key
+    actorId: your-user-id
+```
+
+也可以在启动 Desktop 的环境中设置 `AGENTARTS_MEMORY_SPACE_ID`、`AGENTARTS_MEMORY_DATA_ENDPOINT`、`AGENTARTS_MEMORY_API_KEY` 等环境变量，优先级高于配置项。宿主日志位于 Desktop 应用日志目录（Linux 下通常在应用 userData 的 `logs` 目录），待配置提示关键字为 `setup pending`。
 
 首次安装需要从 npm 下载依赖。默认使用 API Key 认证。在启动 DSH 的进程环境中设置以下变量。将示例值替换为你的记忆库配置，数据面地址使用记忆库所在区域的 HTTPS 地址。
 
@@ -55,16 +71,16 @@ dsh --profile tui
 
 ### 认证和部署参数
 
-| 环境变量 | 配置项 | 用途 |
-| --- | --- | --- |
-| `AGENTARTS_MEMORY_SPACE_ID` | `spaceId` | 必填，记忆库 Space ID |
-| `AGENTARTS_MEMORY_DATA_ENDPOINT` | `endpoint` | 必填，数据面 HTTPS 地址或域名 |
-| `HUAWEICLOUD_SDK_MEMORY_API_KEY` | `apiKey` | `authType: API_KEY` 时必填，建议通过环境变量提供 |
-| `HUAWEICLOUD_SDK_REGION` | — | IAM 签名区域，未设置时依次读取 `HUAWEICLOUD_REGION`、`OS_REGION_NAME`，默认 `cn-southwest-2` |
-| `AGENTARTS_MEMORY_USER_ID` | `actorId` | 仅在 `static` 模式下指定用户 |
-| `AGENTARTS_MEMORY_RERANK` | `memory.rerank` | 开启或关闭检索重排，默认开启 |
-| `DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED` | `extract.enabled` | 开启或关闭记忆提取，默认关闭 |
-| `DSH_AGENTARTS_MEMORY_EXTRACT_TYPES` | `extract.types` | 用英文逗号分隔的事件类型 |
+| 环境变量                               | 配置项            | 用途                                                                                         |
+| -------------------------------------- | ----------------- | -------------------------------------------------------------------------------------------- |
+| `AGENTARTS_MEMORY_SPACE_ID`            | `spaceId`         | 必填，记忆库 Space ID                                                                        |
+| `AGENTARTS_MEMORY_DATA_ENDPOINT`       | `endpoint`        | 必填，数据面 HTTPS 地址或域名                                                                |
+| `HUAWEICLOUD_SDK_MEMORY_API_KEY`       | `apiKey`          | `authType: API_KEY` 时必填，建议通过环境变量提供                                             |
+| `HUAWEICLOUD_SDK_REGION`               | —                 | IAM 签名区域，未设置时依次读取 `HUAWEICLOUD_REGION`、`OS_REGION_NAME`，默认 `cn-southwest-2` |
+| `AGENTARTS_MEMORY_USER_ID`             | `actorId`         | 仅在 `static` 模式下指定用户                                                                 |
+| `AGENTARTS_MEMORY_RERANK`              | `memory.rerank`   | 开启或关闭检索重排，默认开启                                                                 |
+| `DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED` | `extract.enabled` | 开启或关闭记忆提取，默认关闭                                                                 |
+| `DSH_AGENTARTS_MEMORY_EXTRACT_TYPES`   | `extract.types`   | 用英文逗号分隔的事件类型                                                                     |
 
 非空环境变量优先于对应配置项，只有 API Key 优先使用非空的 `apiKey`。开关类环境变量接受 `true`、`false`、`1` 和 `0`。
 
@@ -80,11 +96,11 @@ dsh --profile tui
 
 `memory.enabled` 默认为 `true`。设为 `false` 会关闭记忆工具和自动召回，不影响会话持久化和 `extract.enabled`。
 
-| `memory.recall.mode` | 行为 |
-| --- | --- |
-| `tool`（默认） | 提示模型可用检索工具，由模型决定何时检索 |
-| `auto` | 每轮对话开始时根据用户输入检索，将匹配的记忆加入上下文。检索失败时跳过本次召回 |
-| `off` | 关闭自动召回和记忆提示，已启用的工具仍可调用 |
+| `memory.recall.mode` | 行为                                                                           |
+| -------------------- | ------------------------------------------------------------------------------ |
+| `tool`（默认）       | 提示模型可用检索工具，由模型决定何时检索                                       |
+| `auto`               | 每轮对话开始时根据用户输入检索，将匹配的记忆加入上下文。检索失败时跳过本次召回 |
+| `off`                | 关闭自动召回和记忆提示，已启用的工具仍可调用                                   |
 
 `memory.tools.enabled` 默认为 `true`。关闭工具后，`auto` 模式仍可自动召回。检索工具 `huawei_memory_search` 返回命中总数 `total`、当前上下文已有的条数 `already_in_context` 和剩余结果 `results`。自动召回和检索都会跳过上下文中已有的同版本记忆；多行记忆按其在消息文本中的位置与摘要校验，被截断或改写的条目允许再次召回。`huawei_memory_save` 返回 `saved: false`，不会保存记忆。
 
@@ -98,16 +114,16 @@ dsh --profile tui
 
 偏好和任务记忆合并为一条消息。设置 `memory.recall.preferenceTokenBudget` 可调整偏好预算（默认约 150 token），设为 `0` 可关闭单独的偏好读取。上下文压缩移除偏好消息或缓存过期后，下次有效输入会重新检查。`tool` 和 `off` 模式不主动加载偏好。
 
-| 配置项 | 默认值 | 用途 |
-| --- | --- | --- |
-| `memory.timeoutMs` | 5000 | 检索工具的超时时间（毫秒） |
-| `memory.recall.timeoutMs` | 1000 | 自动召回总时限，含身份检查、历史读取、任务和偏好检索（毫秒） |
-| `memory.recall.minQueryChars` | 8 | 自动召回所需的最短查询长度 |
-| `memory.recall.topK` | 5 | 自动召回的最大命中条数 |
-| `memory.recall.minScore` | 0.35 | 自动召回的最低匹配分数 |
-| `memory.recall.tokenBudget` | 600 | 加入上下文的记忆文本预算（估算 token 数） |
-| `memory.recall.preferenceTokenBudget` | 150 | 长期偏好注入预算（估算 token 数），0 关闭偏好加载 |
-| `memory.recall.cacheMs` | 60000 | 自动召回的查询缓存时间（毫秒），0 表示每次重新查询 |
+| 配置项                                | 默认值 | 用途                                                         |
+| ------------------------------------- | ------ | ------------------------------------------------------------ |
+| `memory.timeoutMs`                    | 5000   | 检索工具的超时时间（毫秒）                                   |
+| `memory.recall.timeoutMs`             | 1000   | 自动召回总时限，含身份检查、历史读取、任务和偏好检索（毫秒） |
+| `memory.recall.minQueryChars`         | 8      | 自动召回所需的最短查询长度                                   |
+| `memory.recall.topK`                  | 5      | 自动召回的最大命中条数                                       |
+| `memory.recall.minScore`              | 0.35   | 自动召回的最低匹配分数                                       |
+| `memory.recall.tokenBudget`           | 600    | 加入上下文的记忆文本预算（估算 token 数）                    |
+| `memory.recall.preferenceTokenBudget` | 150    | 长期偏好注入预算（估算 token 数），0 关闭偏好加载            |
+| `memory.recall.cacheMs`               | 60000  | 自动召回的查询缓存时间（毫秒），0 表示每次重新查询           |
 
 ## 按会话设置用户身份
 
@@ -116,14 +132,17 @@ dsh --profile tui
 以下示例中，`ctx` 是宿主的 Cordis 上下文，`bindings` 按 DSH 原始会话 ID 保存宿主已授权的身份。
 
 ```ts
-import { MEMORY_IDENTITY_SERVICE, type MemoryIdentityProvider } from '@huaweicloud/dsh-agentarts-memory'
+import {
+  MEMORY_IDENTITY_SERVICE,
+  type MemoryIdentityProvider,
+} from '@huaweicloud/dsh-agentarts-memory';
 
 const provider: MemoryIdentityProvider = {
   async resolve(sessionId) {
-    return bindings.get(sessionId)
+    return bindings.get(sessionId);
   },
-}
-ctx.provide(MEMORY_IDENTITY_SERVICE, provider)
+};
+ctx.provide(MEMORY_IDENTITY_SERVICE, provider);
 ```
 
 - 在首次检查、创建或恢复会话前提供绑定。返回值应包含非空的 `actorId`，可选的 `assistantId` 缺省时使用插件配置。为外部查询设置超时。
