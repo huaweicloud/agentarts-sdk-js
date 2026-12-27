@@ -1,12 +1,12 @@
 # RFC 0002 只召回活跃记忆
 
-已实现 · P0 · [提案目录](README.md)
+已有首版实现 · P0 · [提案目录](README.md)
 
 自动召回与模型主动搜索都应向 AgentArts 请求活跃记忆，减少用户已经纠正的偏好再次影响回答的情况。
 
-## 当前行为
+## 搜索条件的变化
 
-[buildSearchBody](../src/memory/search-shape.ts) 固定发送 `only_actived=false`。[搜索记忆](https://support.huaweicloud.com/api-agentarts/SearchCoreSpaceMemories.html) 说明该设置会检索所有状态。插件只保留响应的部分字段，无法可靠地在本地还原服务端的状态判断。
+基线版本固定发送 `only_actived=false`。[搜索记忆](https://support.huaweicloud.com/api-agentarts/SearchCoreSpaceMemories.html) 说明该设置会检索所有状态。[buildSearchBody](../src/memory/search-shape.ts) 已改为请求活跃记录。当前缓存按插件实例隔离，键中包括身份和已有的搜索参数。项目范围、经验类型和显式写入失效规则分别随 P1 提案扩展。
 
 ## 请求与缓存
 

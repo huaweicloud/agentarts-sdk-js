@@ -12,12 +12,12 @@
 
 ## 任务选择
 
-| 任务信号 | 首选查询 | 缺少可用命中时的候选 |
-| --- | --- | --- |
-| 构建、打包、执行已知流程 | `memory_type=experience` | `memory_type=procedural` |
-| 查找入口、文件或符号 | `memory_type=observation` | `strategy_type=semantic` |
-| 修复已知错误 | `memory_type=experience` | `memory_type=episode` |
-| 代码审查、执行检查清单 | `memory_type=procedural` | `memory_type=experience` |
+| 任务信号                 | 首选查询                  | 缺少可用命中时的候选     |
+| ------------------------ | ------------------------- | ------------------------ |
+| 构建、打包、执行已知流程 | `memory_type=experience`  | `memory_type=procedural` |
+| 查找入口、文件或符号     | `memory_type=observation` | `strategy_type=semantic` |
+| 修复已知错误             | `memory_type=experience`  | `memory_type=episode`    |
+| 代码审查、执行检查清单   | `memory_type=procedural`  | `memory_type=experience` |
 
 1. 复用 [RFC 0003](0003-query.md) 的已清洗查询。按显式目标、命令和错误特征选择一类。信号冲突时只做一次普通的范围内搜索。无需额外模型调用。
 2. 每次任务查询先请求一类。过滤、去重后没有可用内容且仍有时间和请求配额时，最多追加一次候选查询。权限拒绝、超时或项目范围不明确时直接结束。工具失败路径遵循 [RFC 0008](0008-failure-recall.md) 更严格的次数上限。
