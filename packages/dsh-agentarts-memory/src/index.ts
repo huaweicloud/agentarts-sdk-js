@@ -75,13 +75,17 @@ function liveOf<T>(value: Live<T> | undefined): T | undefined {
 }
 
 /** Configuration accepted from the Cordis patch row. Volatile fields arrive as live references. */
-export interface DshConfig extends DeploymentConfig {
-  authType?: 'API_KEY' | 'IAM';
+export interface DshConfig extends Omit<DeploymentConfig, 'spaceId' | 'endpoint' | 'actorId' | 'assistantId'> {
+  spaceId?: Live<string>;
+  endpoint?: Live<string>;
+  actorId?: Live<string>;
+  assistantId?: Live<string>;
+  authType?: Live<'API_KEY' | 'IAM'>;
   apiKey?: Live<string>;
   /** Credential reference for the API key; defaults to {@link MEMORY_API_KEY_ENV}. */
   apiKeyEnv?: Live<string>;
   identity?: {
-    mode?: IdentityMode;
+    mode?: IdentityMode | Live<IdentityMode>;
   };
   extract?: {
     enabled?: Live<boolean>;
@@ -133,15 +137,17 @@ export function extractOptions(
       );
     }
     types = [...new Set(items)];
-  } else if (config?.types !== undefined) {
-    const configured = config.types;
-    if (
-      !Array.isArray(configured) ||
-      configured.some((type) => !(EXTRACT_EVENT_TYPES as readonly string[]).includes(type))
-    ) {
-      throw new Error(EXTRACT_TYPES_HELP);
+  } else {
+    const configured = liveOf(config?.types);
+    if (configured !== undefined) {
+      if (
+        !Array.isArray(configured) ||
+        configured.some((type) => !(EXTRACT_EVENT_TYPES as readonly string[]).includes(type))
+      ) {
+        throw new Error(EXTRACT_TYPES_HELP);
+      }
+      types = [...new Set(configured)];
     }
-    types = [...new Set(configured)];
   }
   return { extractEnabled: enabled, ...(types !== undefined && { extractTypes: types }) };
 }
@@ -150,30 +156,33 @@ export function extractOptions(
  * Settings namespace of this plugin's row: the id `cordis.patch.yml` inserts
  * and the key configuration surfaces address this plugin's config by.
  *
- * Which fields are live and which are restart-scoped is deliberate:
- * `endpoint`, `apiKey`, `apiKeyEnv` and the memory feature toggles are
- * `.volatile()` — saving them in a configuration surface commits into the
- * running fiber's references with no restart (a rotated key or a new
- * endpoint reaches the next request). The data-scope keys (`spaceId`,
- * `actorId`, `assistantId`, `authType`, `identity.mode`) stay non-volatile:
- * the DSH settings write path refuses non-volatile fields, so they can only
- * change through the profile patch + a plugin restart — exactly the safety
- * the data-scope semantics require (see README "切换数据范围").
+ * Every field is `.volatile()` so the DSH settings write path accepts writes
+ * for all of them and the Desktop form can own the whole configuration. Two
+ * effect classes exist: `apiKey`/`apiKeyEnv` are re-read per request, so a
+ * save reaches the next request with no restart (house-style
+ * `resolveOptions`). The deployment coordinates (`endpoint`, `spaceId`,
+ * `authType`, `actorId`, `assistantId`, `identity.mode`) are captured once at
+ * activation — they take effect after the plugin row restarts, which the
+ * configuration page triggers with its 应用&重启 button (save, then toggle
+ * the row off and on through the plugin manager remote).
  */
 export const MEMORY_SETTINGS_NAMESPACE = 'dsh-agentarts-memory';
 
 export const Config = Schema.object({
-  endpoint: Schema.string().description(
-    `AgentArts memory data-plane endpoint, e.g. https://memory.cn-southwest-2.huaweicloud-agentarts.com (or ${ENV_ENDPOINT}). Restart-scoped: edit the profile patch and restart, so in-flight sessions finish against the endpoint they started on.`,
-  ),
-  spaceId: Schema.string().description(
-    `AgentArts memory Space ID from the console (or ${ENV_SPACE_ID}). Changing it switches the data scope: existing sessions and memories stay in the old Space and become invisible until you switch back — effective only after a restart, so the field is not editable in settings surfaces; edit the profile patch instead.`,
-  ),
+  endpoint: Schema.string()
+    .volatile()
+    .description(
+      `AgentArts memory data-plane endpoint, e.g. https://memory.cn-southwest-2.huaweicloud-agentarts.com (or ${ENV_ENDPOINT}). Takes effect after 应用&重启.`,
+    ),
+  spaceId: Schema.string()
+    .volatile()
+    .description(
+      `AgentArts memory Space ID from the console (or ${ENV_SPACE_ID}). Data-scope key: switching it moves subsequent reads and writes to another Space — existing sessions and memories stay in the old Space and become invisible until you switch back. Takes effect after 应用&重启.`,
+    ),
   authType: Schema.union(['API_KEY', 'IAM'])
     .default('API_KEY')
-    .description(
-      'AgentArts memory data-plane authentication. Restart-scoped: edit the profile patch.',
-    ),
+    .volatile()
+    .description('AgentArts memory data-plane authentication (IAM requires an HTTPS endpoint). Takes effect after 应用&重启.'),
   apiKey: Schema.string()
     .role('secret')
     .volatile()
@@ -187,20 +196,25 @@ export const Config = Schema.object({
     .description(
       `Credential reference resolved per request through the credentials service and the launch environment; defaults to ${MEMORY_API_KEY_ENV}. Live: saving commits without a restart.`,
     ),
-  actorId: Schema.string().description(
-    `Static actor id, overridden by AGENTARTS_MEMORY_USER_ID; default (${DEFAULT_ACTOR_ID}). Changing it switches the visible memory scope to another user's; restart-scoped, so the field is not editable in settings surfaces.`,
-  ),
-  assistantId: Schema.string().description(
-    'Platform assistant id stamped on sessions and messages (default dsh). Restart-scoped.',
-  ),
+  actorId: Schema.string()
+    .volatile()
+    .description(
+      `Static actor id, overridden by AGENTARTS_MEMORY_USER_ID; default (${DEFAULT_ACTOR_ID}). Memories are isolated per user, so switching it switches the visible scope. Takes effect after 应用&重启.`,
+    ),
+  assistantId: Schema.string()
+    .volatile()
+    .description(
+      'Platform assistant id stamped on sessions and messages (default dsh); keep it the same when reading back what was written. Takes effect after 应用&重启.',
+    ),
   identity: Schema.object({
     mode: Schema.union(['static', 'provider'])
       .default('static')
+      .volatile()
       .description(
         'static: use AGENTARTS_MEMORY_USER_ID, then actorId, then ' +
           `${DEFAULT_ACTOR_ID}. provider: resolve the actor per DSH session id from the ` +
           `"${MEMORY_IDENTITY_SERVICE}" Cordis service (MemoryIdentityProvider); unresolvable ` +
-          'or conflicting identities refuse the operation instead of falling back.',
+          'or conflicting identities refuse the operation instead of falling back. Takes effect after 应用&重启.',
       ),
   }).description('How the platform identity of a session is selected.'),
   extract: Schema.object({
@@ -210,9 +224,11 @@ export const Config = Schema.object({
       .description(
         'Allow the memory service to extract memories from newly written session-log rows. Live.',
       ),
-    types: Schema.any().description(
-      'Event types allowed to participate; defaults to all four; [] skips everything.',
-    ),
+    types: Schema.any()
+      .volatile()
+      .description(
+        'Event types allowed to participate; defaults to all four; [] skips everything.',
+      ),
   }).description('Session-log extraction toggle; the row rules live in EXTRACTION.md.'),
   memory: Schema.object({
     enabled: Schema.boolean()
@@ -323,7 +339,9 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
   // request without restarting this plugin. Both the literal key and the
   // reference are live fields: a settings save commits them into the running
   // fiber's references, and the reader below sees the new value immediately.
-  const apiKeyRef = (liveOf(config.apiKeyEnv)?.trim() || MEMORY_API_KEY_ENV).trim();
+  const apiKeyRefNow = (): string =>
+    (liveOf(config.apiKeyEnv)?.trim() || MEMORY_API_KEY_ENV).trim();
+  const apiKeyRef = apiKeyRefNow();
   if (!REF_NAME.test(apiKeyRef))
     throw new Error(`apiKeyEnv "${apiKeyRef}" is not a credential reference name`);
   const credentials = serviceOf(ctx, 'credentials') as
@@ -337,119 +355,176 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     if (literal) return literal;
     // A mounted credentials service is authoritative, including when it holds
     // no value for the reference; the environment is read only when the host
-    // mounts no service.
+    // mounts no service. The reference name is re-read so a live apiKeyEnv
+    // save reaches the next request without a restart.
+    const reference = apiKeyRefNow();
+    if (!REF_NAME.test(reference))
+      throw new Error(`apiKeyEnv "${reference}" is not a credential reference name`);
     if (credentials?.resolve !== undefined) {
-      return (await credentials.resolve(apiKeyRef))?.value?.trim() || undefined;
+      return (await credentials.resolve(reference))?.value?.trim() || undefined;
     }
-    return envOf(apiKeyRef)?.trim() || undefined;
+    return envOf(reference)?.trim() || undefined;
   };
   const apiKeyConfigured = async (): Promise<boolean> => {
     if (liveOf(config.apiKey)?.trim()) return true;
     if (credentials?.describe !== undefined) {
       try {
-        return (await credentials.describe(apiKeyRef))?.configured === true;
+        return (await credentials.describe(apiKeyRefNow()))?.configured === true;
       } catch {
         return false;
       }
     }
-    return Boolean(envOf(apiKeyRef)?.trim());
+    return Boolean(envOf(apiKeyRefNow())?.trim());
   };
 
-  // A freshly installed plugin has no connection parameters yet. Throwing
-  // here unloads the fiber and surfaces a raw error in the installer; instead
-  // stay loaded in a setup-pending state that registers nothing and says
-  // exactly what to fill in. Saving the configuration restarts this plugin
-  // and activates it (consumers await the sessionPersistence service).
-  const missing: string[] = [];
-  if (!spaceId)
-    missing.push(`spaceId — the AgentArts memory Space ID (field "spaceId" or ${ENV_SPACE_ID})`);
-  if (!memoryConfig.endpoint)
-    missing.push(
-      `endpoint — the data-plane base URL, e.g. https://memory.cn-southwest-2.huaweicloud-agentarts.com ` +
-        `(field "endpoint" or ${ENV_ENDPOINT})`,
-    );
-  if ((config.authType ?? 'API_KEY') === 'API_KEY' && !(await apiKeyConfigured()))
-    missing.push(
-      `apiKey — an AgentArts memory API key: the field "apiKey", or a value stored for the ` +
-        `credential reference "${apiKeyRef}" (field "apiKeyEnv", environment, or the credentials service)`,
-    );
-  if (missing.length) {
-    createLogger(ctx, name).warn(
-      'setup pending: required configuration is missing, so nothing is registered — ' +
-        'sessions wait for the sessionPersistence service and no memory tools exist. ' +
-        'Fill these in the plugin configuration and save (the plugin then restarts):\n  - ' +
-        missing.join('\n  - '),
-    );
-    return;
-  }
-  const endpoint = resolveMemoryEndpoint(memoryConfig.endpoint);
-  if (config.authType === 'IAM' && endpoint.protocol !== 'https:') {
-    throw new Error('AgentArts memory IAM authentication requires an HTTPS endpoint');
-  }
-  const mode = config.identity?.mode ?? 'static';
-  if (mode !== 'static' && mode !== 'provider') throw new Error('Invalid identity.mode');
-  // Validate at startup, then follow service replacement or removal.
-  if (mode === 'provider') memoryIdentityService(ctx);
+  // Live (volatile) readers: a settings save commits into the running
+  // fiber's references, and every reader below re-reads through `.get()`, so
+  // an edit reaches the next request with no restart (house-style
+  // `resolveOptions`). The environment keeps its override precedence.
+  const liveSpaceId = (): string => envOf(ENV_SPACE_ID)?.trim() || liveOf(config.spaceId)?.trim() || '';
+  const liveEndpointSource = (): string =>
+    envOf(ENV_ENDPOINT)?.trim() || liveOf(config.endpoint)?.trim() || '';
+  const liveAuthType = (): 'API_KEY' | 'IAM' => liveOf(config.authType) ?? 'API_KEY';
+  const liveEndpoint = (): URL => {
+    const url = resolveMemoryEndpoint(liveEndpointSource());
+    if (liveAuthType() === 'IAM' && url.protocol !== 'https:') {
+      throw new Error('AgentArts memory IAM authentication requires an HTTPS endpoint');
+    }
+    return url;
+  };
+  const configurationMissing = (): string[] => {
+    const missing: string[] = [];
+    if (liveSpaceId() === '')
+      missing.push(`spaceId — the AgentArts memory Space ID (field "spaceId" or ${ENV_SPACE_ID})`);
+    if (liveEndpointSource() === '')
+      missing.push(
+        `endpoint — the data-plane base URL, e.g. https://memory.cn-southwest-2.huaweicloud-agentarts.com ` +
+          `(field "endpoint" or ${ENV_ENDPOINT})`,
+      );
+    return missing;
+  };
+  const fullyConfigured = async (): Promise<boolean> =>
+    configurationMissing().length === 0 &&
+    (liveAuthType() === 'IAM' || (await apiKeyConfigured()));
+
+  // One identity policy, live: identity.mode/actorId/assistantId edits govern
+  // every subsequent resolution. Provider mode resolves the host service per
+  // call, so a missing service surfaces per operation instead of failing startup.
   const identities = new SessionIdentities({
-    mode,
-    actorId,
-    assistantId,
-    provider:
-      mode === 'provider' ? { resolve: (id) => memoryIdentityService(ctx).resolve(id) } : undefined,
+    live: () => ({
+      mode: liveOf(config.identity?.mode) ?? 'static',
+      actorId: envOf(ENV_USER_ID)?.trim() || liveOf(config.actorId)?.trim() || DEFAULT_ACTOR_ID,
+      assistantId: liveOf(config.assistantId)?.trim() || 'dsh',
+      provider: { resolve: (id: string) => memoryIdentityService(ctx).resolve(id) },
+    }),
   });
   const credentialProvider = new CredentialProvider({
-    authType: config.authType,
+    authType: liveAuthType,
     apiKey: liveOf(config.apiKey),
     resolveApiKey,
   });
-  const client = new AgentArtsMemoryClient(endpoint, spaceId, credentialProvider);
-  const codec = createDshCodec(mode === 'static' ? { actorId, assistantId } : undefined);
-  // RFC 0004: origin tracking exists only when the memory tools are actually
-  // registered — with tools off, no event belongs to a memory tool and every
-  // tool row keeps its ordinary extraction eligibility.
-  const journal = new SessionJournal(client, codec, {
-    identity: identities,
-    toolOrigin:
-      memoryConfig.enabled && memoryConfig.tools.enabled
-        ? new MemoryToolOrigin(MEMORY_TOOL_NAMES)
-        : undefined,
-    ...extractOptions(config.extract),
-  });
-  await ctx.plugin(DshSessionPersistence, journal);
+  const client = new AgentArtsMemoryClient(liveEndpoint, liveSpaceId, credentialProvider);
+  const codec = createDshCodec(actorId.trim() !== '' ? { actorId, assistantId } : undefined);
 
-  // The master switch: when off, nothing of the memory features is registered.
-  if (!memoryConfig.enabled) {
-    createLogger(ctx, name).info(
-      'memory features disabled (memory.enabled: false); session persistence keeps running',
-    );
+  // The wiring below registers the persistence service and the memory
+  // features. It runs immediately when the live configuration is complete,
+  // and otherwise waits on a watcher: filling the 设置 page and saving
+  // hot-commits the values, the watcher sees them within a second and wires
+  // the plugin with no restart at all.
+  const wire = async (): Promise<void> => {
+    // Fail fast when the live settings ask for provider mode the host cannot
+    // serve (hot switches made later surface per operation instead).
+    if ((liveOf(config.identity?.mode) ?? 'static') === 'provider') memoryIdentityService(ctx);
+    // RFC 0004: origin tracking exists only when the memory tools are actually
+    // registered — with tools off, no event belongs to a memory tool and every
+    // tool row keeps its ordinary extraction eligibility.
+    const journal = new SessionJournal(client, codec, {
+      identity: identities,
+      toolOrigin:
+        memoryConfig.enabled && memoryConfig.tools.enabled
+          ? new MemoryToolOrigin(MEMORY_TOOL_NAMES)
+          : undefined,
+      extractEnabled: () => extractOptions(config.extract).extractEnabled,
+      ...(extractOptions(config.extract).extractTypes !== undefined
+        ? { extractTypes: extractOptions(config.extract).extractTypes }
+        : {}),
+    });
+    await ctx.plugin(DshSessionPersistence, journal);
+
+    // The master switch: when off, nothing of the memory features is registered.
+    if (!memoryConfig.enabled) {
+      createLogger(ctx, name).info(
+        'memory features disabled (memory.enabled: false); session persistence keeps running',
+      );
+      return;
+    }
+
+    const recallContext = new RecallContext();
+    if (memoryConfig.tools.enabled) {
+      applyTools(ctx, client, memoryConfig, recallContext, identities);
+      if (memoryConfig.recall.mode === 'off') return;
+      // Read the prompt registry without declaring a hard dependency on it, and
+      // own the section with `ctx.effect` so unloading the plugin removes it.
+      const systemPrompt =
+        typeof ctx.get === 'function'
+          ? (ctx.get('systemPrompt') as SystemPromptRegistry | undefined)
+          : undefined;
+      if (systemPrompt !== undefined && typeof systemPrompt.section === 'function') {
+        ctx.effect(
+          () =>
+            systemPrompt.section({
+              name: 'tool:agentarts_memory',
+              order: PROMPT_ORDER,
+              text: toolSectionText(memoryConfig),
+            }),
+          `${name}: prompt section`,
+        );
+      }
+    }
+
+    // `tool` and `off` modes register no pre-step listener at all.
+    if (memoryConfig.recall.mode === 'auto') {
+      applyRecall(ctx, client, memoryConfig, recallContext, identities);
+    }
+  };
+
+  const missing = [
+    ...configurationMissing(),
+    ...(liveAuthType() === 'API_KEY' && !(await apiKeyConfigured())
+      ? [
+          `apiKey — an AgentArts memory API key: the field "apiKey", or a value stored for the ` +
+            `credential reference "${apiKeyRef}" (field "apiKeyEnv", environment, or the credentials service)`,
+        ]
+      : []),
+  ];
+  if (missing.length === 0) {
+    await wire();
     return;
   }
-
-  const recallContext = new RecallContext();
-  if (memoryConfig.tools.enabled) {
-    applyTools(ctx, client, memoryConfig, recallContext, identities);
-    if (memoryConfig.recall.mode === 'off') return;
-    // Read the prompt registry without declaring a hard dependency on it, and
-    // own the section with `ctx.effect` so unloading the plugin removes it.
-    const systemPrompt =
-      typeof ctx.get === 'function'
-        ? (ctx.get('systemPrompt') as SystemPromptRegistry | undefined)
-        : undefined;
-    if (systemPrompt !== undefined && typeof systemPrompt.section === 'function') {
-      ctx.effect(
-        () =>
-          systemPrompt.section({
-            name: 'tool:agentarts_memory',
-            order: PROMPT_ORDER,
-            text: toolSectionText(memoryConfig),
-          }),
-        `${name}: prompt section`,
-      );
-    }
-  }
-
-  // `tool` and `off` modes register no pre-step listener at all.
-  if (memoryConfig.recall.mode === 'auto') {
-    applyRecall(ctx, client, memoryConfig, recallContext, identities);
-  }
+  createLogger(ctx, name).warn(
+    'setup pending: required configuration is missing, so nothing is registered yet — ' +
+      'sessions wait for the sessionPersistence service and no memory tools exist. ' +
+      'Fill these in the plugin 设置 page and save (the watcher wires the plugin within a second, ' +
+      'no restart), or set them in the environment/profile patch:\n  - ' +
+      missing.join('\n  - '),
+  );
+  let wired = false;
+  const logger = createLogger(ctx, name);
+  const watcher = setInterval(() => {
+    if (wired) return;
+    void fullyConfigured()
+      .then((ready) => {
+        if (!ready || wired) return;
+        wired = true;
+        clearInterval(watcher);
+        logger.info('configuration arrived through the settings surface; wiring the plugin');
+        return wire();
+      })
+      .catch((error: unknown) => {
+        logger.warn(
+          `wiring after configuration failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+  }, 1000);
+  ctx.effect(() => () => clearInterval(watcher), `${name}: setup watcher`);
 }

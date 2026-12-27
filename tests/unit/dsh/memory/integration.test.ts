@@ -128,6 +128,24 @@ test('API_KEY authentication parks the plugin while no key is configured', async
   assert.match(log.warns[0]!, /apiKey/);
 });
 
+test('the setup watcher wires the plugin when the settings arrive', { timeout: 8000 }, async () => {
+  const { ctx, log } = makeCtx();
+  const settings = Config({
+    spaceId: 'space-1',
+    endpoint: 'https://memory.example.com',
+  }) as DshConfig;
+  await apply(ctx, settings);
+  assert.equal(log.journal, undefined, 'still parked without a key');
+
+  // The settings surface commits an API key: the watcher sees it within a
+  // second and wires persistence plus the memory tools — no restart anywhere.
+  (settings as { apiKey?: string }).apiKey = 'k';
+  await new Promise((resolve) => setTimeout(resolve, 1300));
+  assert.notEqual(log.journal, undefined, 'watcher wired the persistence service');
+  assert.ok(log.tools.length > 0, 'watcher wired the memory tools');
+  assert.match(log.infos.join(' '), /configuration arrived/);
+});
+
 test('present-but-invalid configuration still fails fast', async () => {
   const { ctx } = makeCtx();
   await assert.rejects(

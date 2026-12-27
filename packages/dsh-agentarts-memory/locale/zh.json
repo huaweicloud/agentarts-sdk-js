@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "AgentArts 记忆",
-    "description": "将 DSH 会话持久化到华为云 AgentArts，支持按会话日志提取记忆、自动召回和主动检索。首次使用需在配置中填写 Space ID、数据面地址和 API Key（Desktop 编辑 $DSH_HOME/profiles/desktop/cordis.patch.yml，详见 README），未配置时插件处于待配置状态。",
+    "description": "将 DSH 会话持久化到华为云 AgentArts，支持按会话日志提取记忆、自动召回和主动检索。安装后在插件「设置」页填写 Space ID、接入点和 API Key 并保存即自动开始工作（无需重启、无需改配置文件）。",
     "detail": "README.md"
   }
 }

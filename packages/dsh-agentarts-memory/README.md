@@ -20,9 +20,9 @@ dsh plugin --profile tui add /absolute/path/to/huaweicloud-dsh-agentarts-memory-
 
 ### Desktop 配置方法
 
-本插件自带客户端半区：在 Desktop 的插件管理页中，该插件的行会有 **配置** 入口。表单编辑**热更新字段**（API Key、凭证引用）：保存后立即对下一个请求生效，无需重启——适合轮换密钥。Space ID、数据面地址、认证方式、用户 ID、助手 ID 是数据范围/部署键，表单中以只读说明展示：它们只能通过 profile 的 `cordis.patch.yml` 修改并重启生效（见「切换数据范围」）。插件未激活时表单会提示先完成 yml 引导配置。
+本插件自带客户端半区：在 Desktop 插件管理页的 **设置** 标签页即可完成全部配置。表单可编辑所有字段（Space ID、接入点、认证方式、身份模式、用户 ID、助手 ID、API Key、凭证引用），**所有保存都是热生效**：保存提交进运行中插件的配置引用，插件逐请求重读，下一个请求即用新值。刚安装、尚未配置的插件在保存后约一秒内自动完成接线（注册持久化与记忆工具），全程无需重启、无需改配置文件。
 
-也支持直接编辑 profile 的补丁层：`$DSH_HOME/profiles/desktop/cordis.patch.yml`（默认 `~/.dsh/profiles/desktop/cordis.patch.yml`；文件不存在时创建，内容为 YAML 列表）。在列表中加入下列条目、填入你的参数后，重启 Desktop：
+高级开关（`memory.*`、`extract.types` 等注册期结构参数）不在此表单中，仍通过 profile 补丁层配置：`$DSH_HOME/profiles/desktop/cordis.patch.yml`（默认 `~/.dsh/profiles/desktop/cordis.patch.yml`；文件不存在时创建，内容为 YAML 列表）。在列表中加入下列条目、填入你的参数后，重启 Desktop：
 
 ```yaml
 - id: dsh-agentarts-memory
@@ -34,7 +34,7 @@ dsh plugin --profile tui add /absolute/path/to/huaweicloud-dsh-agentarts-memory-
     actorId: your-user-id
 ```
 
-也可以在启动 Desktop 的环境中设置 `AGENTARTS_MEMORY_SPACE_ID`、`AGENTARTS_MEMORY_DATA_ENDPOINT`、`AGENTARTS_MEMORY_API_KEY` 等环境变量，优先级高于配置项。宿主日志位于 Desktop 应用日志目录（Linux 下通常在应用 userData 的 `logs` 目录），待配置提示关键字为 `setup pending`。
+也可以在启动 Desktop 的环境中设置 `AGENTARTS_MEMORY_SPACE_ID`、`AGENTARTS_MEMORY_DATA_ENDPOINT`、`AGENTARTS_MEMORY_API_KEY` 等环境变量，优先级高于设置页与配置项。宿主日志位于 Desktop 应用日志目录（Linux 下通常在应用 userData 的 `logs` 目录），待配置提示关键字为 `setup pending`。
 
 首次安装需要从 npm 下载依赖。默认使用 API Key 认证。在启动 DSH 的进程环境中设置以下变量。将示例值替换为你的记忆库配置，数据面地址使用记忆库所在区域的 HTTPS 地址。
 
@@ -54,11 +54,11 @@ dsh --profile tui
 
 ### 切换数据范围（spaceId / actorId）
 
-`spaceId` 和 `actorId` 不是普通参数，它们决定**数据的存放和可见范围**，插件只在重启后应用其变更，切换前请理解影响：
+`spaceId` 和 `actorId` 不是普通参数，它们决定**数据的存放和可见范围**。在设置页保存变更后立即生效，但只影响**后续读写**，切换前请理解影响：
 
-- **`spaceId`**：所有会话日志和记忆都存放在该 Space 下。切换后新会话写入新 Space；原 Space 里的会话日志与长期记忆原地保留，但当前配置下不可见——按 DSH 会话 ID 恢复旧会话会因新 Space 中无此会话而失败，长期记忆的召回和检索也只覆盖新 Space。切回原 `spaceId` 即恢复旧数据的可见性。两个 Space 之间没有数据迁移；如需迁移请使用 AgentArts 控制台的导出导入能力。
-- **`actorId`**（`identity.mode: static`）：记忆按用户隔离，写入的每条会话行和记忆都带 `actor_id`。切换后新数据归属新用户，旧用户的记忆对新用户不可见（这是隔离特性，不是数据丢失）；同一会话中途不允许更换用户身份，`provider` 模式下身份解析冲突会直接拒绝该操作。
-- **`endpoint`/`authType`** 变更同样只在新会话上生效；进行中的会话在重启前排空并写入原端点。
+- **`spaceId`**：所有会话日志和记忆都存放在该 Space 下。切换后新的读写进入新 Space；原 Space 里的会话日志与长期记忆原地保留，但当前配置下不可见——按 DSH 会话 ID 恢复旧会话会因新 Space 中无此会话而失败，长期记忆的召回和检索也只覆盖新 Space。切回原 `spaceId` 即恢复旧数据的可见性。两个 Space 之间没有数据迁移；如需迁移请使用 AgentArts 控制台的导出导入能力。
+- **`actorId`**（`identity.mode: static`）：记忆按用户隔离，写入的每条会话行和记忆都带 `actor_id`。切换后新数据归属新用户，旧用户的记忆对新用户不可见（这是隔离特性，不是数据丢失）；`provider` 模式下身份解析冲突会直接拒绝该操作，静态模式中途变更后，已打开的写入者再次解析身份会按冲突拒绝。
+- **`endpoint`/`authType`** 变更同样从下一个请求起生效；进行中的请求用它的原端点完成。
 
 ### 验证安装
 

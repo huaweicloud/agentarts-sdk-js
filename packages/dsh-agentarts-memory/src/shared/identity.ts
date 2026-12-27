@@ -98,6 +98,16 @@ export interface SessionIdentitiesOptions {
 }
 
 /**
+ * Constructor argument of {@link SessionIdentities}: either the fixed
+ * settings above, or a `live` reader consulted on every operation so edits to
+ * the volatile settings fields (identity.mode, actorId, assistantId) reach
+ * subsequent resolutions without a plugin restart.
+ */
+export type SessionIdentitiesArgument =
+  | SessionIdentitiesOptions
+  | { live: () => SessionIdentitiesOptions };
+
+/**
  * One plugin instance's platform-identity policy.
  *
  * Static mode answers every question with the configured actor/assistant
@@ -107,31 +117,45 @@ export interface SessionIdentitiesOptions {
  * that cannot confirm an identity are refused instead of falling back.
  *
  * The open writer identity constrains subsequent provider answers, including
- * before a search can use its cache.
+ * before a search can use its cache. With a `live` reader, a settings change
+ * governs every subsequent resolution (a writer opened before the change
+ * keeps raising a conflict, which is the safe outcome).
  */
 export class SessionIdentities {
-  #mode: IdentityMode;
-  #staticIdentity: MemoryIdentity;
-  #provider?: MemoryIdentityProvider;
-  #assistantId: string;
+  #fixed?: SessionIdentitiesOptions;
+  #live?: () => SessionIdentitiesOptions;
   #writers = new Map<string, MemoryIdentity>();
   // Only a newly created, explicitly unbound child may inherit. Remember its
   // source for the lifetime of that writer, never across unrelated reopens.
   #inherited = new WeakMap<MemoryIdentity, string>();
 
-  constructor({ mode, actorId, assistantId, provider }: SessionIdentitiesOptions) {
-    this.#mode = mode;
-    this.#assistantId = assistantId;
-    if (actorId.trim() === '') throw new Error('A static memory identity requires an actorId');
-    this.#staticIdentity = assistantId.trim() !== '' ? { actorId, assistantId } : { actorId };
-    this.#provider = provider;
-    if (mode === 'provider' && provider === undefined) {
-      throw new Error('Provider identity mode requires a memoryIdentity service');
+  constructor(argument: SessionIdentitiesArgument) {
+    if ('live' in argument && typeof argument.live === 'function') {
+      this.#live = argument.live;
+    } else {
+      const { mode, actorId, assistantId, provider } = argument as SessionIdentitiesOptions;
+      if (actorId.trim() === '') throw new Error('A static memory identity requires an actorId');
+      if (mode === 'provider' && provider === undefined) {
+        throw new Error('Provider identity mode requires a memoryIdentity service');
+      }
+      this.#fixed = { mode, actorId, assistantId, provider };
     }
   }
 
+  /** The settings in force for this operation (fixed snapshot or live read). */
+  get #settings(): SessionIdentitiesOptions {
+    return this.#fixed ?? this.#live!();
+  }
+
   get mode(): IdentityMode {
-    return this.#mode;
+    return this.#settings.mode;
+  }
+
+  /** The static identity under the settings in force right now. */
+  get #staticIdentity(): MemoryIdentity {
+    const { actorId, assistantId } = this.#settings;
+    if (actorId.trim() === '') throw new Error('A static memory identity requires an actorId');
+    return assistantId.trim() !== '' ? { actorId, assistantId } : { actorId };
   }
 
   /** Record the fixed identity of a writer this process opened. */
@@ -146,7 +170,7 @@ export class SessionIdentities {
 
   /** Verify the current binding even when a writer or a recall cache is warm. */
   async searchIdentity(sessionId: string | undefined): Promise<MemoryIdentity | undefined> {
-    if (this.#mode === 'static') return this.#staticIdentity;
+    if (this.#settings.mode === 'static') return this.#staticIdentity;
     if (!sessionId) return undefined;
     try {
       return await this.resolveWriter(sessionId);
@@ -163,7 +187,7 @@ export class SessionIdentities {
    * session anymore; static mode never changes and always confirms.
    */
   async confirmBinding(sessionId: string | undefined, identity: MemoryIdentity): Promise<boolean> {
-    if (this.#mode === 'static') return true;
+    if (this.#settings.mode === 'static') return true;
     const current = await this.searchIdentity(sessionId);
     return (
       current !== undefined &&
@@ -177,7 +201,14 @@ export class SessionIdentities {
     parent?: { sessionId: string },
     visited = new Set<string>(),
   ): Promise<MemoryIdentity> {
-    if (this.#mode === 'static') return this.#staticIdentity;
+    const settings = this.#settings;
+    if (settings.mode === 'static') return this.#staticIdentity;
+    if (settings.provider === undefined) {
+      throw new SessionIdentityError(
+        'Provider identity mode requires a memoryIdentity service',
+        'SESSION_IDENTITY_UNBOUND',
+      );
+    }
     if (visited.has(sessionId))
       throw new SessionIdentityError('Circular session ancestry', 'SESSION_IDENTITY_UNBOUND');
     visited.add(sessionId);
@@ -185,14 +216,14 @@ export class SessionIdentities {
     const parentId = parent?.sessionId ?? (writer && this.#inherited.get(writer));
     let bound: MemoryIdentity | undefined;
     try {
-      const raw = await this.#provider!.resolve(sessionId);
+      const raw = await settings.provider.resolve(sessionId);
       if (raw === undefined && parentId && parentId !== sessionId) {
         // An error or malformed answer is never permission to inherit.
         const owner = await this.resolveWriter(parentId, undefined, visited);
         bound = { ...owner };
         this.#inherited.set(bound, parentId);
       } else {
-        bound = normalizeIdentity(raw, this.#assistantId);
+        bound = normalizeIdentity(raw, settings.assistantId);
       }
     } catch {
       bound = undefined;
@@ -228,7 +259,7 @@ export class SessionIdentities {
     identity: SessionIdentity,
     id: string,
   ): void {
-    if (this.#mode === 'static') return;
+    if (this.#settings.mode === 'static') return;
     const actor = session.actor_id ?? session.actorId;
     const assistant = session.assistant_id ?? session.assistantId;
     if (typeof actor !== 'string' || !actor.trim()) {

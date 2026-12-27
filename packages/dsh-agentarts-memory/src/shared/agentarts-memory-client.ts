@@ -180,23 +180,38 @@ export function resolveMemoryEndpoint(value: string | undefined): URL {
 
 /** The AgentArts memory data-plane client used by the session journal. */
 export class AgentArtsMemoryClient {
-  #origin: string;
-  #spacePath: string;
+  #endpointOf: () => URL;
+  #spaceOf: () => string;
   #credentialProvider: { getCredentials(signal?: AbortSignal): Promise<Credentials> };
 
+  /**
+   * The endpoint and Space are accepted as fixed values or as live readers:
+   * a reader is consulted for every request (and every retry), so edits to
+   * the volatile settings fields (`endpoint`, `spaceId`) reach the next
+   * request without a plugin restart. A reader that throws propagates the
+   * error to that request only.
+   */
   constructor(
-    endpoint: URL,
-    space: string,
+    endpoint: URL | (() => URL),
+    space: string | (() => string),
     credentialProvider: { getCredentials(signal?: AbortSignal): Promise<Credentials> },
   ) {
-    this.#origin = endpoint.origin;
-    this.#spacePath = '/v1/core/spaces/' + pathSegment(space);
+    this.#endpointOf = typeof endpoint === 'function' ? endpoint : () => endpoint;
+    this.#spaceOf = typeof space === 'function' ? space : () => space;
     this.#credentialProvider = credentialProvider;
   }
 
   // Consumers can scope durable bootstrap records without reading credentials.
   get storageNamespace(): string {
     return this.#origin + this.#spacePath;
+  }
+
+  get #origin(): string {
+    return this.#endpointOf().origin;
+  }
+
+  get #spacePath(): string {
+    return '/v1/core/spaces/' + pathSegment(this.#spaceOf());
   }
 
   createSession(session: RequestBody): Promise<any> {

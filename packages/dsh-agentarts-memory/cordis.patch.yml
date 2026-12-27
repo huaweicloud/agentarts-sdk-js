@@ -1,7 +1,10 @@
 # Use AgentArts instead of local JSONL persistence.
-# Set AGENTARTS_MEMORY_SPACE_ID and AGENTARTS_MEMORY_DATA_ENDPOINT.
-# The API key is a credential reference (default HUAWEICLOUD_SDK_MEMORY_API_KEY);
-# a literal key goes in config.apiKey but should not enter files.
+# Recommended: configure everything in the Desktop plugin's 设置 page after
+# install — saves are hot (the next request uses the new values, and an
+# unconfigured plugin wires itself within a second of the first save).
+# This file only needs the structural switches (memory.*, extract.types).
+# The API key is a credential reference by default (HUAWEICLOUD_SDK_MEMORY_API_KEY);
+# a literal key goes in the 设置 page, not in files.
 # Changing spaceId or actorId switches the data scope - see README.
 # For IAM and per-session identity configuration, see README.md.
 - id: session-persistence-jsonl

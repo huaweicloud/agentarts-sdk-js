@@ -35,7 +35,8 @@ export { EXTRACT_EVENT_TYPES };
 /** Constructor options of {@link SessionJournal}. */
 export interface JournalOptions {
   /** This instance's memory-extraction master switch. */
-  extractEnabled?: boolean;
+  /** Whether ordinary appends may drop skip_extract: fixed or live (volatile). */
+  extractEnabled?: boolean | (() => boolean);
   /** The selected event-type whitelist; unset means all of {@link EXTRACT_EVENT_TYPES}. */
   extractTypes?: readonly string[];
   /** Idle batching window in ms; 0 restores the microtask start. Test knob. */
@@ -148,7 +149,7 @@ interface PendingToolCall {
 export class SessionJournal {
   #store: MemoryStore;
   #codec: DshCodec;
-  #extractEnabled: boolean;
+  #extractEnabled: boolean | (() => boolean);
   #extractTypes: ReadonlySet<string>;
   #recoveryTail: Promise<void> = Promise.resolve();
   storageNamespace: string;
@@ -186,7 +187,10 @@ export class SessionJournal {
     this.storageNamespace = store.storageNamespace;
     this.#store = store;
     this.#codec = codec;
-    this.#extractEnabled = extractEnabled === true;
+    // A live reader keeps the volatile `extract.enabled` setting effective
+    // per row without a plugin restart; a fixed boolean stays as-is.
+    this.#extractEnabled =
+      typeof extractEnabled === 'function' ? extractEnabled : extractEnabled === true;
     this.#extractTypes = new Set(extractTypes ?? EXTRACT_EVENT_TYPES);
     this.appendDebounceMs =
       typeof appendDebounceMs === 'number' && appendDebounceMs >= 0
@@ -198,7 +202,7 @@ export class SessionJournal {
 
   /** Whether this instance lets ordinary appends drop skip_extract. */
   get extractEnabled(): boolean {
-    return this.#extractEnabled;
+    return typeof this.#extractEnabled === 'function' ? this.#extractEnabled() : this.#extractEnabled;
   }
 
   /** The resolved whitelist, for introspection and tests. */
@@ -208,7 +212,7 @@ export class SessionJournal {
 
   /** Whether ordinary appends of this event type may drop skip_extract. */
   extractFor(type: string | undefined): boolean {
-    return this.#extractEnabled && type !== undefined && this.#extractTypes.has(type);
+    return this.extractEnabled && type !== undefined && this.#extractTypes.has(type);
   }
 
   /**

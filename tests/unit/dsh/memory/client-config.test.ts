@@ -8,9 +8,31 @@ import { resolve } from 'node:path';
 // (window.__ModuleLoader__.load) compiled by scripts/build-client.mjs. These
 // tests run the built artifact through a stub module loader, the same wire
 // the browser walks: registration shape, slot injection, rendering paths,
-// and the save mutation.
+// and the hot save mutation (every field commits without a restart).
 
 const root = resolve(import.meta.dirname, '../../../../packages/dsh-agentarts-memory');
+
+type Element = {
+  type: unknown;
+  props: Record<string, unknown> | null;
+  children: unknown[];
+};
+
+/** Deep-search an element tree for the first node matching `predicate`. */
+function deepFind(node: unknown, predicate: (el: Element) => boolean): Element | undefined {
+  if (node === null || typeof node !== 'object') return undefined;
+  if (typeof (node as Element).type !== 'undefined' && 'props' in (node as object)) {
+    const el = node as Element;
+    if (predicate(el)) return el;
+  }
+  const children = (node as Element).children;
+  if (!Array.isArray(children)) return undefined;
+  for (const child of children) {
+    const hit = deepFind(child, predicate);
+    if (hit !== undefined) return hit;
+  }
+  return undefined;
+}
 
 function loadRegistration() {
   const code = readFileSync(resolve(root, 'dist/client/index.js'), 'utf8');
@@ -18,13 +40,28 @@ function loadRegistration() {
   (globalThis as Record<string, unknown>).window = {
     __ModuleLoader__: { load: (reg: (typeof loaded)[number]) => void loaded.push(reg) },
   };
+  // A minimal stateful useState so the save flow (draft edits, async mutate)
+  // can be driven end-to-end: identity is the call order, and a setter
+  // synchronously re-renders through the installed rerender hook.
+  const hooks: Array<{ value: unknown }> = [];
+  let hooksIndex = 0;
+  let rerender: () => void = () => {};
   const react = {
     createElement: (
       type: unknown,
       props: Record<string, unknown> | null,
       ...children: unknown[]
     ) => ({ type, props, children }),
-    useState: <S>(initial: S): [S, (value: S) => void] => [initial, () => {}],
+    useState: <S>(initial: S): [S, (value: S) => void] => {
+      const slot = hooks[hooksIndex] ?? { value: initial };
+      hooks[hooksIndex] = slot;
+      hooksIndex += 1;
+      const setter = (value: S): void => {
+        slot.value = typeof value === 'function' ? (value as (prev: S) => S)(slot.value) : value;
+        rerender();
+      };
+      return [slot.value as S, setter];
+    },
   };
   const require = (id: string): unknown => {
     if (id === 'react') return react;
@@ -32,7 +69,16 @@ function loadRegistration() {
   };
   new Function('require', code)(require);
   assert.equal(loaded.length, 1, 'one registration');
-  return { registration: loaded[0]!, require };
+  return {
+    registration: loaded[0]!,
+    require,
+    setRerender: (fn: () => void): void => {
+      rerender = fn;
+    },
+    resetHooks: (): void => {
+      hooksIndex = 0;
+    },
+  };
 }
 
 type Exports = {
@@ -46,25 +92,26 @@ type Exports = {
   summaryLine: (value: Record<string, unknown> | undefined) => string;
 };
 
-type Component = (props: {
-  view: 'summary' | 'page';
-  form?: {
-    state: {
-      status: string;
-      value: Record<string, unknown> | undefined;
-      revision?: number;
-      writable: boolean;
-    };
-    mutate: (ops: ReadonlyArray<unknown>, revision?: number) => Promise<boolean>;
+type Form = {
+  state: {
+    status: string;
+    value: Record<string, unknown> | undefined;
+    revision?: number;
+    writable: boolean;
   };
-}) => { type: unknown; props: Record<string, unknown> | null; children: unknown[] };
+  mutate: (ops: ReadonlyArray<unknown>, revision?: number) => Promise<boolean>;
+};
+
+type Component = (props: { view: 'summary' | 'page'; form?: Form }) => Element;
 
 function mountComponent(): {
   component: Component;
   slot: { name: string; key: string };
   bundleSlot: { name: string; key: string };
+  setRerender: (fn: () => void) => void;
+  resetHooks: () => void;
 } {
-  const { registration, require } = loadRegistration();
+  const { registration, require, setRerender, resetHooks } = loadRegistration();
   const clientExports = registration.factory(require) as Exports;
   const registered: Array<{ opts: { name: string; key: string }; comp: Component }> = [];
   clientExports.apply({
@@ -80,7 +127,13 @@ function mountComponent(): {
   const bundle = registered.find(entry => entry.opts.name === 'plugins.bundle.config');
   assert.ok(row !== undefined, 'row.config registration present');
   assert.ok(bundle !== undefined, 'bundle.config registration present');
-  return { component: row.comp, slot: row.opts, bundleSlot: bundle.opts };
+  return {
+    component: row.comp,
+    slot: row.opts,
+    bundleSlot: bundle.opts,
+    setRerender,
+    resetHooks,
+  };
 }
 
 test('the built registration targets this package and both config slots', () => {
@@ -88,7 +141,7 @@ test('the built registration targets this package and both config slots', () => 
   assert.equal(registration.id, '@huaweicloud/dsh-agentarts-memory');
   const clientExports = registration.factory(require) as Exports;
   assert.deepEqual(
-    [...clientExports.inject].sort(),
+    [...clientExports.inject],
     ['slots'],
     'the Loader entry must inject the slots service or ctx.slots is undefined',
   );
@@ -116,14 +169,20 @@ test('the summary line reports pending and configured states', () => {
   assert.match(summaryLine({}), /未配置/);
   assert.equal(
     summaryLine({ spaceId: 's1', endpoint: 'https://m.example.com' }),
-    '密钥未配置（待配置状态：会话等待持久化服务）',
-    'restart-scoped coordinates do not appear in the volatile projection',
+    'Space s1 · 密钥未配置',
+    'all fields are volatile now, so the projection carries the coordinates',
   );
-  assert.equal(summaryLine({ apiKey: 'k' }), 'API 密钥已配置');
-  assert.equal(summaryLine({ apiKeyEnv: 'MY_KEY' }), '凭证引用 MY_KEY');
+  assert.equal(
+    summaryLine({ spaceId: 's1', endpoint: 'https://m.example.com', apiKey: 'k' }),
+    'Space s1 · API 密钥已配置',
+  );
+  assert.equal(
+    summaryLine({ spaceId: 's1', endpoint: 'https://m.example.com', apiKeyEnv: 'MY_KEY' }),
+    'Space s1 · 凭证引用 MY_KEY',
+  );
 });
 
-test('the page renders the live fields, the restart-scoped block and the pending hint', () => {
+test('the page renders every editable field', () => {
   const { component } = mountComponent();
   const page = component({
     view: 'page',
@@ -134,45 +193,89 @@ test('the page renders the live fields, the restart-scoped block and the pending
   });
   assert.equal(page.type, 'div');
   const text = JSON.stringify(page);
-  // Live fields only: the form edits the volatile key fields.
-  for (const key of ['API Key', '凭证引用']) {
-    assert.ok(text.includes(key), `live field label ${key}`);
+  for (const key of [
+    'Space ID',
+    '接入点',
+    '认证方式',
+    '身份模式',
+    '用户 ID',
+    '助手 ID',
+    'API Key',
+    '凭证引用',
+  ]) {
+    assert.ok(text.includes(key), `field label ${key}`);
   }
-  // Inputs exist only for the two live fields, never for restart-scoped keys.
-  assert.equal((text.match(/"type":"input"/g) ?? []).length, 2);
-  assert.doesNotMatch(text, /"type":"select"/);
-  // Restart-scoped coordinates render as the guidance block, not inputs.
-  for (const key of ['Space ID', 'Endpoint', '认证方式', '用户 ID', '助手 ID']) {
-    assert.ok(text.includes(key), `restart field label ${key}`);
-  }
-  assert.match(text, /需通过配置文件修改/);
-  assert.match(text, /数据范围/);
-  assert.match(text, /记忆按用户隔离/);
-  assert.match(text, /尚无可用密钥/);
+  // Six text/password inputs and two selects (authType, identity.mode).
+  assert.equal((text.match(/"type":"input"/g) ?? []).length, 6);
+  assert.equal((text.match(/"type":"select"/g) ?? []).length, 2);
+  // The restart guidance block is gone: every save is hot.
+  assert.doesNotMatch(text, /需通过配置文件修改/);
+  assert.doesNotMatch(text, /应用并重启/);
+  assert.match(text, /插件尚未完成配置/);
+  assert.match(text, /无需重启/);
 });
 
-test('without a form the page explains the bootstrap path instead of an empty page', () => {
+test('without a form the page explains the state instead of an empty page', () => {
   const { component } = mountComponent();
   const page = component({ view: 'page', form: undefined });
-  assert.match(JSON.stringify(page), /配置暂不可用/);
-  assert.match(JSON.stringify(page), /cordis\.patch\.yml/);
+  const text = JSON.stringify(page);
+  assert.match(text, /配置暂不可用/);
+  assert.doesNotMatch(text, /cordis\.patch\.yml/);
 });
 
-test('buildOps emits one ordered set per touched live field', () => {
+test('buildOps emits one ordered set per touched field, nested paths included', () => {
   const { registration, require } = loadRegistration();
   const { buildOps } = registration.factory(require) as Exports;
   assert.deepEqual(buildOps({}), []);
-  // Restart-scoped keys are not form fields: they never produce operations.
-  assert.deepEqual(buildOps({ spaceId: 's1' }), []);
-  assert.deepEqual(buildOps({ apiKey: 'k' }), [{ op: 'set', path: ['apiKey'], value: 'k' }]);
+  assert.deepEqual(buildOps({ spaceId: 's1' }), [{ op: 'set', path: ['spaceId'], value: 's1' }]);
+  assert.deepEqual(buildOps({ 'identity.mode': 'provider' }), [
+    { op: 'set', path: ['identity', 'mode'], value: 'provider' },
+  ]);
   // A field cleared back to empty is an explicit set of '' (unset semantics).
   assert.deepEqual(buildOps({ apiKeyEnv: '' }), [{ op: 'set', path: ['apiKeyEnv'], value: '' }]);
-  const both = buildOps({ apiKeyEnv: 'REF', apiKey: 'k' });
+  const all = buildOps({ apiKeyEnv: 'REF', apiKey: 'k', spaceId: 's' });
   assert.deepEqual(
-    both.map((op) => op.path[0]),
-    ['apiKey', 'apiKeyEnv'],
+    all.map((op) => op.path.join('.')),
+    ['spaceId', 'apiKey', 'apiKeyEnv'],
     'field order follows FIELDS',
   );
+});
+
+test('a save is one hot mutation, no restart anywhere', async () => {
+  const { component, setRerender, resetHooks } = mountComponent();
+  const mutateCalls: Array<[ReadonlyArray<unknown>, number | undefined]> = [];
+  const form: Form = {
+    state: { status: 'ready', value: { spaceId: 's1' }, revision: 7, writable: true },
+    mutate: async (ops, revision) => {
+      mutateCalls.push([ops, revision]);
+      return true;
+    },
+  };
+  let tree: Element;
+  const render = (): Element => {
+    resetHooks();
+    tree = component({ view: 'page', form });
+    return tree;
+  };
+  setRerender(render);
+  render();
+
+  // Edit the Space ID (the first input) to a new value and save.
+  const spaceInput = deepFind(tree, el => el.type === 'input');
+  assert.ok(spaceInput !== undefined, 'spaceId input rendered');
+  (spaceInput.props!.onChange as (event: { target: { value: string } }) => void)({
+    target: { value: 's2' },
+  });
+  const button = deepFind(tree, el => el.type === 'button');
+  assert.ok(button !== undefined, 'save button rendered');
+  assert.equal(button.children[0], '保存配置', 'one hot save button, no restart label');
+  (button.props!.onClick as () => void)();
+
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(mutateCalls.length, 1);
+  assert.equal(mutateCalls[0]![1], 7, 'revision fenced');
+  assert.deepEqual(mutateCalls[0]![0], [{ op: 'set', path: ['spaceId'], value: 's2' }]);
+  assert.match(JSON.stringify(tree), /立即生效/);
 });
 
 test('the registration rebuilds reproducibly', () => {

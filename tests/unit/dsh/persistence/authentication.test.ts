@@ -151,7 +151,9 @@ test('plugin defaults to Bearer and signs IAM requests with the metadata token',
     },
   };
 
-  assert.equal((Config({}) as { authType: string }).authType, 'API_KEY');
+  // authType is volatile, so the resolved schema hands back a live reference.
+  const resolvedAuthType = (Config({}) as { authType: { get(): string } | string }).authType;
+  assert.equal(typeof resolvedAuthType === 'object' ? resolvedAuthType.get() : resolvedAuthType, 'API_KEY');
   assert.throws(() => Config({ authType: 'invalid' } as never));
   memory
     .intercept({ ...endpoint, headers: { authorization: 'Bearer fixture-api-key' } })

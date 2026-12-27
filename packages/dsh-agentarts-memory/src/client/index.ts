@@ -6,12 +6,16 @@
  * bundle's 设置 tab renders between the header and the rows) and
  * `plugins.row.config` (keyed `<package>#<row id>` — the configure control
  * the bundle's row gains). The page owns the form (Host-resolved section
- * values plus one atomic mutate). This module is compiled by the package
- * build and wrapped into the `window.__ModuleLoader__.load` registration
- * (see scripts/build-client.mjs), so it must stay free of import/export
- * syntax and of top-level side effects — the only `require` word used is the
- * module table's `react`, resolved inside functions so importing this file
- * in Node tests stays safe.
+ * values plus one atomic mutate). Every field is editable here and every
+ * save is hot: the host commits volatile values into the running fiber's
+ * references and the plugin re-reads them per operation, so the next request
+ * already uses the new configuration — including the very first one after
+ * install (an unconfigured plugin wires itself within a second of the save).
+ * This module is compiled by the package build and wrapped into the
+ * `window.__ModuleLoader__.load` registration (see scripts/build-client.mjs),
+ * so it must stay free of import/export syntax and of top-level side effects
+ * — the only `require` word used is the module table's `react`, resolved
+ * inside functions so importing this file in Node tests stays safe.
  *
  * @module dsh-agentarts-memory/client
  */
@@ -30,6 +34,7 @@ export const BUNDLE_CONFIG_KEY = PACKAGE_NAME;
 
 /** One field the form edits. */
 export interface FieldSpec {
+  /** Dotted config path (`identity.mode` addresses the nested field). */
   readonly key: string;
   readonly label: string;
   readonly hint: string;
@@ -38,47 +43,58 @@ export interface FieldSpec {
 }
 
 /**
- * The live (volatile) fields the settings form edits. Saving commits them
- * into the running plugin without a restart — the API key reaches the next
- * request immediately.
+ * Every editable field of the plugin's configuration. All saves are hot: the
+ * host commits the volatile values into the running fiber's references and
+ * the plugin reads them per operation, so the next request already uses the
+ * new values. An unconfigured plugin wires itself within a second of the
+ * first save, so installation needs nothing but this form.
  */
 export const FIELDS: readonly FieldSpec[] = [
   {
+    key: 'spaceId',
+    label: 'Space ID',
+    hint: 'AgentArts 记忆库 Space ID（控制台获取）。数据范围键：切换后，后续读写进入新 Space；旧 Space 的会话与记忆保留，切回即恢复。',
+  },
+  {
+    key: 'endpoint',
+    label: '接入点',
+    hint: '数据面地址，例如 https://memory.cn-southwest-2.huaweicloud-agentarts.com',
+  },
+  {
+    key: 'authType',
+    label: '认证方式',
+    hint: 'API_KEY：使用 API 密钥；IAM：使用云服务身份（要求 HTTPS 接入点）',
+    type: 'select',
+    options: ['API_KEY', 'IAM'],
+  },
+  {
+    key: 'identity.mode',
+    label: '身份模式',
+    hint: 'static：所有会话使用下方配置的用户 ID；provider：按 DSH 会话 ID 从 memoryIdentity 服务解析（需宿主提供）',
+    type: 'select',
+    options: ['static', 'provider'],
+  },
+  {
+    key: 'actorId',
+    label: '用户 ID',
+    hint: '静态身份的用户 ID（默认 dsh-user，环境变量 AGENTARTS_MEMORY_USER_ID 优先）。记忆按用户隔离：切换即切换可见范围。',
+  },
+  {
+    key: 'assistantId',
+    label: '助手 ID',
+    hint: '写入会话与消息时使用的平台助手 ID（默认 dsh）；读取与写入保持一致即可。',
+  },
+  {
     key: 'apiKey',
     label: 'API Key',
-    hint: '字面量密钥（优先于凭证引用）。保存后立即生效，无需重启。推荐改用凭证引用，避免密钥写入配置文件。',
+    hint: '字面量密钥（优先于凭证引用）。推荐改用凭证引用，避免密钥写入配置文件。',
     type: 'password',
   },
   {
     key: 'apiKeyEnv',
     label: '凭证引用',
-    hint: '按请求解析的凭证引用名，默认 AGENTARTS_MEMORY_API_KEY；通过 DSH 凭证服务或启动环境提供值。保存后立即生效。',
+    hint: '按请求解析的凭证引用名，默认 AGENTARTS_MEMORY_API_KEY；通过 DSH 凭证服务或启动环境提供值。',
   },
-];
-
-/**
- * Deployment coordinates that deliberately stay restart-scoped: the DSH
- * settings write path refuses non-volatile fields, so they can only change
- * through the profile patch (cordis.patch.yml) plus a plugin restart.
- */
-export const RESTART_FIELDS: readonly { key: string; label: string; hint: string }[] = [
-  {
-    key: 'spaceId',
-    label: 'Space ID',
-    hint: 'AgentArts 记忆库 Space ID。数据范围键：切换后旧 Space 的会话与记忆不再可见，切回即恢复。',
-  },
-  {
-    key: 'endpoint',
-    label: 'Endpoint',
-    hint: '数据面 HTTPS 地址，例如 https://memory.cn-southwest-2.huaweicloud-agentarts.com',
-  },
-  { key: 'authType', label: '认证方式', hint: 'API_KEY 使用密钥；IAM 使用运行时元数据' },
-  {
-    key: 'actorId',
-    label: '用户 ID',
-    hint: '静态身份的用户 ID。记忆按用户隔离，切换即切换可见范围。',
-  },
-  { key: 'assistantId', label: '助手 ID', hint: '默认 dsh；读取已有记忆时与写入时保持一致' },
 ];
 
 /** One ordered field operation of an atomic section mutation. */
@@ -89,28 +105,43 @@ export interface SettingsPathOp {
 }
 
 /**
- * The mutation for one save: every non-empty draft field is set; a field the
- * user cleared back to empty is set to '' (the schema treats '' as unset for
- * these optional strings), so one save is always the full intended section.
+ * The mutation for one save: every user-touched draft field is set (a field
+ * cleared back to empty is set to '', which the schema treats as unset), so
+ * one save is always the full intended section.
  *
  * @param draft - the edited values (only user-touched keys present)
  * @returns ordered set-operations for `form.mutate`
  */
 export function buildOps(draft: Record<string, string>): SettingsPathOp[] {
   return FIELDS.filter((field) => Object.prototype.hasOwnProperty.call(draft, field.key)).map(
-    (field) => ({ op: 'set' as const, path: [field.key], value: draft[field.key] ?? '' }),
+    (field) => ({
+      op: 'set' as const,
+      path: field.key.split('.'),
+      value: draft[field.key] ?? '',
+    }),
   );
+}
+
+/** Read one stored value out of the settings section by dotted path. */
+function storedAt(value: Record<string, unknown> | undefined, key: string): string {
+  let node: unknown = value;
+  for (const part of key.split('.')) {
+    if (node === null || typeof node !== 'object') return '';
+    node = (node as Record<string, unknown>)[part];
+  }
+  return typeof node === 'string' ? node : '';
 }
 
 /** The one-liner the plugins list shows for this row's configuration. */
 export function summaryLine(value: Record<string, unknown> | undefined): string {
-  // The settings projection carries only the volatile fields; the deployment
-  // coordinates (spaceId/endpoint) are restart-scoped and not in it.
   if (value === undefined) return '';
+  const space = storedAt(value, 'spaceId');
   const hasKey = typeof value.apiKey === 'string' && value.apiKey !== '';
   const hasRef = typeof value.apiKeyEnv === 'string' && value.apiKeyEnv !== '';
-  if (!hasKey && !hasRef) return '密钥未配置（待配置状态：会话等待持久化服务）';
-  return hasKey ? 'API 密钥已配置' : `凭证引用 ${String(value.apiKeyEnv)}`;
+  if (space === '' || storedAt(value, 'endpoint') === '')
+    return '未配置：请在设置页填写 Space ID 与接入点';
+  const key = hasKey ? 'API 密钥已配置' : hasRef ? `凭证引用 ${String(value.apiKeyEnv)}` : '密钥未配置';
+  return `Space ${space} · ${key}`;
 }
 
 /** Minimal React surface this module needs, through the module table only. */
@@ -150,26 +181,28 @@ function MemoryRowConfig(props: {
     return h('span', null, summaryLine(value));
   }
   if (props.form === undefined) {
-    // The settings namespace is not exposed (plugin not yet activated, or no
-    // volatile fields reached the host): say what to do instead of an empty page.
+    // The settings namespace is not exposed (plugin not activated, or it is
+    // re-activating right now): say what to do instead of an empty page.
     return h(
       'div',
       { style: pendingStyle },
-      '配置暂不可用：插件尚未以带可编辑字段的配置激活。请先通过 profile 的 cordis.patch.yml 完成首次配置并重启（详见 README），之后密钥与凭证引用可在此表单中热更新。',
+      '配置暂不可用：插件未激活或正在重启。请确认插件行已启用；若刚更新过插件，稍候片刻表单会自动恢复。',
     );
   }
 
   const current = (key: string): string => {
     const edited = draft[key];
     if (edited !== undefined) return edited;
-    const stored = value?.[key];
-    return typeof stored === 'string' ? stored : '';
+    return storedAt(value, key);
   };
   const edit = (key: string, next: string): void => {
     setDraft({ ...draft, [key]: next });
   };
 
-  const pending = current('apiKey') === '' && current('apiKeyEnv') === '';
+  const pending =
+    current('spaceId') === '' ||
+    current('endpoint') === '' ||
+    (current('apiKey') === '' && current('apiKeyEnv') === '');
 
   const save = (): void => {
     const ops = buildOps(draft);
@@ -180,7 +213,7 @@ function MemoryRowConfig(props: {
       .then((accepted) => {
         setMessage(
           accepted
-            ? '已保存，新密钥立即对下一个请求生效。'
+            ? '已保存，立即生效：下一请求即用新配置。'
             : '保存被拒绝：配置未通过校验，请检查取值。',
         );
         if (accepted) setDraft({});
@@ -226,26 +259,6 @@ function MemoryRowConfig(props: {
     return h('div', { key: field.key, style: rowStyle }, label(field, control));
   });
 
-  const restartInfo = h(
-    'div',
-    { style: restartStyle },
-    h('div', { style: labelStyle }, '以下参数需通过配置文件修改（重启后生效）'),
-    h(
-      'div',
-      { style: hintStyle },
-      '编辑 $DSH_HOME/profiles/<profile>/cordis.patch.yml 中 dsh-agentarts-memory 条目的 config，重启 DSH。这些参数决定数据范围（会话与记忆的存放和可见范围），故不提供热更新。',
-    ),
-    ...RESTART_FIELDS.map((field) =>
-      h(
-        'div',
-        { key: field.key, style: rowStyle },
-        h('strong', null, field.label, '：'),
-        ' ',
-        field.hint,
-      ),
-    ),
-  );
-
   return h(
     'div',
     null,
@@ -253,7 +266,7 @@ function MemoryRowConfig(props: {
       ? h(
           'div',
           { style: pendingStyle },
-          '尚无可用密钥：填写 API Key 或凭证引用后保存，插件即可开始工作。',
+          '插件尚未完成配置：填写 Space ID、接入点和密钥后保存，插件约一秒内自动开始工作，无需重启。',
         )
       : null,
     ...controls,
@@ -271,7 +284,6 @@ function MemoryRowConfig(props: {
       ),
       message !== '' ? h('span', { style: messageStyle }, message) : null,
     ),
-    restartInfo,
   );
 }
 
@@ -295,17 +307,12 @@ const pendingStyle = {
   padding: '8px 12px',
   margin: '0 0 12px',
 } as const;
-const restartStyle = {
-  borderTop: '1px solid rgba(128,128,128,0.35)',
-  paddingTop: 12,
-  marginTop: 16,
-} as const;
 const actionsStyle = { display: 'flex', gap: 12, alignItems: 'center' } as const;
 const messageStyle = { fontSize: 13 } as const;
 
 /**
- * Services this client entry needs from the client tree. `slots` is what the
- * ui-plugin-manager slot registry rides on — without declaring it here the
+ * Services this client entry needs from the client tree: the slot registry
+ * the ui-plugin-manager configuration cells ride on. Without declaring it the
  * Loader activates the entry without the service and every registration
  * below throws, leaving the 设置 tab blank.
  */

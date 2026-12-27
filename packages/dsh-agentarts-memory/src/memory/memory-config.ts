@@ -27,6 +27,12 @@ export interface DeploymentConfig {
   assistantId?: string;
 }
 
+/**
+ * Deployment input as it arrives at runtime: plain values or schemastery
+ * volatile references (`{ get() }`) — the resolvers unwrap both.
+ */
+export type DeploymentInput = { [K in keyof DeploymentConfig]: unknown };
+
 export interface ResolvedMemoryConfig extends Required<DeploymentConfig> {
   enabled: boolean;
   timeoutMs: number;
@@ -145,7 +151,7 @@ export function resolveRerank(env: Record<string, string | undefined>, fallback 
 export function resolveConfig(
   raw: RawMemoryConfig | undefined,
   env: Record<string, string | undefined>,
-  deployment: DeploymentConfig = {},
+  deployment: DeploymentInput = {},
 ): ResolvedMemoryConfig {
   const r = raw ?? {};
   const recall = r.recall ?? {};
