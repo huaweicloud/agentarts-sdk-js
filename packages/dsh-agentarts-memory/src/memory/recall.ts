@@ -323,7 +323,14 @@ export function applyRecall(
           const source = message.source;
           if (source !== undefined && source.kind !== 'user') continue;
           const composed = composeQuery(extractQuery([message]));
-          if (composed.length >= minChars && !isExplicitFollowUp(composed)) return composed;
+          // Noise-only history (progress bars, credential lines) is not a task.
+          if (!composed) continue;
+          // A follow-up cue reaches past itself to the task it continues.
+          if (isExplicitFollowUp(composed)) continue;
+          // The most recent independent task ends the walk: crossing it would
+          // resurrect an older, replaced topic, and a task too short to be a
+          // query leaves this turn with nothing to inherit (RFC 0003).
+          return composed.length >= minChars ? composed : '';
         }
       }
     } catch {
@@ -409,20 +416,37 @@ export function applyRecall(
 
       // Resolve conflicts before visibility filtering. A discarded preference
       // must not come back through a matching semantic search result.
-      const claimed = new Set(preferences.map(memoryKey));
+      // `claimed` maps each preference-lane key to its newest copy, so a
+      // same-key task hit can be compared against it by version.
+      const claimed = new Map<string, MemoryHit>();
+      for (const hit of preferences) {
+        const key = memoryKey(hit);
+        const prior = claimed.get(key);
+        if (!prior || (hit.version ?? '') > (prior.version ?? '')) claimed.set(key, hit);
+      }
       const taskHits = recalled.filter((hit) => hit.score >= config.recall.minScore);
       const typedPreferences =
         config.recall.preferenceTokenBudget > 0
           ? taskHits.filter((hit) => hit.strategyType === 'user_preference')
           : [];
       const selected = new Set(selectPreferences([...preferences, ...typedPreferences]));
-      const taskCandidates = taskHits.filter(
-        (hit) =>
-          !claimed.has(memoryKey(hit)) &&
-          (config.recall.preferenceTokenBudget <= 0 ||
-            hit.strategyType !== 'user_preference' ||
-            selected.has(hit)),
-      );
+      // The preference lane owns claimed keys whenever it renders this turn.
+      // When it is cached out (not due), a strictly newer same-key task hit
+      // still passes to the visibility check instead of being blocked by the
+      // stale cached copy; an equal version stays deduplicated.
+      const preferenceRenders = preferenceRead?.due === true && preferences.length > 0;
+      const taskCandidates = taskHits.filter((hit) => {
+        const cached = claimed.get(memoryKey(hit));
+        if (cached !== undefined) {
+          if (preferenceRenders) return false;
+          return (hit.version ?? '') > '' && (hit.version ?? '') > (cached.version ?? '');
+        }
+        return (
+          config.recall.preferenceTokenBudget <= 0 ||
+          hit.strategyType !== 'user_preference' ||
+          selected.has(hit)
+        );
+      });
       const [preferenceSelected, taskSelected] = await within(
         Promise.all([
           context.select(

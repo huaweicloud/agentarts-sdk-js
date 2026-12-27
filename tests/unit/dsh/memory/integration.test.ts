@@ -872,6 +872,42 @@ test('the search tool rejects blank queries and caps long ones by code point (RF
   assert.ok(request!.body.query.isWellFormed());
 });
 
+test('a pasted IAM credential block never reaches the search wire', async (t) => {
+  const stub = await startStub();
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx();
+  await apply(
+    ctx,
+    configured(stub.url, {
+      recall: { mode: 'auto', minQueryChars: 1, preferenceTokenBudget: 0 },
+    }),
+  );
+  const hook = log.listeners[0].handler;
+  // Mixed input: the task line queries, the credential lines never leave.
+  const decision = await hook({ step: 1, agent: {} }, async () => ({
+    kind: 'enter',
+    messages: [
+      userMessage(
+        '排查网关签名\nHUAWEICLOUD_SDK_AK=EXAMPLEAK0123456789\nHUAWEICLOUD_SDK_SK=ExampleSK0123456789abcdef',
+      ),
+    ],
+  }));
+  assert.equal(stub.requests.length, 1);
+  assert.equal(stub.requests[0]!.body.query, '排查网关签名');
+  // Credentials only: nothing safe remains, so no search is issued at all.
+  const none = await hook({ step: 1, agent: {} }, async () => ({
+    kind: 'enter',
+    messages: [
+      userMessage(
+        'HUAWEICLOUD_SDK_AK=EXAMPLEAK0123456789\nHUAWEICLOUD_SDK_SK=ExampleSK0123456789abcdef',
+      ),
+    ],
+  }));
+  assert.equal(none.messages.length, 1);
+  // The mixed input still recalls — on the cleaned task text only.
+  assert.equal(decision.messages.length, 2);
+});
+
 test('a short new task never inherits the previous query (S4)', async (t) => {
   const stub = await startStub();
   t.onTestFinished(stub.close);
@@ -899,6 +935,22 @@ test('a short new task never inherits the previous query (S4)', async (t) => {
   }));
   assert.equal(stub.requests.length, 0);
   assert.equal(decision.messages.length, 1);
+
+  // The topic switch is committed; a later "继续" continues the new short
+  // task, which is itself below the query bar: the walk stops at it and must
+  // not resurrect the older SDK task.
+  append('user/message', {
+    id: 'u1',
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: '改个标题' }],
+  });
+  const followup = await hook({ step: 1, agent }, async () => ({
+    kind: 'enter',
+    messages: [userMessage('继续')],
+  }));
+  assert.equal(stub.requests.length, 0);
+  assert.equal(followup.messages.length, 1);
 
   // An input that cleans to nothing (all credentials) never falls back.
   const cleaned = await hook({ step: 1, agent }, async () => ({
@@ -1166,6 +1218,99 @@ test('a memory hit by both lanes is injected exactly once (S6)', async (t) => {
   assert.equal(text.split('构建前先阅读 CONTRIBUTING 文档').length - 1, 1);
   assert.doesNotMatch(text, /\[0\.90\] \(user_preference\) 构建前先阅读/);
   assert.match(text, /测试命令是 pnpm vitest/);
+});
+
+test('a cached preference never blocks a newer same-id task hit (cross-lane version)', async (t) => {
+  const v1 = '2026-12-01T00:00:00Z';
+  const v2 = '2026-12-20T00:00:00Z';
+  let taskRound = 0;
+  const stub = await startStub({
+    responseFor(_url, body) {
+      if (body?.strategy_type === 'user_preference')
+        return {
+          records: [
+            {
+              record: {
+                id: 'p1',
+                content: '回复用中文',
+                strategy_type: 'user_preference',
+                updated_at: v1,
+              },
+              score: 0,
+            },
+          ],
+        };
+      taskRound += 1;
+      if (taskRound === 1)
+        return {
+          records: [
+            {
+              record: { id: 't1', content: '测试命令是 pnpm vitest', strategy_type: 'semantic' },
+              score: 0.9,
+            },
+          ],
+        };
+      // Later task lanes return a newer version of the cached preference id.
+      const newer = taskRound === 2;
+      return {
+        records: [
+          {
+            record: {
+              id: 'p1',
+              content: newer ? '回复用英文' : '回复用中文',
+              strategy_type: 'user_preference',
+              updated_at: newer ? v2 : v1,
+            },
+            score: 0.92,
+          },
+        ],
+      };
+    },
+  });
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx();
+  await apply(
+    ctx,
+    configured(stub.url, {
+      recall: { mode: 'auto', minQueryChars: 8, preferenceTokenBudget: 150 },
+    }),
+  );
+  const hook = log.listeners[0].handler;
+  const { session, append } = makeSession();
+  const agent = { session };
+
+  // Round 1: the preference lane loads 回复用中文 alongside a semantic task hit.
+  const first = await hook({ step: 1, agent }, async () => ({
+    kind: 'enter',
+    messages: [userMessage('帮我构建这个插件')],
+  }));
+  assert.match(first.messages[0].content[0].text, /回复用中文/);
+  assert.match(first.messages[0].content[0].text, /pnpm vitest/);
+  append('user/message', first.messages[0]);
+
+  // Round 2 (preference cached out): the task lane returns the same id with a
+  // newer version — it must reach the model instead of being blocked by the
+  // stale cached copy.
+  const second = await hook({ step: 1, agent }, async () => ({
+    kind: 'enter',
+    messages: [userMessage('再看看构建脚本的细节怎么改')],
+  }));
+  assert.equal(second.messages.length, 2);
+  assert.match(second.messages[0].content[0].text, /回复用英文/);
+  assert.equal(
+    stub.requests.filter((r) => r.body.strategy_type === 'user_preference').length,
+    1,
+    'the preference lane stays cached',
+  );
+  append('user/message', second.messages[0]);
+
+  // Round 3: the task lane returns the cached version again — an equal
+  // version stays deduplicated, nothing new is injected.
+  const third = await hook({ step: 1, agent }, async () => ({
+    kind: 'enter',
+    messages: [userMessage('顺便检查一下文档构建流程')],
+  }));
+  assert.equal(third.messages.length, 1);
 });
 
 test('a stalled task search preserves a timely preference under the same deadline', async (t) => {

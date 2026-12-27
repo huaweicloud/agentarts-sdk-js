@@ -27,6 +27,21 @@ const MAX_TRACKED_CALLS = 4096;
 const CALL_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 /**
+ * One tracked unfinished call: whether it belongs to a memory tool plus the
+ * turn/step it happened on, mirroring the journal's pending-call records.
+ */
+interface TrackedCall {
+  memory: boolean;
+  turn?: unknown;
+  step?: unknown;
+}
+
+/** Whether two turn/step values conflict, undefined-tolerant (journal parity). */
+function conflicts(a: unknown, b: unknown): boolean {
+  return a !== undefined && b !== undefined && a !== b;
+}
+
+/**
  * The per-instance origin index. One instance lives on the journal and is
  * shared by every session the process writes.
  */
@@ -34,8 +49,12 @@ export class MemoryToolOrigin {
   /** Exact names of the memory tools this plugin instance registered. */
   readonly names: ReadonlySet<string>;
 
-  /** callId → is-memory-tool, per session, insertion-ordered for eviction. */
-  private readonly sessions = new Map<string, Map<string, boolean>>();
+  /**
+   * callId → tracked call, per session, insertion-ordered for eviction. `null`
+   * marks an id reused while its previous call never finished: it cannot be
+   * resolved locally and defers to the journal's bounded history lookup.
+   */
+  private readonly sessions = new Map<string, Map<string, TrackedCall | null>>();
 
   /** Enqueue-time skip decisions that could not be resolved locally. */
   unknownDecisions = 0;
@@ -44,7 +63,7 @@ export class MemoryToolOrigin {
     this.names = new Set(names);
   }
 
-  private table(sessionId: string): Map<string, boolean> {
+  private table(sessionId: string): Map<string, TrackedCall | null> {
     let table = this.sessions.get(sessionId);
     if (!table) {
       table = new Map();
@@ -56,8 +75,11 @@ export class MemoryToolOrigin {
   /**
    * Classify one record at enqueue time. A `tool/call` registers its callId —
    * even when only results are extractable, the association must exist for
-   * the later result (RFC 0004). A `tool/result` prefers the plugin-written
-   * source marker, then the association table. Anything else is foreign.
+   * the later result (RFC 0004); an id reused while its previous call is
+   * unfinished becomes unresolvable instead of overwriting the earlier call.
+   * A `tool/result` prefers the plugin-written source marker, then the
+   * association table, judging by the same unfinished-call, turn and step
+   * rules as the journal's bounded look-back. Anything else is foreign.
    * With no registered names the index is inert: no event belongs to a
    * memory tool, including marker-carrying ones.
    */
@@ -70,8 +92,12 @@ export class MemoryToolOrigin {
       const isMemory = typeof name === 'string' && this.names.has(name);
       if (typeof callId === 'string' && CALL_ID.test(callId)) {
         const table = this.table(sessionId);
+        const prior = table.get(callId);
         table.delete(callId);
-        table.set(callId, isMemory);
+        table.set(
+          callId,
+          prior === undefined ? { memory: isMemory, turn: data.turn, step: data.step } : null,
+        );
         if (table.size > MAX_TRACKED_CALLS) {
           const oldest = table.keys().next().value;
           if (oldest !== undefined) table.delete(oldest);
@@ -88,14 +114,18 @@ export class MemoryToolOrigin {
       }
       if (typeof callId !== 'string' || !CALL_ID.test(callId)) return 'unknown';
       const table = this.sessions.get(sessionId);
-      const known = table?.get(callId);
-      if (known === undefined) {
+      const tracked = table?.get(callId);
+      // The result completes the call either way: release the association.
+      table?.delete(callId);
+      if (
+        tracked == null ||
+        conflicts(data.turn, tracked.turn) ||
+        conflicts(data.step, tracked.step)
+      ) {
         this.unknownDecisions += 1;
         return 'unknown';
       }
-      // The result is processed: release the association.
-      table!.delete(callId);
-      return known ? 'memory' : 'foreign';
+      return tracked.memory ? 'memory' : 'foreign';
     }
     return 'foreign';
   }

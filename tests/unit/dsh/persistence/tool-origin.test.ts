@@ -276,6 +276,127 @@ test('with the tools unregistered no tool row is treated as a memory tool', asyn
   assert.deepEqual(flags(store.line(id)), [false, false]);
 });
 
+test('an ambiguous reused id stays unknown live and releases its entry (S9 parity)', () => {
+  const origin = new MemoryToolOrigin(['huawei_memory_search', 'huawei_memory_save']);
+  const record = (
+    type: string,
+    data: Record<string, unknown>,
+  ): { type: string; payload: { type: string; data: Record<string, unknown> } } => ({
+    type,
+    payload: { type, data },
+  });
+  assert.equal(
+    origin.classify(
+      's',
+      record('tool/call', { name: 'huawei_memory_save', callId: 'c1', turn: 1, step: 1 }),
+    ),
+    'memory',
+  );
+  // The id is reused by a foreign call while the first never finished: the
+  // live table cannot tell them apart, exactly like the journal's backfill.
+  assert.equal(
+    origin.classify('s', record('tool/call', { name: 'shell', callId: 'c1', turn: 1, step: 2 })),
+    'foreign',
+  );
+  assert.equal(
+    origin.classify(
+      's',
+      record('tool/result', { message: { toolCallId: 'c1' }, turn: 1, step: 1 }),
+    ),
+    'unknown',
+  );
+  // A sequential reuse after the result completed is not ambiguous.
+  assert.equal(
+    origin.classify('s', record('tool/call', { name: 'shell', callId: 'c1', turn: 1, step: 3 })),
+    'foreign',
+  );
+  assert.equal(
+    origin.classify(
+      's',
+      record('tool/result', { message: { toolCallId: 'c1' }, turn: 1, step: 3 }),
+    ),
+    'foreign',
+  );
+});
+
+test('a live result with a mismatched turn or step defers to the journal rules', () => {
+  const origin = new MemoryToolOrigin(['huawei_memory_search']);
+  const record = (
+    type: string,
+    data: Record<string, unknown>,
+  ): { type: string; payload: { type: string; data: Record<string, unknown> } } => ({
+    type,
+    payload: { type, data },
+  });
+  assert.equal(
+    origin.classify('s', record('tool/call', { name: 'shell', callId: 'c2', turn: 2, step: 4 })),
+    'foreign',
+  );
+  // Step mismatch: unresolved locally, the queue's bounded lookup re-judges.
+  assert.equal(
+    origin.classify(
+      's',
+      record('tool/result', { message: { toolCallId: 'c2' }, turn: 2, step: 3 }),
+    ),
+    'unknown',
+  );
+  // A matching result on a fresh call still resolves locally.
+  assert.equal(
+    origin.classify('s', record('tool/call', { name: 'shell', callId: 'c3', turn: 3, step: 1 })),
+    'foreign',
+  );
+  assert.equal(
+    origin.classify(
+      's',
+      record('tool/result', { message: { toolCallId: 'c3' }, turn: 3, step: 1 }),
+    ),
+    'foreign',
+  );
+  // Missing turn/step on either side never conflicts by itself.
+  assert.equal(
+    origin.classify('s', record('tool/call', { name: 'shell', callId: 'c4' })),
+    'foreign',
+  );
+  assert.equal(
+    origin.classify('s', record('tool/result', { message: { toolCallId: 'c4' }, turn: 9 })),
+    'foreign',
+  );
+});
+
+test('a reused callId stays skipped live, without a restart (S9 live parity)', async (t) => {
+  const store = memoryStore({ header });
+  const ctx = await mount(t, store, originJournal(store));
+  const handle = await ctx.sessionPersistence.create(header);
+  // An unfinished memory-tool call at step 1, then the same id reused by a
+  // shell call at step 2 — the live table must not let the later call decide.
+  ctx.emit('session/event', { id }, toolCall(0, 'huawei_memory_save', 'call-9', '{}', [1, 1]));
+  ctx.emit('session/event', { id }, toolCall(1, 'shell', 'call-9', 'ls', [1, 2]));
+  ctx.emit('session/event', { id }, toolResult(2, 'call-9', 'plain output', undefined, [1, 1]));
+  await handle.flush();
+  // Row kept, extraction skipped — the same answer the restart path gives.
+  // The foreign shell call keeps its own extractable copy; the ambiguous
+  // result row carries none.
+  assert.deepEqual(flags(store.line(id)), [true, false, true]);
+  assert.deepEqual(copies(store.line(id)), [0, 1, 0]);
+});
+
+test('a single live result with a mismatched step skips extraction (S9 live parity)', async (t) => {
+  const store = memoryStore({ header });
+  const ctx = await mount(t, store, originJournal(store));
+  const handle = await ctx.sessionPersistence.create(header);
+  ctx.emit('session/event', { id }, toolCall(0, 'shell', 'call-8', 'ls', [1, 2]));
+  ctx.emit('session/event', { id }, toolResult(1, 'call-8', 'plain output', undefined, [1, 1]));
+  await handle.flush();
+  assert.deepEqual(flags(store.line(id)), [false, true]);
+  assert.deepEqual(copies(store.line(id)), [1, 0]);
+  // A matching step still extracts — no over-blocking.
+  ctx.emit('session/event', { id }, toolCall(2, 'shell', 'call-7', 'pwd', [1, 3]));
+  ctx.emit('session/event', { id }, toolResult(3, 'call-7', '/tmp', undefined, [1, 3]));
+  await handle.flush();
+  assert.deepEqual(flags(store.line(id)).slice(2), [false, false]);
+  assert.deepEqual(copies(store.line(id)).slice(2), [1, 1]);
+});
+
 test('closing the writer releases the session association table', () => {
   const origin = new MemoryToolOrigin(['huawei_memory_search']);
   const record = (

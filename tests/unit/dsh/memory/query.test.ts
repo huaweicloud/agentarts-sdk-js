@@ -158,6 +158,22 @@ test('short private-key fragments and assigned credentials never become queries'
   );
 });
 
+test('composeQuery drops Huawei Cloud IAM credential assignments entirely', () => {
+  // The two variables this repo's SDK reads as IAM credentials: an assignment
+  // line is never task text, whatever the value looks like.
+  const mixed =
+    '帮我排查网关签名问题\nHUAWEICLOUD_SDK_AK=EXAMPLEAK0123456789\nHUAWEICLOUD_SDK_SK=ExampleSK0123456789abcdef\nAGENTARTS_MEMORY_API_KEY=example-key-12345';
+  assert.equal(composeQuery(mixed), '帮我排查网关签名问题');
+  // export-prefixed, spaced and JSON-style assignment shapes drop too.
+  assert.equal(composeQuery('export HUAWEICLOUD_SDK_AK = EXAMPLEAK0123456789'), '');
+  assert.equal(composeQuery('"HUAWEICLOUD_SDK_SK": "ExampleSK0123456789"'), '');
+  // Credentials only: nothing safe remains, so no task query is issued.
+  assert.equal(
+    composeQuery('HUAWEICLOUD_SDK_AK=EXAMPLEAK0123456789\nHUAWEICLOUD_SDK_SK=ExampleSK0123456789'),
+    '',
+  );
+});
+
 test('a long sequence of diagnostic lines leaves room for the final user constraint', () => {
   const logs = Array.from({ length: 150 }, (_, i) => 'Error in /src/modules/' + i).join('\n');
   const query = composeQuery('检查构建\n' + logs + '\n仅修改插件配置');

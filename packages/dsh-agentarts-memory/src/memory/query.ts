@@ -19,12 +19,14 @@ export const MAX_QUERY_CHARS = 2000;
 
 /**
  * Credential-assignment shapes: a secret keyword actually being *assigned*
- * (`password=…`, `API_KEY: …`), an Authorization header, a bearer blob, or a
- * private-key block. The bare keyword alone never matches — "优化 token 消耗"
- * and "请检查 auth 模块报错" are ordinary task text and must survive.
+ * (`password=…`, `API_KEY: …`), the Huawei Cloud IAM credential variables this
+ * repo's SDK reads (`HUAWEICLOUD_SDK_AK/SK=…`), an Authorization header, a
+ * bearer blob, or a private-key block. The bare keyword alone never matches —
+ * "优化 token 消耗" and "请检查 auth 模块报错" are ordinary task text and must
+ * survive.
  */
 const SENSITIVE_LINE =
-  /(?:(?:\b|_)(?:password|passwd|passphrase|secret|token|api[-_]?key|access[-_]?key|credentials?|aws_access_key_id|authorization)\b|密码|口令|密钥|凭证)["']?\s*[:=：]|\bbearer\s+\S+|AKID[\w-]{10,}/i;
+  /(?:(?:\b|_)(?:password|passwd|passphrase|secret|token|api[-_]?key|access[-_]?key|credentials?|aws_access_key_id|authorization|huaweicloud_sdk_ak|huaweicloud_sdk_sk)\b|密码|口令|密钥|凭证)["']?\s*[:=：]|\bbearer\s+\S+|AKID[\w-]{10,}/i;
 const PRIVATE_KEY_BEGIN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i;
 const PRIVATE_KEY_END = /-----END [A-Z0-9 ]*PRIVATE KEY-----/i;
 /** Opaque blobs: long base64/hex runs are never signal. */
