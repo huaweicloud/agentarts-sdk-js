@@ -89,26 +89,25 @@ export function mergeHistoryMessages(
   previous: readonly Message[],
   next: readonly Message[],
 ): Message[] {
-  // A full resend can start with turns that retention already dropped. Use
-  // the incoming order only when it includes every retained id in order.
+  // Map keeps the first position and the latest content for each id. Check
+  // the same order we'll persist, even when two history windows overlap.
+  const incoming = new Map<string, Message>();
+  for (const message of next) incoming.set(message.id, message);
+
+  // A full resend can start with turns that retention already dropped.
   let matched = 0;
-  for (const message of next) {
+  for (const id of incoming.keys()) {
     if (matched === previous.length) break;
-    if (message.id === previous[matched].id) matched += 1;
+    if (id === previous[matched].id) matched += 1;
   }
-  const merged: Message[] = matched === previous.length ? [] : [...previous];
-  const positions = new Map<string, number>();
-  for (const [index, message] of merged.entries()) positions.set(message.id, index);
-  for (const message of next) {
-    const index = positions.get(message.id);
-    if (index === undefined) {
-      positions.set(message.id, merged.length);
-      merged.push(message);
-    } else {
-      merged[index] = message;
-    }
-  }
-  return merged;
+  if (matched === previous.length) return [...incoming.values()];
+
+  const merged = previous.map(message => {
+    const update = incoming.get(message.id);
+    incoming.delete(message.id);
+    return update ?? message;
+  });
+  return merged.concat([...incoming.values()]);
 }
 
 /**

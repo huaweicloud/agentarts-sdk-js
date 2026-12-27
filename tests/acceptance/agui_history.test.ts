@@ -357,6 +357,31 @@ it('keeps the newest turns when a client resends the full conversation after tri
   expect(body.messages).toMatchObject(messages.slice(-4));
 });
 
+it.each([{ maxHistoryMessages: 4 }, { maxHistoryBytes: 1500 }])(
+  'keeps the latest turns when overlapping history repeats ids under %o',
+  async (limits) => {
+    const { base } = await aguiServer((_input, context) => {
+      context.emitText('answer');
+    }, limits);
+    // Two turns fit the byte budget, but three user messages alone exceed it.
+    const question = 'x'.repeat(512);
+    await events(await postRun(base, 'run-1', [user('u1', question)]));
+    await events(await postRun(base, 'run-2', [user('u2', question)]));
+    const read = async () => (await historyBody(await history(base, { threadId: 'thread' }))).messages;
+    const previous = await read();
+    expect(previous).toHaveLength(4);
+
+    await events(await postRun(base, 'run-3', [
+      user('u2', 'stale'), previous[3], ...previous, user('u3', question),
+    ]));
+
+    const messages = await read();
+    expect(messages).toHaveLength(4);
+    expect(messages.slice(0, 2)).toEqual(previous.slice(2));
+    expect(messages[2].id).toBe('u3');
+  },
+);
+
 it('updates a partially resent turn without dropping the omitted reply', async () => {
   const { base } = await aguiServer((_input, context) => {
     context.emitText('answer');
