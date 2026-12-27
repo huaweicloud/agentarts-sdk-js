@@ -12,6 +12,8 @@ import { createLogger } from './memory/log.js';
 import {
   type DeploymentConfig,
   DEFAULT_ACTOR_ID,
+  ENV_ENDPOINT,
+  ENV_SPACE_ID,
   resolveConfig,
   type RawMemoryConfig,
 } from './memory/memory-config.js';
@@ -126,8 +128,12 @@ export function extractOptions(
 }
 
 export const Config = Schema.object({
-  endpoint: Schema.string().description('AgentArts Memory data-plane endpoint.'),
-  spaceId: Schema.string(),
+  endpoint: Schema.string().description(
+    `AgentArts memory data-plane endpoint, e.g. https://memory.cn-southwest-2.huaweicloud-agentarts.com (or ${ENV_ENDPOINT}).`,
+  ),
+  spaceId: Schema.string().description(
+    `AgentArts memory Space ID from the console (or ${ENV_SPACE_ID}).`,
+  ),
   authType: Schema.union(['API_KEY', 'IAM'])
     .default('API_KEY')
     .description('AgentArts memory data-plane authentication.'),
@@ -230,7 +236,33 @@ function memoryIdentityService(ctx: ToolContext): MemoryIdentityProvider {
 export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<void> {
   const memoryConfig = resolveConfig(config.memory, process.env, config);
   const { spaceId, actorId, assistantId } = memoryConfig;
-  if (!spaceId) throw new Error('Set AGENTARTS_MEMORY_SPACE_ID for the AgentArts memory space');
+  // A freshly installed plugin has no connection parameters yet. Throwing
+  // here unloads the fiber and surfaces a raw error in the installer; instead
+  // stay loaded in a setup-pending state that registers nothing and says
+  // exactly what to fill in. Saving the configuration restarts this plugin
+  // and activates it (consumers await the sessionPersistence service).
+  const missing: string[] = [];
+  if (!spaceId)
+    missing.push(`spaceId — the AgentArts memory Space ID (field "spaceId" or ${ENV_SPACE_ID})`);
+  if (!memoryConfig.endpoint)
+    missing.push(
+      `endpoint — the data-plane base URL, e.g. https://memory.cn-southwest-2.huaweicloud-agentarts.com ` +
+        `(field "endpoint" or ${ENV_ENDPOINT})`,
+    );
+  if (
+    (config.authType ?? 'API_KEY') === 'API_KEY' &&
+    !(config.apiKey?.trim() || process.env[MEMORY_API_KEY_ENV]?.trim())
+  )
+    missing.push(`apiKey — an AgentArts memory API key (field "apiKey" or ${MEMORY_API_KEY_ENV})`);
+  if (missing.length) {
+    createLogger(ctx, name).warn(
+      'setup pending: required configuration is missing, so nothing is registered — ' +
+        'sessions wait for the sessionPersistence service and no memory tools exist. ' +
+        'Fill these in the plugin configuration and save (the plugin then restarts):\n  - ' +
+        missing.join('\n  - '),
+    );
+    return;
+  }
   const endpoint = resolveMemoryEndpoint(memoryConfig.endpoint);
   if (config.authType === 'IAM' && endpoint.protocol !== 'https:') {
     throw new Error('AgentArts memory IAM authentication requires an HTTPS endpoint');

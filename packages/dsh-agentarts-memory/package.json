@@ -10,8 +10,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./locale/*": "./locale/*"
   },
+  "icon": "icon.svg",
   "files": [
     "dist",
     "README.md",

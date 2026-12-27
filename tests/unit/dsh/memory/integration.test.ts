@@ -32,6 +32,8 @@ function makeCtx(services: Record<string, unknown> = {}) {
     listeners: [] as Array<{ name: string; handler: any }>,
     sections: [] as Array<{ name: string; order: number; text: string }>,
     effects: [] as Array<() => void>,
+    warns: [] as string[],
+    infos: [] as string[],
   };
   const ctx = {
     async plugin(_service: unknown, journal: SessionJournal) {
@@ -54,6 +56,10 @@ function makeCtx(services: Record<string, unknown> = {}) {
     },
     reflect: { get: () => undefined },
     tools: { register: (definition: ToolDefinition) => (log.tools.push(definition), () => {}) },
+    logger: {
+      warn: (message: string) => void log.warns.push(message),
+      info: (message: string) => void log.infos.push(message),
+    },
   };
   return {
     ctx: ctx as unknown as import('../../../../packages/dsh-agentarts-memory/src/types.js').ToolContext,
@@ -82,20 +88,64 @@ test('the master switch registers nothing at all', async () => {
   );
 });
 
-test('a missing space fails before registering any plugin or tools', async () => {
+test('missing connection parameters park the plugin in a setup-pending state', async () => {
   const { ctx, log } = makeCtx();
-  await assert.rejects(apply(ctx, {}), /AGENTARTS_MEMORY_SPACE_ID/);
+  await apply(ctx, {});
+  // Loaded, not failed: nothing registers, and the warning says what to fill.
   assert.equal(log.journal, undefined);
   assert.equal(log.tools.length, 0);
+  assert.equal(log.listeners.length, 0);
+  assert.equal(log.warns.length, 1);
+  assert.match(log.warns[0]!, /setup pending/);
+  assert.match(log.warns[0]!, /spaceId/);
+  assert.match(log.warns[0]!, /endpoint/);
+  assert.match(log.warns[0]!, /apiKey/);
+  assert.match(log.warns[0]!, /AGENTARTS_MEMORY_SPACE_ID/);
+
+  // Each missing item is named alone when the others are configured.
+  const noSpace = makeCtx();
+  await apply(
+    noSpace.ctx,
+    Config({ apiKey: 'k', endpoint: 'https://memory.example.com' }) as DshConfig,
+  );
+  assert.equal(noSpace.log.warns.length, 1);
+  assert.match(noSpace.log.warns[0]!, /spaceId/);
+  assert.doesNotMatch(noSpace.log.warns[0]!, /endpoint —/);
+  assert.equal(noSpace.log.journal, undefined);
+
+  const noEndpoint = makeCtx();
+  await apply(noEndpoint.ctx, Config({ spaceId: 'space-1', apiKey: 'k' }) as DshConfig);
+  assert.match(noEndpoint.log.warns[0]!, /endpoint/);
+  assert.equal(noEndpoint.log.journal, undefined);
 });
 
-test('API_KEY authentication requires a key even for a local endpoint', async () => {
+test('API_KEY authentication parks the plugin while no key is configured', async () => {
   const { ctx, log } = makeCtx();
-  await assert.rejects(
-    apply(ctx, { spaceId: 'space-1', endpoint: 'http://127.0.0.1:1' }),
-    /HUAWEICLOUD_SDK_MEMORY_API_KEY/,
-  );
+  await apply(ctx, { spaceId: 'space-1', endpoint: 'http://127.0.0.1:1' });
   assert.equal(log.journal, undefined);
+  assert.equal(log.tools.length, 0);
+  assert.equal(log.warns.length, 1);
+  assert.match(log.warns[0]!, /apiKey/);
+});
+
+test('present-but-invalid configuration still fails fast', async () => {
+  const { ctx } = makeCtx();
+  await assert.rejects(
+    apply(ctx, Config({ spaceId: 'space-1', apiKey: 'k', endpoint: 'not a url' }) as DshConfig),
+    /Invalid URL/,
+  );
+  await assert.rejects(
+    apply(
+      ctx,
+      Config({
+        spaceId: 'space-1',
+        apiKey: 'k',
+        endpoint: 'http://example.com',
+        authType: 'IAM',
+      }) as DshConfig,
+    ),
+    /HTTPS origin/,
+  );
 });
 
 test('an environment-only deployment is ready and reaches the stub', async () => {

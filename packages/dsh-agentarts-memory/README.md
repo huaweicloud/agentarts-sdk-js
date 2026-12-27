@@ -16,6 +16,8 @@
 dsh plugin --profile tui add /absolute/path/to/huaweicloud-dsh-agentarts-memory-0.1.0.tgz
 ```
 
+安装后插件会以 `AgentArts 记忆`（`AgentArts memory`）显示。未配置 Space ID、数据面地址或 API Key 时，插件不会报错卸载，而是进入待配置状态：日志会列出缺失的配置项和对应的环境变量，此时不注册任何功能，会话等待持久化服务就绪。在插件配置（Desktop 的插件配置页或 TUI 的 `cordis.patch.yml`）中补齐参数并保存后，插件自动重启并生效。配置值已填写但格式非法（例如数据面地址不是 HTTPS origin）时仍会在启动时报错。
+
 首次安装需要从 npm 下载依赖。默认使用 API Key 认证。在启动 DSH 的进程环境中设置以下变量。将示例值替换为你的记忆库配置，数据面地址使用记忆库所在区域的 HTTPS 地址。
 
 ```bash
@@ -30,7 +32,7 @@ dsh --profile tui
 
 ### 验证安装
 
-1. 检查 DSH 的插件列表，确认 `dsh-agentarts-memory` 正在运行。若启动失败，请检查 Space ID、数据面地址和认证配置。
+1. 检查 DSH 的插件列表，确认 `dsh-agentarts-memory` 正在运行。若日志显示 `setup pending`，说明仍在待配置状态，请按第 1 节补齐参数。
 2. 新建会话并发送消息。在记忆库中按 DSH 会话 ID 查看会话和消息，重启 DSH 后重新打开该会话。
 3. 如果记忆库中已有该用户的长期记忆，请让模型调用 `huawei_memory_search` 查询相关内容。默认配置下，发送消息只会保存会话日志，不会触发记忆提取。
 
