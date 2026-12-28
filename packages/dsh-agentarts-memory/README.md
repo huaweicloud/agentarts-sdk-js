@@ -20,9 +20,17 @@ dsh plugin --profile tui add /absolute/path/to/huaweicloud-dsh-agentarts-memory-
 
 ### Desktop 配置方法
 
-在 Desktop 插件管理页的 **设置** 标签页可配置记忆库 ID、接入地址、认证方式和 API 密钥。「高级设置」可配置凭证引用、用户身份、用户 ID 和助手 ID。**连接和身份配置保存后热生效**，后续请求使用新值。首次补齐配置后，插件约一秒内注册持久化和记忆工具。
+在 Desktop 或 Web 插件管理页的 **设置** 标签页填写记忆库 ID、接入地址和认证信息。首次补齐配置后，插件约一秒内注册持久化和记忆工具。
 
-提取和召回策略（如 `extract.enabled`、`extract.types` 和 `memory.*`）通过 profile 补丁文件配置。文件位于 `$DSH_HOME/profiles/desktop/cordis.patch.yml`，默认为 `~/.dsh/profiles/desktop/cordis.patch.yml`。文件不存在时可创建一个 YAML 列表。在列表中加入下列条目、填入你的参数后，重启 Desktop：
+在 **高级设置** 中可调整以下内容。
+
+- **凭证与会话身份**管理凭证引用、用户身份、用户 ID 和助手 ID。
+- **记忆提取**默认覆盖用户输入和助手回复。勾选「同时从工具调用中提取记忆」可纳入工具参数和结果。
+- **记忆召回**提供自动召回、由模型按需检索和关闭召回三种选择。匹配分数、条数、时限、缓存及上下文预算可在 profile 补丁文件中调整。
+
+设置页会显示已有的提取范围。通过 YAML 指定的自定义组合可以继续使用，也可选择「改用对话提取」。由宿主环境变量控制的选项会标明来源，并在页面上锁定。打开页面或保存其他设置会保留原配置。
+
+保存后，后续事件和请求使用新设置，无需重启 DSH。环境变量的优先级仍适用。需要预置配置时，可以通过 profile 补丁文件写入相同的设置。Desktop 的补丁文件为 `$DSH_HOME/profiles/desktop/cordis.patch.yml`，默认为 `~/.dsh/profiles/desktop/cordis.patch.yml`。
 
 ```yaml
 - id: dsh-agentarts-memory
@@ -34,7 +42,7 @@ dsh plugin --profile tui add /absolute/path/to/huaweicloud-dsh-agentarts-memory-
     actorId: your-user-id
 ```
 
-也可以在启动 Desktop 的环境中设置 `AGENTARTS_MEMORY_SPACE_ID`、`AGENTARTS_MEMORY_DATA_ENDPOINT`、`AGENTARTS_MEMORY_API_KEY` 等环境变量，优先级高于设置页与配置项。宿主日志位于 Desktop 应用日志目录（Linux 下通常在应用 userData 的 `logs` 目录），待配置提示关键字为 `setup pending`。
+也可以在启动 Desktop 的环境中设置 `AGENTARTS_MEMORY_SPACE_ID` 和 `AGENTARTS_MEMORY_DATA_ENDPOINT`，它们优先于设置页与配置项。默认凭证引用读取 `HUAWEICLOUD_SDK_MEMORY_API_KEY`。宿主日志位于 Desktop 应用日志目录（Linux 下通常在应用 userData 的 `logs` 目录），待配置提示关键字为 `setup pending`。
 
 首次安装需要从 npm 下载依赖。默认使用 API Key 认证。在启动 DSH 的进程环境中设置以下变量。将示例值替换为你的记忆库配置，数据面地址使用记忆库所在区域的 HTTPS 地址。
 
@@ -50,7 +58,7 @@ dsh --profile tui
 
 ### 凭证引用（推荐）
 
-`apiKey` 支持两种提供方式。推荐使用**凭证引用**：配置里只写引用名（`apiKeyEnv`，默认 `AGENTARTS_MEMORY_API_KEY`），密钥本体保存在 DSH 的凭证服务或启动环境中，配置文件不落密文。引用按请求解析：通过凭证服务轮换密钥后，下一个请求立即使用新值，插件无需重启。字面量 `apiKey` 仍然可用，优先级高于引用。环境变量按以下顺序读取：宿主挂载的 `launchEnvironment` 快照（包含 Desktop 启动器捕获的值）→ 进程环境。
+`apiKey` 支持两种提供方式。推荐使用**凭证引用**：配置里只写引用名（`apiKeyEnv`，默认 `HUAWEICLOUD_SDK_MEMORY_API_KEY`），密钥本体保存在 DSH 的凭证服务或启动环境中。引用按请求解析：通过凭证服务轮换密钥后，下一个请求立即使用新值，插件无需重启。字面量 `apiKey` 仍然可用，优先级高于引用。环境变量按以下顺序读取：宿主挂载的 `launchEnvironment` 快照（包含 Desktop 启动器捕获的值）→ 进程环境。
 
 ### 切换数据范围（spaceId / actorId）
 
@@ -104,7 +112,7 @@ dsh --profile tui
 
 记忆提取默认开启，记忆库按策略从符合条件的新消息中提取记忆。将 `extract.enabled` 设为 `false` 或设置环境变量 `DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED=false` 可关闭提取。修改配置只影响之后写入的消息。
 
-`extract.types` 可包含 `user/message`、`assistant/message`、`tool/call` 和 `tool/result`。省略时选择全部四种类型，空列表 `[]` 跳过全部类型。未知类型会导致插件启动失败。**工具参数和结果可能包含敏感信息**，如只需提取对话，请使用上面的两种消息类型。插件自身注册的记忆工具（`huawei_memory_search`、`huawei_memory_save`）的调用与结果始终跳过提取，避免检索输出被再次当作新事实；无法确认工具来源的结果也会保留在日志中并跳过提取。具体条件见 [EXTRACTION.md](EXTRACTION.md)。
+`extract.types` 可包含 `user/message`、`assistant/message`、`tool/call` 和 `tool/result`。省略时选择用户消息和助手回复，空列表 `[]` 跳过全部类型。未知类型会导致插件启动失败。**工具参数和结果可能包含敏感信息**，选择工具事件时请确认符合记忆库策略。插件自身注册的记忆工具（`huawei_memory_search`、`huawei_memory_save`）的调用与结果始终跳过提取，避免检索输出被再次当作新事实；无法确认工具来源的结果也会保留在日志中并跳过提取。具体条件见 [EXTRACTION.md](EXTRACTION.md)。
 
 ### 检索和召回
 

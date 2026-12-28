@@ -88,7 +88,10 @@ const asRecord = (
 });
 
 test('extraction defaults to on and an explicit false disables it', () => {
-  assert.deepEqual(extractOptions(undefined, {}), { extractEnabled: true });
+  assert.deepEqual(extractOptions(undefined, {}), {
+    extractEnabled: true,
+    extractTypes: ['user/message', 'assistant/message'],
+  });
   assert.equal(extractOptions(Config({}).extract, {}).extractEnabled, true);
   assert.equal(
     extractOptions(Config({ extract: { enabled: false } }).extract, {}).extractEnabled,
@@ -136,13 +139,13 @@ test('unknown environment values fail initialization and a blank value defers to
   );
 });
 
-test('extract.types defaults to all four and an explicit [] skips everything', () => {
+test('extract.types defaults to dialogue and an explicit [] skips everything', () => {
   const journal = new SessionJournal(
     memoryStore() as unknown as MemoryStore,
     dshCodec,
     extractOptions({ enabled: true }),
   );
-  assert.deepEqual(journal.extractTypes(), [...EXTRACT_EVENT_TYPES]);
+  assert.deepEqual(journal.extractTypes(), ['user/message', 'assistant/message']);
   const none = new SessionJournal(
     memoryStore() as unknown as MemoryStore,
     dshCodec,

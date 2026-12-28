@@ -58,7 +58,7 @@ export interface SystemPromptRegistry {
  */
 export interface CordisContext {
   on(event: string, listener: (...args: any[]) => any): Dispose;
-  effect(register: () => any, label?: string): void;
+  effect(register: () => any, label?: string): Dispose | void;
   get(key: string): any;
   reflect?: { get(key: string): any };
   logger?: Logger;

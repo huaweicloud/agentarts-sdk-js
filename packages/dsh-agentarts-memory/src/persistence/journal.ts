@@ -38,7 +38,7 @@ export interface JournalOptions {
   /** Whether ordinary appends may drop skip_extract: fixed or live (volatile). */
   extractEnabled?: boolean | (() => boolean);
   /** The selected event-type whitelist; unset means all of {@link EXTRACT_EVENT_TYPES}. */
-  extractTypes?: readonly string[];
+  extractTypes?: readonly string[] | (() => readonly string[] | undefined);
   /** Idle batching window in ms; 0 restores the microtask start. Test knob. */
   appendDebounceMs?: number;
   /**
@@ -150,7 +150,7 @@ export class SessionJournal {
   #store: MemoryStore;
   #codec: DshCodec;
   #extractEnabled: boolean | (() => boolean);
-  #extractTypes: ReadonlySet<string>;
+  #extractTypes: () => readonly string[];
   #recoveryTail: Promise<void> = Promise.resolve();
   storageNamespace: string;
   /** The idle batching window of this instance's append queues. */
@@ -162,9 +162,8 @@ export class SessionJournal {
    */
   identities?: SessionIdentities;
   /**
-   * Origin index of the plugin's registered memory tools (RFC 0004); absent
-   * when they are not registered — every tool row then keeps its ordinary
-   * extraction eligibility.
+   * Origin index (RFC 0004). Once tools register, keep unfinished call
+   * associations through policy changes so their results still skip extraction.
    */
   toolOrigin?: MemoryToolOrigin;
 
@@ -191,7 +190,10 @@ export class SessionJournal {
     // per row without a plugin restart; a fixed boolean stays as-is.
     this.#extractEnabled =
       typeof extractEnabled === 'function' ? extractEnabled : extractEnabled === true;
-    this.#extractTypes = new Set(extractTypes ?? EXTRACT_EVENT_TYPES);
+    this.#extractTypes =
+      typeof extractTypes === 'function'
+        ? () => extractTypes() ?? EXTRACT_EVENT_TYPES
+        : () => extractTypes ?? EXTRACT_EVENT_TYPES;
     this.appendDebounceMs =
       typeof appendDebounceMs === 'number' && appendDebounceMs >= 0
         ? appendDebounceMs
@@ -202,17 +204,19 @@ export class SessionJournal {
 
   /** Whether this instance lets ordinary appends drop skip_extract. */
   get extractEnabled(): boolean {
-    return typeof this.#extractEnabled === 'function' ? this.#extractEnabled() : this.#extractEnabled;
+    return typeof this.#extractEnabled === 'function'
+      ? this.#extractEnabled()
+      : this.#extractEnabled;
   }
 
   /** The resolved whitelist, for introspection and tests. */
   extractTypes(): string[] {
-    return [...this.#extractTypes];
+    return [...new Set(this.#extractTypes())];
   }
 
   /** Whether ordinary appends of this event type may drop skip_extract. */
   extractFor(type: string | undefined): boolean {
-    return this.extractEnabled && type !== undefined && this.#extractTypes.has(type);
+    return this.extractEnabled && type !== undefined && this.#extractTypes().includes(type);
   }
 
   /**

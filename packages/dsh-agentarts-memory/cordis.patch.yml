@@ -2,7 +2,7 @@
 # Recommended: configure everything in the Desktop plugin's 设置 page after
 # install — saves are hot (the next request uses the new values, and an
 # unconfigured plugin wires itself within a second of the first save).
-# This file only needs the structural switches (memory.*, extract.types).
+# Configure extraction and recall in Advanced settings or preset them here.
 # The API key is a credential reference by default (HUAWEICLOUD_SDK_MEMORY_API_KEY);
 # a literal key goes in the 设置 page, not in files.
 # Changing spaceId or actorId switches the data scope - see README.
@@ -22,7 +22,7 @@
         assistantId: dsh             # also used when the provider omits assistantId
         extract:
           enabled: true                # false: every row keeps skip_extract
-          # types:                     # unset: all four event types;
+          # types:                     # unset: user messages and assistant replies;
           #  - user/message            # []: skip everything; unknown types
           #  - assistant/message       #     fail startup
           #  - tool/call

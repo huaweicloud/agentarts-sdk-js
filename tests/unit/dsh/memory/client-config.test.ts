@@ -68,7 +68,8 @@ function loadRegistration() {
   };
   const require = (id: string): unknown => {
     if (id === 'react') return react;
-    if (id === '@deepseek-ai/dsh-client-ui-primitives/client') return { Button: 'button' };
+    if (id === '@deepseek-ai/dsh-client-ui-primitives/client')
+      return { Button: 'button', Switch: 'switch' };
     throw new Error(`unexpected module-table word: ${id}`);
   };
   new Function('require', code)(require);
@@ -92,7 +93,10 @@ type Exports = {
   ROW_CONFIG_KEY: string;
   BUNDLE_CONFIG_KEY: string;
   FIELDS: ReadonlyArray<{ key: string }>;
-  buildOps: (draft: Record<string, string>) => Array<{ op: string; path: string[]; value: string }>;
+  buildOps: (
+    draft: Record<string, string | boolean | string[]>,
+    stored?: Record<string, unknown>,
+  ) => Array<{ op: string; path: string[]; value?: unknown }>;
   summaryLine: (value: Record<string, unknown> | undefined, t: (key: string) => string) => string;
 };
 
@@ -217,13 +221,22 @@ test('the bundle page renders all fields using the injected form', () => {
   ]) {
     assert.ok(text.includes(key), `field label ${key}`);
   }
-  // Six text/password inputs and two selects (authType, identity.mode).
-  assert.equal((text.match(/"type":"input"/g) ?? []).length, 6);
-  assert.equal((text.match(/"type":"select"/g) ?? []).length, 2);
+  for (const label of ['记忆提取', '同时从工具调用中提取记忆', '记忆召回', '何时使用记忆']) {
+    assert.ok(text.includes(label), `advanced settings section ${label}`);
+  }
+  assert.equal(
+    deepFind(page, (el) => el.type === 'input' && el.props?.type === 'number'),
+    undefined,
+  );
+  assert.equal(
+    deepFind(page, (el) => el.type === 'input' && el.props?.type === 'checkbox')?.props?.checked,
+    false,
+  );
+  assert.ok(deepFind(page, (el) => el.type === 'select' && el.props?.name === 'recallChoice'));
   // The restart guidance block is gone: every save is hot.
   assert.doesNotMatch(text, /需通过配置文件修改/);
   assert.doesNotMatch(text, /应用并重启/);
-  assert.match(text, /填写记忆库信息，配置认证后保存/);
+  assert.match(text, /连接记忆库需要记忆库 ID、接入地址和认证信息/);
   assert.ok(deepFind(page, (el) => el.type === 'details'));
 });
 
@@ -277,6 +290,14 @@ test('buildOps emits one ordered set per touched field, nested paths included', 
   assert.deepEqual(buildOps({ 'identity.mode': 'provider' }), [
     { op: 'set', path: ['identity', 'mode'], value: 'provider' },
   ]);
+  assert.deepEqual(
+    buildOps({ 'extract.enabled': false, 'extract.types': [], recallChoice: 'off' }),
+    [
+      { op: 'set', path: ['extract', 'enabled'], value: false },
+      { op: 'set', path: ['extract', 'types'], value: [] },
+      { op: 'set', path: ['memory', 'enabled'], value: false },
+    ],
+  );
   // A field cleared back to empty is an explicit set of '' (unset semantics).
   assert.deepEqual(buildOps({ apiKeyEnv: '' }), [{ op: 'set', path: ['apiKeyEnv'], value: '' }]);
   const all = buildOps({ apiKeyEnv: 'REF', apiKey: 'k', spaceId: 's' });
@@ -285,6 +306,63 @@ test('buildOps emits one ordered set per touched field, nested paths included', 
     ['spaceId', 'apiKey', 'apiKeyEnv'],
     'field order follows FIELDS',
   );
+});
+
+test('existing YAML and environment rules project faithfully and an unrelated edit does not rewrite them', () => {
+  const stored = {
+    extract: { enabled: false, types: ['assistant/message'] },
+    extractionEnvironment: { enabled: true, types: ['tool/result'] },
+    memory: { recall: { mode: 'off', topK: 17 }, tools: { enabled: true } },
+  };
+  const { renderBundle } = mountComponent({ status: 'ready', value: stored, writable: true });
+  const page = renderBundle();
+  assert.match(JSON.stringify(page), /提取范围由宿主环境变量控制.*工具调用结果/);
+  assert.doesNotMatch(JSON.stringify(page), /改用对话提取/);
+  const extraction = deepFind(page, (el) => el.type === 'switch');
+  assert.equal(extraction?.props?.checked, true);
+  assert.equal(extraction?.props?.disabled, true);
+  const recall = deepFind(page, (el) => el.type === 'select' && el.props?.name === 'recallChoice');
+  assert.equal(recall?.props?.value, 'toolsOnly');
+
+  const { registration, require } = loadRegistration();
+  const { buildOps } = registration.factory(require) as Exports;
+  assert.deepEqual(buildOps({ spaceId: 's2' }, stored), [
+    { op: 'set', path: ['spaceId'], value: 's2' },
+  ]);
+  assert.deepEqual(buildOps({ recallChoice: 'auto' }, stored), [
+    { op: 'set', path: ['memory', 'enabled'], value: true },
+    { op: 'set', path: ['memory', 'recall', 'mode'], value: 'auto' },
+  ]);
+});
+
+test('checking tool extraction writes both tool events together with the dialogue events', async () => {
+  const writes: unknown[] = [];
+  const { renderBundle, resetHooks, setRerender } = mountComponent(
+    { status: 'ready', value: {}, writable: true },
+    async (ops) => {
+      writes.push(...ops);
+      return true;
+    },
+  );
+  let page = renderBundle();
+  setRerender(() => {
+    resetHooks();
+    page = renderBundle();
+  });
+
+  const checkbox = deepFind(page, (el) => el.type === 'input' && el.props?.type === 'checkbox');
+  assert.ok(checkbox);
+  (checkbox.props!.onChange as (event: { currentTarget: { checked: boolean } }) => void)({
+    currentTarget: { checked: true },
+  });
+  (page.props!.onSubmit as (event: { preventDefault(): void }) => void)({ preventDefault() {} });
+  assert.deepEqual(writes, [
+    {
+      op: 'set',
+      path: ['extract', 'types'],
+      value: ['user/message', 'assistant/message', 'tool/call', 'tool/result'],
+    },
+  ]);
 });
 
 test('a save is one hot mutation, no restart anywhere', async () => {

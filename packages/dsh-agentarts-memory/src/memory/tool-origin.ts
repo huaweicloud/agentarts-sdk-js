@@ -59,7 +59,10 @@ export class MemoryToolOrigin {
   /** Enqueue-time skip decisions that could not be resolved locally. */
   unknownDecisions = 0;
 
-  constructor(names: Iterable<string> = []) {
+  constructor(
+    names: Iterable<string> = [],
+    private readonly toolsActive: () => boolean = () => true,
+  ) {
     this.names = new Set(names);
   }
 
@@ -89,7 +92,7 @@ export class MemoryToolOrigin {
     if (record.type === 'tool/call') {
       const name = data.name;
       const callId = data.callId;
-      const isMemory = typeof name === 'string' && this.names.has(name);
+      const isMemory = this.toolsActive() && typeof name === 'string' && this.names.has(name);
       if (typeof callId === 'string' && CALL_ID.test(callId)) {
         const table = this.table(sessionId);
         const prior = table.get(callId);

@@ -90,6 +90,7 @@ const eventMappings = new Map<string, EventMapping>([
   ['tool/result', { role: 'tool', layout: 'dsh.tool.result', extract: 'tool-result' }],
 ]);
 
+export const DIALOGUE_EXTRACT_TYPES = ['user/message', 'assistant/message'] as const;
 export const EXTRACT_EVENT_TYPES = Object.freeze([...eventMappings.keys()]);
 
 export function eventMapping(type: string): EventMapping {

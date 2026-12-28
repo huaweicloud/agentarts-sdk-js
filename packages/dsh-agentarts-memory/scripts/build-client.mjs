@@ -4,9 +4,8 @@
  *
  *   window.__ModuleLoader__.load({ id, factory(require) { ... }, meta })
  *
- * esbuild (a transitive devDependency of vitest) strips the TypeScript
- * syntax; this script then appends the factory head that runs the file's
- * body once and returns module.exports. React and the UI primitives resolve
+ * esbuild (a transitive devDependency of vitest) bundles the TypeScript
+ * entry and its shared settings definitions. The factory returns module.exports. React and the UI primitives resolve
  * from DSH's module table. The settings stylesheet is scoped to the plugin.
  */
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -31,19 +30,25 @@ const esbuildEntry = candidates.find((path) => {
 });
 if (esbuildEntry === undefined)
   throw new Error('esbuild entry not found; run pnpm install at the repo root');
-const { transformSync } = createRequire(import.meta.url)(esbuildEntry);
+const { buildSync } = createRequire(import.meta.url)(esbuildEntry);
 
-const source = readFileSync(resolve(here, '../src/client/index.ts'), 'utf8');
 const css = readFileSync(resolve(here, '../src/client/settings.css'), 'utf8');
-// A plain script body (no module wrapper): exports go through the moduleExports
-// bridge the source maintains, and the registration wrapper owns the factory.
-const { code } = transformSync(source, { loader: 'ts', format: 'cjs', target: 'es2022' });
+const {
+  outputFiles: [moduleCode],
+} = buildSync({
+  entryPoints: [resolve(here, '../src/client/index.ts')],
+  bundle: true,
+  format: 'cjs',
+  target: 'es2022',
+  external: ['react', '@deepseek-ai/dsh-client-ui-primitives/client'],
+  write: false,
+});
 
 mkdirSync(resolve(here, '../dist/client'), { recursive: true });
 const id = '@huaweicloud/dsh-agentarts-memory';
 const registration = `window.__ModuleLoader__.load({id:${JSON.stringify(id)},factory:require=>{var module={exports:{}};var exports=module.exports;
 const memorySettingsCss=${JSON.stringify(css)};
-${code}
+${moduleCode.text}
 ;return module.exports;},meta:()=>({})});
 `;
 writeFileSync(resolve(here, '../dist/client/index.js'), registration);

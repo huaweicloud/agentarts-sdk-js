@@ -142,3 +142,61 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+[data-agentarts-memory-settings] .memory-policy-groups {
+  display: grid;
+  gap: 16px;
+  padding-block: 8px 16px;
+}
+
+[data-agentarts-memory-settings] .memory-policy-groups > section + section {
+  border-block-start: 1px solid var(--dsw-alias-border-l2);
+  padding-block-start: 16px;
+}
+
+[data-agentarts-memory-settings] .memory-policy-groups .memory-advanced-grid {
+  padding-block: 0;
+}
+
+[data-agentarts-memory-settings] .memory-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  grid-column: 1 / -1;
+}
+
+[data-agentarts-memory-settings] .memory-toggle > button {
+  flex: none;
+}
+
+[data-agentarts-memory-settings] .memory-option-title {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+[data-agentarts-memory-settings] .memory-include-tools,
+[data-agentarts-memory-settings] .memory-current-rule {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+}
+
+[data-agentarts-memory-settings] .memory-include-tools label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+[data-agentarts-memory-settings] input[type='checkbox'] {
+  inline-size: 16px;
+  block-size: 16px;
+  min-block-size: 0;
+  margin: 0;
+  flex: none;
+  accent-color: var(--dsw-alias-state-business-primary);
+}
+
+[data-agentarts-memory-settings] .memory-credentials {
+  border-block-start: 1px solid var(--dsw-alias-border-l2);
+}

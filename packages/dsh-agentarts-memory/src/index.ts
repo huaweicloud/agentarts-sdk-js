@@ -27,6 +27,7 @@ import { MemoryToolOrigin } from './memory/tool-origin.js';
 import { DshSessionPersistence } from './persistence/session-persistence.js';
 import { SessionJournal, EXTRACT_EVENT_TYPES } from './persistence/journal.js';
 import { createDshCodec } from './persistence/message-codec.js';
+import { DIALOGUE_EXTRACT_TYPES } from './shared/message-parts.js';
 import { AgentArtsMemoryClient, resolveMemoryEndpoint } from './shared/agentarts-memory-client.js';
 import { CredentialProvider, MEMORY_API_KEY_ENV } from './shared/credential-provider.js';
 import {
@@ -36,7 +37,7 @@ import {
   type MemoryIdentity,
   type MemoryIdentityProvider,
 } from './shared/identity.js';
-import type { SystemPromptRegistry, ToolContext } from './types.js';
+import type { Dispose, SystemPromptRegistry, ToolContext } from './types.js';
 
 export type { MemoryIdentity, MemoryIdentityProvider };
 export {
@@ -76,7 +77,10 @@ function liveOf<T>(value: Live<T> | undefined): T | undefined {
 }
 
 /** Configuration accepted from the Cordis patch row. Volatile fields arrive as live references. */
-export interface DshConfig extends Omit<DeploymentConfig, 'spaceId' | 'endpoint' | 'actorId' | 'assistantId'> {
+export interface DshConfig extends Omit<
+  DeploymentConfig,
+  'spaceId' | 'endpoint' | 'actorId' | 'assistantId'
+> {
   spaceId?: Live<string>;
   endpoint?: Live<string>;
   actorId?: Live<string>;
@@ -90,7 +94,7 @@ export interface DshConfig extends Omit<DeploymentConfig, 'spaceId' | 'endpoint'
   };
   extract?: {
     enabled?: Live<boolean>;
-    types?: Live<string[]>;
+    types?: unknown;
   };
   memory?: RawMemoryConfig;
 }
@@ -108,49 +112,46 @@ export interface DshConfig extends Omit<DeploymentConfig, 'spaceId' | 'endpoint'
 export function extractOptions(
   config: DshConfig['extract'] = {},
   env: Record<string, string | undefined> = process.env,
-): { extractEnabled: boolean; extractTypes?: string[] } {
-  const enabledRaw = env[EXTRACT_ENABLED_ENV]?.trim();
-  let enabled: boolean;
-  if (enabledRaw) {
-    if (!/^(true|false|1|0)$/i.test(enabledRaw)) {
-      throw new Error(`${EXTRACT_ENABLED_ENV} must be true, false, 1 or 0`);
-    }
-    enabled = /^(true|1)$/i.test(enabledRaw);
-  } else {
-    enabled = liveOf(config?.enabled) ?? true;
+): { extractEnabled: boolean; extractTypes: string[] } {
+  const override = extractionEnvironment(env);
+  const configured = liveOf(config?.types);
+  if (override.types === undefined && configured !== undefined &&
+      (!Array.isArray(configured) || configured.some((type) => !EXTRACT_EVENT_TYPES.includes(type)))) {
+    throw new Error(EXTRACT_TYPES_HELP);
   }
+  const types = override.types ?? (configured as string[] | undefined) ?? DIALOGUE_EXTRACT_TYPES;
+  return {
+    extractEnabled: override.enabled ?? liveOf(config?.enabled) ?? true,
+    extractTypes: [...new Set(types)],
+  };
+}
 
-  const typesRaw = env[EXTRACT_TYPES_ENV];
-  let types: string[] | undefined;
-  if (typesRaw !== undefined && typesRaw.trim() !== '') {
-    const items = typesRaw.split(',').map((item) => {
-      const trimmed = item.trim();
-      if (!trimmed) {
-        throw new Error(
-          `${EXTRACT_TYPES_ENV} must be a comma-separated list of ${EXTRACT_EVENT_TYPES.join(', ')}`,
-        );
-      }
-      return trimmed;
-    });
-    if (items.some((type) => !(EXTRACT_EVENT_TYPES as readonly string[]).includes(type))) {
-      throw new Error(
-        `${EXTRACT_TYPES_ENV} must be a comma-separated list of ${EXTRACT_EVENT_TYPES.join(', ')}`,
-      );
-    }
-    types = [...new Set(items)];
-  } else {
-    const configured = liveOf(config?.types);
-    if (configured !== undefined) {
-      if (
-        !Array.isArray(configured) ||
-        configured.some((type) => !(EXTRACT_EVENT_TYPES as readonly string[]).includes(type))
-      ) {
-        throw new Error(EXTRACT_TYPES_HELP);
-      }
-      types = [...new Set(configured)];
-    }
+function extractionEnvironment(env: Record<string, string | undefined>): {
+  enabled?: boolean;
+  types?: string[];
+} {
+  const enabled = env[EXTRACT_ENABLED_ENV]?.trim();
+  if (enabled && !/^(true|false|1|0)$/i.test(enabled)) {
+    throw new Error(`${EXTRACT_ENABLED_ENV} must be true, false, 1 or 0`);
   }
-  return { extractEnabled: enabled, ...(types !== undefined && { extractTypes: types }) };
+  const rawTypes = env[EXTRACT_TYPES_ENV]?.trim();
+  const types = rawTypes ? [...new Set(rawTypes.split(',').map((type) => type.trim()))] : undefined;
+  if (types?.some((type) => !EXTRACT_EVENT_TYPES.includes(type))) {
+    throw new Error(`${EXTRACT_TYPES_ENV} must be a comma-separated list of ${EXTRACT_EVENT_TYPES.join(', ')}`);
+  }
+  return {
+    ...(enabled ? { enabled: /^(true|1)$/i.test(enabled) } : {}),
+    ...(types ? { types } : {}),
+  };
+}
+
+/** Expose the host's non-secret extraction overrides for settings display. Runtime validation still owns errors. */
+function extractionEnvironmentForSettings() {
+  try {
+    return extractionEnvironment(process.env);
+  } catch {
+    return {};
+  }
 }
 
 /**
@@ -178,7 +179,9 @@ export const Config = Schema.object({
   authType: Schema.union(['API_KEY', 'IAM'])
     .default('API_KEY')
     .volatile()
-    .description('AgentArts memory data-plane authentication (IAM requires an HTTPS endpoint). Live: saving applies to subsequent requests.'),
+    .description(
+      'AgentArts memory data-plane authentication (IAM requires an HTTPS endpoint). Live: saving applies to subsequent requests.',
+    ),
   apiKey: Schema.string()
     .role('secret')
     .volatile()
@@ -213,6 +216,10 @@ export const Config = Schema.object({
           'or conflicting identities refuse the operation instead of falling back. Live: saving applies to subsequent requests.',
       ),
   }).description('How the platform identity of a session is selected.'),
+  extractionEnvironment: Schema.any()
+    .default(extractionEnvironmentForSettings())
+    .volatile()
+    .description('Host extraction overrides for the settings page. Configure them in the environment.'),
   extract: Schema.object({
     enabled: Schema.boolean()
       .default(true)
@@ -220,10 +227,11 @@ export const Config = Schema.object({
       .description(
         'Allow the memory service to extract memories from newly written session-log rows. Live.',
       ),
-    types: Schema.any()
+    types: Schema.array(Schema.union(EXTRACT_EVENT_TYPES))
+      .default([...DIALOGUE_EXTRACT_TYPES])
       .volatile()
       .description(
-        'Event types allowed to participate; defaults to all four; [] skips everything.',
+        'Event types allowed to participate; defaults to dialogue; [] skips everything.',
       ),
   }).description('Session-log extraction toggle; the row rules live in EXTRACTION.md.'),
   memory: Schema.object({
@@ -317,17 +325,18 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     { get?: (name: string) => { value?: string } | undefined } | undefined;
   const envOf = (name: string): string | undefined =>
     launchEnv?.get?.(name)?.value ?? process.env[name];
-  const memoryConfig = resolveConfig(
-    config.memory,
-    {
-      [ENV_SPACE_ID]: envOf(ENV_SPACE_ID),
-      [ENV_ENDPOINT]: envOf(ENV_ENDPOINT),
-      [ENV_USER_ID]: envOf(ENV_USER_ID),
-      [ENV_RERANK]: envOf(ENV_RERANK),
-    },
-    config,
-  );
-  const { spaceId, actorId, assistantId } = memoryConfig;
+  const readMemoryConfig = () =>
+    resolveConfig(
+      config.memory,
+      {
+        [ENV_SPACE_ID]: envOf(ENV_SPACE_ID),
+        [ENV_ENDPOINT]: envOf(ENV_ENDPOINT),
+        [ENV_USER_ID]: envOf(ENV_USER_ID),
+        [ENV_RERANK]: envOf(ENV_RERANK),
+      },
+      config,
+    );
+  const { spaceId, actorId, assistantId } = readMemoryConfig();
 
   // The API key is a credential *reference* (credentialRef parity): the value
   // never enters configuration files, and resolution is per request — a key
@@ -377,7 +386,8 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
   // fiber's references, and every reader below re-reads through `.get()`, so
   // an edit reaches the next request with no restart (house-style
   // `resolveOptions`). The environment keeps its override precedence.
-  const liveSpaceId = (): string => envOf(ENV_SPACE_ID)?.trim() || liveOf(config.spaceId)?.trim() || '';
+  const liveSpaceId = (): string =>
+    envOf(ENV_SPACE_ID)?.trim() || liveOf(config.spaceId)?.trim() || '';
   const liveEndpointSource = (): string =>
     envOf(ENV_ENDPOINT)?.trim() || liveOf(config.endpoint)?.trim() || '';
   const liveAuthType = (): 'API_KEY' | 'IAM' => liveOf(config.authType) ?? 'API_KEY';
@@ -400,8 +410,7 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     return missing;
   };
   const fullyConfigured = async (): Promise<boolean> =>
-    configurationMissing().length === 0 &&
-    (liveAuthType() === 'IAM' || (await apiKeyConfigured()));
+    configurationMissing().length === 0 && (liveAuthType() === 'IAM' || (await apiKeyConfigured()));
 
   // One identity policy, live: identity.mode/actorId/assistantId edits govern
   // every subsequent resolution. Provider mode resolves the host service per
@@ -431,58 +440,60 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     // Fail fast when the live settings ask for provider mode the host cannot
     // serve (hot switches made later surface per operation instead).
     if ((liveOf(config.identity?.mode) ?? 'static') === 'provider') memoryIdentityService(ctx);
-    // RFC 0004: origin tracking exists only when the memory tools are actually
-    // registered — with tools off, no event belongs to a memory tool and every
-    // tool row keeps its ordinary extraction eligibility.
+    const readExtraction = () => extractOptions(config.extract);
+    readExtraction(); // Validate the environment and settings before registering persistence.
     const journal = new SessionJournal(client, codec, {
       identity: identities,
-      toolOrigin:
-        memoryConfig.enabled && memoryConfig.tools.enabled
-          ? new MemoryToolOrigin(MEMORY_TOOL_NAMES)
-          : undefined,
-      extractEnabled: () => extractOptions(config.extract).extractEnabled,
-      ...(extractOptions(config.extract).extractTypes !== undefined
-        ? { extractTypes: extractOptions(config.extract).extractTypes }
-        : {}),
+      extractEnabled: () => readExtraction().extractEnabled,
+      extractTypes: () => readExtraction().extractTypes,
     });
     await ctx.plugin(DshSessionPersistence, journal);
 
-    // The master switch: when off, nothing of the memory features is registered.
-    if (!memoryConfig.enabled) {
-      createLogger(ctx, name).info(
-        'memory features disabled (memory.enabled: false); session persistence keeps running',
-      );
-      return;
-    }
-
     const recallContext = new RecallContext();
+    // One search cooldown per plugin instance, shared by the automatic recall
+    // lanes and the explicit search tool: a 429 the auto lane saw keeps the
+    // model from immediately hammering the same scope, and vice versa. It
+    // lives outside the replaceable recall scope so reconfiguration does not
+    // silently drop a live backend cooldown.
     const cooldown = new SearchCooldown();
-    if (memoryConfig.tools.enabled) {
-      applyTools(ctx, client, memoryConfig, recallContext, identities, cooldown);
-      if (memoryConfig.recall.mode === 'off') return;
-      // Read the prompt registry without declaring a hard dependency on it, and
-      // own the section with `ctx.effect` so unloading the plugin removes it.
-      const systemPrompt =
-        typeof ctx.get === 'function'
-          ? (ctx.get('systemPrompt') as SystemPromptRegistry | undefined)
-          : undefined;
-      if (systemPrompt !== undefined && typeof systemPrompt.section === 'function') {
-        ctx.effect(
-          () =>
-            systemPrompt.section({
-              name: 'tool:agentarts_memory',
-              order: PROMPT_ORDER,
-              text: toolSectionText(memoryConfig),
-            }),
-          `${name}: prompt section`,
-        );
-      }
-    }
+    let disposeRecall: Dispose | void;
+    let toolsActive = false;
+    const configureRecall = (): void => {
+      disposeRecall?.();
+      disposeRecall = undefined;
+      toolsActive = false;
+      const memoryConfig = readMemoryConfig();
+      if (!memoryConfig.enabled) return;
 
-    // `tool` and `off` modes register no pre-step listener at all.
-    if (memoryConfig.recall.mode === 'auto') {
-      applyRecall(ctx, client, memoryConfig, recallContext, identities, cooldown);
-    }
+      // Own recall, tools, and their guidance as a single replaceable scope.
+      // The persistence service and its outstanding writes remain active.
+      disposeRecall = ctx.effect(() => {
+        if (memoryConfig.tools.enabled) {
+          applyTools(ctx, client, memoryConfig, recallContext, identities, cooldown);
+          toolsActive = true;
+          journal.toolOrigin ??= new MemoryToolOrigin(MEMORY_TOOL_NAMES, () => toolsActive);
+          const systemPrompt = ctx.get?.('systemPrompt') as SystemPromptRegistry | undefined;
+          if (memoryConfig.recall.mode !== 'off' && systemPrompt?.section) {
+            ctx.effect(
+              () =>
+                systemPrompt.section({
+                  name: 'tool:agentarts_memory',
+                  order: PROMPT_ORDER,
+                  text: toolSectionText(memoryConfig),
+                }),
+              `${name}: prompt section`,
+            );
+          }
+        }
+        if (memoryConfig.recall.mode === 'auto') {
+          applyRecall(ctx, client, memoryConfig, recallContext, identities, cooldown);
+        }
+      }, `${name}: recall settings`);
+    };
+    configureRecall();
+    ctx.on?.('loader/volatile-update', (paths: readonly (readonly string[])[]) => {
+      if (paths.some(([root]) => root === 'memory')) configureRecall();
+    });
   };
 
   const missing = [

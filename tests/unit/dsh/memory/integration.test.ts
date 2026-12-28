@@ -35,27 +35,56 @@ function makeCtx(services: Record<string, unknown> = {}) {
     warns: [] as string[],
     infos: [] as string[],
   };
+  let scope: Array<() => void> | undefined;
+  let configChanged: ((paths: string[][]) => void) | undefined;
+  function register<T>(items: T[], item: T): () => void {
+    items.push(item);
+    const dispose = () => {
+      const index = items.indexOf(item);
+      if (index >= 0) items.splice(index, 1);
+    };
+    scope?.push(dispose);
+    return dispose;
+  }
   const ctx = {
     async plugin(_service: unknown, journal: SessionJournal) {
       log.journal = journal;
     },
     on(name: string, handler: any) {
-      log.listeners.push({ name, handler });
-      return () => {};
+      if (name === 'loader/volatile-update') {
+        configChanged = handler;
+        return () => {
+          configChanged = undefined;
+        };
+      }
+      return register(log.listeners, { name, handler });
     },
     effect(run: () => any) {
-      const dispose = run();
-      log.effects.push(typeof dispose === 'function' ? dispose : () => {});
-      return () => (typeof dispose === 'function' ? dispose() : undefined);
+      const parent = scope;
+      const children: Array<() => void> = [];
+      scope = children;
+      try {
+        const dispose = run();
+        if (typeof dispose === 'function') children.push(dispose);
+      } finally {
+        scope = parent;
+      }
+      const dispose = () => {
+        remove();
+        for (const child of children.splice(0).reverse()) child();
+      };
+      const remove = register(log.effects, dispose);
+      parent?.push(dispose);
+      return dispose;
     },
     get(name: string) {
       if (name === 'systemPrompt')
-        return { section: (section: any) => (log.sections.push(section), () => {}) };
+        return { section: (section: any) => register(log.sections, section) };
       if (Object.prototype.hasOwnProperty.call(services, name)) return services[name];
       return undefined;
     },
     reflect: { get: () => undefined },
-    tools: { register: (definition: ToolDefinition) => (log.tools.push(definition), () => {}) },
+    tools: { register: (definition: ToolDefinition) => register(log.tools, definition) },
     logger: {
       warn: (message: string) => void log.warns.push(message),
       info: (message: string) => void log.infos.push(message),
@@ -64,6 +93,7 @@ function makeCtx(services: Record<string, unknown> = {}) {
   return {
     ctx: ctx as unknown as import('../../../../packages/dsh-agentarts-memory/src/types.js').ToolContext,
     log,
+    configChanged: (paths: string[][]) => configChanged?.(paths),
   };
 }
 
@@ -277,6 +307,60 @@ test('recall.mode off injects nothing and adds no memory hint', async () => {
   assert.equal(log.listeners.length, 0, 'no pre-step listener in off mode');
   assert.equal(log.sections.length, 0);
   assert.equal(log.tools.length, 2);
+});
+
+test('live policy changes replace recall settings while retaining session persistence', async () => {
+  const { ctx, log, configChanged } = makeCtx();
+  const config = configured('http://127.0.0.1:1');
+  await apply(ctx, config);
+  const journal = log.journal!;
+  assert.equal(journal.extractFor('tool/call'), false);
+  assert.equal(journal.extractFor('assistant/message'), true);
+  assert.deepEqual(
+    log.tools.map(({ name }) => name),
+    ['huawei_memory_search', 'huawei_memory_save'],
+  );
+
+  config.extract = Config({
+    extract: { types: ['user/message', 'tool/call', 'tool/result'] },
+  }).extract;
+  configChanged([['extract', 'types']]);
+  assert.equal(journal.extractFor('tool/call'), true);
+  assert.equal(journal.extractFor('tool/result'), true);
+
+  config.extract = Config({ extract: { types: ['user/message'] } }).extract;
+  configChanged([['extract', 'types']]);
+  assert.equal(journal.extractFor('user/message'), true);
+  assert.equal(journal.extractFor('tool/call'), false);
+
+  config.memory = configured('http://127.0.0.1:1', {
+    recall: { mode: 'auto', topK: 12 },
+    tools: { enabled: false },
+  }).memory;
+  configChanged([
+    ['memory', 'recall', 'mode'],
+    ['memory', 'tools', 'enabled'],
+  ]);
+  assert.equal(log.journal, journal);
+  assert.deepEqual(
+    log.listeners.map(({ name }) => name),
+    ['agent/pre-step'],
+  );
+  assert.equal(log.tools.length, 0);
+  assert.equal(log.sections.length, 0);
+
+  config.memory = configured('http://127.0.0.1:1', { enabled: false }).memory;
+  configChanged([['memory', 'enabled']]);
+  assert.equal(log.listeners.length, 0);
+  assert.equal(journal.extractFor('user/message'), true);
+
+  config.memory = configured('http://127.0.0.1:1', { recall: { topK: 12 } }).memory;
+  configChanged([['memory']]);
+  configChanged([['memory', 'recall', 'topK']]);
+  assert.equal(log.tools.length, 2);
+  assert.equal(log.sections.length, 1);
+  assert.match(JSON.stringify(log.tools[0]!.parameters), /default 12/);
+  assert.equal(log.journal, journal);
 });
 
 test('recall injects a memory returned by the stub data plane', async () => {
@@ -2192,10 +2276,12 @@ test('a stalled identity lookup cannot park the explicit tool either', async (t)
   );
   assert.equal(failure.code, 'timeout');
   assert.equal(stub.requests.length, 0, 'no request left without an identity');
-  const immediate = await search.execute({ query: 'q2' }, { agent: { session: { id: 's1' } } }).then(
-    (v: any) => v,
-    () => assert.fail('the retrying provider should have resolved'),
-  );
+  const immediate = await search
+    .execute({ query: 'q2' }, { agent: { session: { id: 's1' } } })
+    .then(
+      (v: any) => v,
+      () => assert.fail('the retrying provider should have resolved'),
+    );
   assert.equal(immediate.total, 1);
 });
 

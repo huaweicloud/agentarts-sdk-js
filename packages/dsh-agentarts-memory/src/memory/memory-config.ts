@@ -1,6 +1,18 @@
 /** How recall participates in a turn. */
 export type RecallMode = 'auto' | 'tool' | 'off';
 
+/** Numeric settings shared by the runtime resolver and the settings form. */
+export const MEMORY_LIMITS = {
+  searchTimeoutMs: { fallback: 5000, min: 100, max: 120000 },
+  recallTimeoutMs: { fallback: 1000, min: 100, max: 120000 },
+  topK: { fallback: 5, min: 1, max: 50 },
+  minScore: { fallback: 0.35, min: 0, max: 1 },
+  tokenBudget: { fallback: 600, min: 50, max: 8000 },
+  cacheMs: { fallback: 60000, min: 0, max: 3600000 },
+  minQueryChars: { fallback: 8, min: 0, max: 2000 },
+  preferenceTokenBudget: { fallback: 150, min: 0, max: 8000 },
+} as const;
+
 /** Resolved recall limits and mode. */
 export interface RecallConfig {
   mode: RecallMode;
@@ -113,11 +125,8 @@ function asBool(value: unknown, fallback: boolean): boolean {
   return typeof raw === 'boolean' ? raw : fallback;
 }
 
-function asNumber(
-  value: unknown,
-  fallback: number,
-  { min = Number.NEGATIVE_INFINITY, max = Number.POSITIVE_INFINITY } = {},
-): number {
+function asNumber(value: unknown, key: keyof typeof MEMORY_LIMITS): number {
+  const { fallback, min, max } = MEMORY_LIMITS[key];
   const raw = unwrap(value);
   if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback;
   return Math.min(max, Math.max(min, raw));
@@ -171,21 +180,21 @@ export function resolveConfig(
     endpoint: asString(env[ENV_ENDPOINT]) || asString(deployment.endpoint),
     actorId: asString(env[ENV_USER_ID]) || asString(deployment.actorId) || DEFAULT_ACTOR_ID,
     assistantId: asString(deployment.assistantId) || 'dsh',
-    timeoutMs: Math.round(asNumber(r.timeoutMs, 5000, { min: 100, max: 120000 })),
+    timeoutMs: Math.round(asNumber(r.timeoutMs, 'searchTimeoutMs')),
     rerank: resolveRerank(env, asBool(r.rerank, true)),
     recall: {
       mode: recallMode,
       // Recall sits on the critical path of a turn, so it gets its own short
       // deadline instead of the explicit search timeout.
-      timeoutMs: Math.round(asNumber(recall.timeoutMs, 1000, { min: 100, max: 120000 })),
-      topK: Math.round(asNumber(recall.topK, 5, { min: 1, max: 50 })),
-      minScore: asNumber(recall.minScore, 0.35, { min: 0, max: 1 }),
-      tokenBudget: Math.round(asNumber(recall.tokenBudget, 600, { min: 50, max: 8000 })),
-      cacheMs: asNumber(recall.cacheMs, 60000, { min: 0, max: 3600000 }),
-      minQueryChars: Math.round(asNumber(recall.minQueryChars, 8, { min: 0, max: 2000 })),
+      timeoutMs: Math.round(asNumber(recall.timeoutMs, 'recallTimeoutMs')),
+      topK: Math.round(asNumber(recall.topK, 'topK')),
+      minScore: asNumber(recall.minScore, 'minScore'),
+      tokenBudget: Math.round(asNumber(recall.tokenBudget, 'tokenBudget')),
+      cacheMs: asNumber(recall.cacheMs, 'cacheMs'),
+      minQueryChars: Math.round(asNumber(recall.minQueryChars, 'minQueryChars')),
       // First-experiment preference budget of RFC 0005; counts into the recall budget.
       preferenceTokenBudget: Math.round(
-        asNumber(recall.preferenceTokenBudget, 150, { min: 0, max: 8000 }),
+        asNumber(recall.preferenceTokenBudget, 'preferenceTokenBudget'),
       ),
     },
     tools: {

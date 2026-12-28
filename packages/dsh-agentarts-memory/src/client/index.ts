@@ -1,4 +1,8 @@
 /** Shared settings panel for the bundle and its component row. */
+import { resolveConfig, type RawMemoryConfig } from '../memory/memory-config.js';
+import { DIALOGUE_EXTRACT_TYPES, EXTRACT_EVENT_TYPES } from '../shared/message-parts.js';
+import { en, zh, type CopyKey, type Translate } from './locales.js';
+
 /** The plugin's module name, as the bundle patch declares it. */
 const PACKAGE_NAME = '@huaweicloud/dsh-agentarts-memory';
 
@@ -13,94 +17,9 @@ export const BUNDLE_CONFIG_KEY = PACKAGE_NAME;
 
 const LOCALE = 'agentarts.memory.settings';
 
-const en = {
-  connection: 'Memory space',
-  spaceId: 'Space ID',
-  spaceIdHint:
-    'Copy from the AgentArts console. This selects where sessions and memories are stored.',
-  endpoint: 'Endpoint',
-  endpointHint: 'Use the data-plane address for your memory space’s region.',
-  authentication: 'Authentication',
-  authType: 'Method',
-  apiKeyMethod: 'API key',
-  iamMethod: 'IAM',
-  iamHint: 'Uses the cloud runtime identity. The endpoint must use HTTPS.',
-  apiKey: 'API key',
-  apiKeyHint: 'Alternatively, set a credential reference in Advanced settings.',
-  apiKeySaved: 'Saved · enter a new key to replace it',
-  apiKeyRemoved: 'The stored key will be removed when you save.',
-  removeKey: 'Remove key',
-  advanced: 'Advanced settings',
-  advancedHint: 'Credential reference and session identity',
-  apiKeyEnv: 'Credential reference',
-  apiKeyEnvHint:
-    'Name of a DSH credential or environment variable. An API key entered above takes precedence.',
-  identityMode: 'User identity',
-  staticIdentity: 'Fixed user ID',
-  providerIdentity: 'From the host per session',
-  providerHint: 'Requires the host’s memoryIdentity service.',
-  actorId: 'User ID',
-  actorIdHint: 'Defaults to dsh-user. This ID scopes stored sessions and memories.',
-  assistantId: 'Assistant ID',
-  assistantIdHint: 'Defaults to dsh. Use the same ID to read back what you write.',
-  setup: 'Enter your memory space details and configure authentication before saving.',
-  loading: 'Loading settings…',
-  unavailable: 'Settings are unavailable. Check that the plugin is enabled.',
-  readOnly: 'This profile’s settings are read-only.',
-  save: 'Save settings',
-  saving: 'Saving…',
-  saved: 'Saved. Changes apply to subsequent requests.',
-  refused: 'Settings could not be saved. Review the values and try again.',
-  failed: 'Unable to reach DSH. Try saving again.',
-  unconfigured: 'Setup required',
-} as const;
-
-type CopyKey = keyof typeof en;
-type Translate = (key: CopyKey) => string;
-
-const zh: Record<CopyKey, string> = {
-  connection: '记忆库连接',
-  spaceId: '记忆库 ID',
-  spaceIdHint: '在 AgentArts 控制台复制 Space ID。切换后，后续读写进入新库。',
-  endpoint: '接入地址',
-  endpointHint: '填写记忆库所在区域的数据面地址。',
-  authentication: '认证',
-  authType: '认证方式',
-  apiKeyMethod: 'API 密钥',
-  iamMethod: 'IAM（云身份）',
-  iamHint: '使用云运行环境的身份。接入地址须使用 HTTPS。',
-  apiKey: 'API 密钥',
-  apiKeyHint: '也可以在高级设置中填写凭证引用。',
-  apiKeySaved: '已保存，输入新密钥可替换',
-  apiKeyRemoved: '保存后将移除已存储的密钥。',
-  removeKey: '移除密钥',
-  advanced: '高级设置',
-  advancedHint: '凭证引用与会话身份',
-  apiKeyEnv: '凭证引用',
-  apiKeyEnvHint: '填写 DSH 凭证名称或环境变量名。上方直接填写的 API 密钥优先生效。',
-  identityMode: '用户身份',
-  staticIdentity: '固定用户 ID',
-  providerIdentity: '由宿主按会话提供',
-  providerHint: '需要宿主提供 memoryIdentity 服务。',
-  actorId: '用户 ID',
-  actorIdHint: '默认为 dsh-user。会话与记忆按此 ID 隔离。',
-  assistantId: '助手 ID',
-  assistantIdHint: '默认为 dsh。读取会话时使用与写入一致的 ID。',
-  setup: '填写记忆库信息，配置认证后保存。',
-  loading: '正在读取设置…',
-  unavailable: '设置暂不可用。请确认插件已启用。',
-  readOnly: '当前配置为只读。',
-  save: '保存设置',
-  saving: '正在保存…',
-  saved: '已保存，后续请求将使用新设置。',
-  refused: '无法保存。请检查填写的值后重试。',
-  failed: '无法连接 DSH，请重试。',
-  unconfigured: '待配置',
-};
-
 export interface FieldSpec {
   readonly key: string;
-  readonly group: 'connection' | 'authentication' | 'advanced';
+  readonly group: 'connection' | 'authentication' | 'credentials';
   readonly label: CopyKey;
   readonly hint?: CopyKey;
   readonly placeholder?: string;
@@ -127,67 +46,106 @@ export const FIELDS: readonly FieldSpec[] = [
   { key: 'apiKey', group: 'authentication', label: 'apiKey', hint: 'apiKeyHint' },
   {
     key: 'apiKeyEnv',
-    group: 'advanced',
+    group: 'credentials',
     label: 'apiKeyEnv',
     hint: 'apiKeyEnvHint',
     placeholder: 'HUAWEICLOUD_SDK_MEMORY_API_KEY',
   },
   {
     key: 'identity.mode',
-    group: 'advanced',
+    group: 'credentials',
     label: 'identityMode',
     options: { static: 'staticIdentity', provider: 'providerIdentity' },
   },
   {
     key: 'actorId',
-    group: 'advanced',
+    group: 'credentials',
     label: 'actorId',
     hint: 'actorIdHint',
     placeholder: 'dsh-user',
   },
   {
     key: 'assistantId',
-    group: 'advanced',
+    group: 'credentials',
     label: 'assistantId',
     hint: 'assistantIdHint',
     placeholder: 'dsh',
   },
 ];
 
-/** One ordered field operation of an atomic section mutation. */
-export interface SettingsPathOp {
-  readonly op: 'set';
-  readonly path: readonly string[];
-  readonly value: unknown;
-}
+type DraftValue = string | boolean | readonly string[];
 
-/**
- * The mutation for one save: every user-touched draft field is set (a field
- * cleared back to empty is set to '', which the schema treats as unset), so
- * one save is always the full intended section.
- *
- * @param draft - the edited values (only user-touched keys present)
- * @returns ordered set-operations for `form.mutate`
- */
-export function buildOps(draft: Record<string, string>): SettingsPathOp[] {
-  return FIELDS.filter((field) => Object.prototype.hasOwnProperty.call(draft, field.key)).map(
-    (field) => ({
-      op: 'set' as const,
-      path: field.key.split('.'),
-      value: draft[field.key] ?? '',
-    }),
+export type SettingsPathOp =
+  | { readonly op: 'set'; readonly path: readonly string[]; readonly value: unknown }
+  | { readonly op: 'unset'; readonly path: readonly string[] };
+
+type RecallChoice = 'auto' | 'tool' | 'off' | 'toolsOnly';
+
+function recallChoice(value: Record<string, unknown> | undefined): RecallChoice {
+  const { enabled, recall, tools } = resolveConfig(
+    storedAt(value, 'memory') as RawMemoryConfig | undefined,
+    {},
   );
+  if (!enabled) return 'off';
+  if (recall.mode === 'auto') return 'auto';
+  if (!tools.enabled) return 'off';
+  return recall.mode === 'tool' ? 'tool' : 'toolsOnly';
 }
 
-/** Read one stored value out of the settings section by dotted path. */
-function storedAt(value: Record<string, unknown> | undefined, key: string): string {
+/** One mutation for the controls the user changed. */
+export function buildOps(
+  draft: Record<string, DraftValue>,
+  stored?: Record<string, unknown>,
+): SettingsPathOp[] {
+  const ops: SettingsPathOp[] = [];
+  const set = (key: string, value: unknown): void => {
+    ops.push({ op: 'set', path: key.split('.'), value });
+  };
+  for (const key of [...FIELDS.map((field) => field.key), 'extract.enabled', 'extract.types']) {
+    if (Object.hasOwn(draft, key)) set(key, draft[key]);
+  }
+
+  const recall = draft.recallChoice;
+  if (recall !== undefined && recall !== recallChoice(stored)) {
+    if (recall === 'off') set('memory.enabled', false);
+    else if (recall === 'auto' || recall === 'tool') {
+      set('memory.enabled', true);
+      set('memory.recall.mode', recall);
+      if (recall === 'tool') set('memory.tools.enabled', true);
+    }
+  }
+  return ops;
+}
+
+function storedAt(value: Record<string, unknown> | undefined, key: string): unknown {
   let node: unknown = value;
   for (const part of key.split('.')) {
-    if (node === null || typeof node !== 'object') return '';
+    if (node === null || typeof node !== 'object') return undefined;
     node = (node as Record<string, unknown>)[part];
   }
-  return typeof node === 'string' ? node : '';
+  return node;
 }
+
+const eventLabels: Record<string, CopyKey> = {
+  'user/message': 'userMessage',
+  'assistant/message': 'assistantMessage',
+  'tool/call': 'toolCall',
+  'tool/result': 'toolResult',
+};
+
+const recallLabels: Record<RecallChoice, CopyKey> = {
+  auto: 'recallAuto',
+  tool: 'recallTool',
+  off: 'recallOff',
+  toolsOnly: 'recallToolsOnly',
+};
+
+const recallHints: Record<RecallChoice, CopyKey> = {
+  auto: 'recallAutoHint',
+  tool: 'recallToolHint',
+  off: 'recallOffHint',
+  toolsOnly: 'recallToolsOnlyHint',
+};
 
 /** Show the configured destination without implying a successful connection. */
 export function summaryLine(value: Record<string, unknown> | undefined, t: Translate): string {
@@ -228,11 +186,14 @@ type SettingsProps = ConfigForm & { view: 'summary' | 'page'; t: Translate };
 
 function MemoryRowConfig(props: SettingsProps): unknown {
   const react = require('react') as ReactSurface;
-  const { Button } = require('@deepseek-ai/dsh-client-ui-primitives/client') as { Button: unknown };
+  const { Button, Switch } = require('@deepseek-ai/dsh-client-ui-primitives/client') as {
+    Button: unknown;
+    Switch: unknown;
+  };
   const { t } = props;
   const h = react.createElement;
   const id = react.useId();
-  const [draft, setDraft] = react.useState<Record<string, string>>({});
+  const [draft, setDraft] = react.useState<Record<string, DraftValue>>({});
   const [saving, setSaving] = react.useState(false);
   const [feedback, setFeedback] = react.useState<'saved' | 'refused' | 'failed' | undefined>(
     undefined,
@@ -257,19 +218,19 @@ function MemoryRowConfig(props: SettingsProps): unknown {
   }
 
   const disabled = saving || !state.writable;
-  const current = (key: string): string => draft[key] ?? storedAt(value, key);
-  const edit = (key: string, next: string): void => {
+  const current = (key: string): unknown => draft[key] ?? storedAt(value, key);
+  const edit = (key: string, next: DraftValue): void => {
     setDraft((previous) => ({ ...previous, [key]: next }));
     setFeedback(undefined);
   };
   const iam = current('authType') === 'IAM';
   const provider = current('identity.mode') === 'provider';
-  const keyStored = storedAt(value, 'apiKey') !== '';
+  const keyStored = Boolean(storedAt(value, 'apiKey'));
   const keyStagedForRemoval = keyStored && draft.apiKey === '';
 
+  const ops = buildOps(draft, value);
   const save = (event: { preventDefault(): void }): void => {
     event.preventDefault();
-    const ops = buildOps(draft);
     if (ops.length === 0 || disabled) return;
     setSaving(true);
     setFeedback(undefined);
@@ -287,7 +248,7 @@ function MemoryRowConfig(props: SettingsProps): unknown {
       });
   };
 
-  const field = (spec: FieldSpec): unknown => {
+  const renderField = (spec: FieldSpec): unknown => {
     const fieldId = `${id}-${spec.key}`;
     const hintId = `${fieldId}-hint`;
     const isKey = spec.key === 'apiKey';
@@ -297,10 +258,13 @@ function MemoryRowConfig(props: SettingsProps): unknown {
         : spec.key === 'identity.mode' && provider
           ? 'providerHint'
           : spec.hint;
-    const props = {
+    const label = t(spec.label);
+    const hint = hintKey ? h('p', { id: hintId, className: 'memory-hint' }, t(hintKey)) : null;
+
+    const controlProps = {
       id: fieldId,
       name: spec.key,
-      value: isKey ? (draft.apiKey ?? '') : current(spec.key),
+      value: String(isKey ? (draft.apiKey ?? '') : (current(spec.key) ?? '')),
       disabled,
       'aria-describedby': hintKey && hintId,
       onChange: (event: { currentTarget: { value: string } }): void =>
@@ -309,13 +273,13 @@ function MemoryRowConfig(props: SettingsProps): unknown {
     const control = spec.options
       ? h(
           'select',
-          props,
+          controlProps,
           ...Object.entries(spec.options).map(([value, label]) =>
             h('option', { key: value, value }, t(label)),
           ),
         )
       : h('input', {
-          ...props,
+          ...controlProps,
           type: isKey ? 'password' : 'text',
           inputMode: spec.inputMode,
           placeholder:
@@ -330,7 +294,7 @@ function MemoryRowConfig(props: SettingsProps): unknown {
       h(
         'div',
         { className: 'memory-label' },
-        h('label', { htmlFor: fieldId }, t(spec.label)),
+        h('label', { htmlFor: fieldId }, label),
         isKey && keyStored && !keyStagedForRemoval
           ? h(
               Button,
@@ -346,9 +310,139 @@ function MemoryRowConfig(props: SettingsProps): unknown {
           : null,
       ),
       control,
-      hintKey ? h('p', { id: hintId, className: 'memory-hint' }, t(hintKey)) : null,
+      hint,
     );
   };
+
+  const envEnabled = storedAt(value, 'extractionEnvironment.enabled');
+  const envTypes = storedAt(value, 'extractionEnvironment.types');
+  const extracting = (envEnabled ?? current('extract.enabled')) !== false;
+  const configuredTypes = envTypes ?? current('extract.types');
+  const selectedTypes: readonly string[] = Array.isArray(configuredTypes)
+    ? configuredTypes
+    : DIALOGUE_EXTRACT_TYPES;
+  const includeTools = EXTRACT_EVENT_TYPES.every((type) => selectedTypes.includes(type));
+  const dialogueOnly =
+    DIALOGUE_EXTRACT_TYPES.every((type) => selectedTypes.includes(type)) &&
+    selectedTypes.every((type) => type === 'user/message' || type === 'assistant/message');
+  const customExtraction = !includeTools && !dialogueOnly;
+  const extractHint =
+    typeof envEnabled === 'boolean'
+      ? 'extractEnabledEnvironment'
+      : customExtraction
+        ? undefined
+        : 'extractHint';
+  const extraction = h(
+    'section',
+    { className: 'memory-section', 'aria-labelledby': `${id}-extraction` },
+    h('h4', { id: `${id}-extraction` }, t('extraction')),
+    h(
+      'div',
+      { className: 'memory-toggle' },
+      h(
+        'div',
+        null,
+        h('span', { className: 'memory-option-title' }, t('extractEnabled')),
+        extractHint
+          ? h('p', { className: 'memory-hint', id: `${id}-extract-hint` }, t(extractHint))
+          : null,
+      ),
+      h(Switch, {
+        label: t('extractEnabled'),
+        describedBy: extractHint ? `${id}-extract-hint` : undefined,
+        checked: extracting,
+        disabled: disabled || typeof envEnabled === 'boolean',
+        onChange: (checked: boolean) => edit('extract.enabled', checked),
+      }),
+    ),
+    customExtraction
+      ? h(
+          'div',
+          { className: 'memory-current-rule' },
+          h(
+            'p',
+            { className: 'memory-hint' },
+            t(Array.isArray(envTypes) ? 'extractTypesEnvironment' : 'currentExtraction'),
+            ' · ',
+            selectedTypes.length
+              ? selectedTypes.map((type) => t(eventLabels[type]!)).join(t('listSeparator'))
+              : t('emptyExtraction'),
+          ),
+          !Array.isArray(envTypes) && extracting
+            ? h(
+                Button,
+                {
+                  type: 'button',
+                  variant: 'outline',
+                  size: 'sm',
+                  disabled,
+                  onClick: () => edit('extract.types', DIALOGUE_EXTRACT_TYPES),
+                },
+                t('useDialogueExtraction'),
+              )
+            : null,
+        )
+      : extracting
+        ? h(
+            'div',
+            { className: 'memory-include-tools' },
+            h(
+              'label',
+              null,
+              h('input', {
+                type: 'checkbox',
+                checked: includeTools,
+                disabled: disabled || Array.isArray(envTypes),
+                'aria-describedby': `${id}-tools-hint`,
+                onChange: (event: { currentTarget: { checked: boolean } }) =>
+                  edit(
+                    'extract.types',
+                    event.currentTarget.checked ? EXTRACT_EVENT_TYPES : DIALOGUE_EXTRACT_TYPES,
+                  ),
+              }),
+              t('includeToolExtraction'),
+            ),
+            h(
+              'p',
+              { className: 'memory-hint', id: `${id}-tools-hint` },
+              t(Array.isArray(envTypes) ? 'extractTypesEnvironment' : 'toolExtractionHint'),
+            ),
+          )
+        : null,
+  );
+
+  const savedRecall = recallChoice(value);
+  const recall = (draft.recallChoice ?? savedRecall) as RecallChoice;
+  const recallSection = h(
+    'section',
+    { className: 'memory-section', 'aria-labelledby': `${id}-recall` },
+    h('h4', { id: `${id}-recall` }, t('recall')),
+    h(
+      'div',
+      { className: 'memory-field' },
+      h(
+        'label',
+        { htmlFor: `${id}-recall-choice`, className: 'memory-option-title' },
+        t('recallMode'),
+      ),
+      h(
+        'select',
+        {
+          id: `${id}-recall-choice`,
+          name: 'recallChoice',
+          disabled,
+          value: recall,
+          'aria-describedby': `${id}-recall-hint`,
+          onChange: (event: { currentTarget: { value: string } }) =>
+            edit('recallChoice', event.currentTarget.value),
+        },
+        ...Object.entries(recallLabels)
+          .filter(([choice]) => choice !== 'toolsOnly' || savedRecall === 'toolsOnly')
+          .map(([choice, label]) => h('option', { key: choice, value: choice }, t(label))),
+      ),
+      h('p', { className: 'memory-hint', id: `${id}-recall-hint` }, t(recallHints[recall])),
+    ),
+  );
 
   const group = (name: 'connection' | 'authentication', fields: readonly FieldSpec[]): unknown =>
     h(
@@ -358,7 +452,7 @@ function MemoryRowConfig(props: SettingsProps): unknown {
       h(
         'div',
         { className: 'memory-pair' },
-        ...fields.map(field),
+        ...fields.map(renderField),
         name === 'authentication' && iam
           ? h('p', { className: 'memory-hint memory-iam' }, t('iamHint'))
           : null,
@@ -393,9 +487,23 @@ function MemoryRowConfig(props: SettingsProps): unknown {
       ),
       h(
         'div',
-        { className: 'memory-advanced-grid' },
-        ...FIELDS.filter((f) => f.group === 'advanced' && (!iam || f.key !== 'apiKeyEnv')).map(
-          field,
+        { className: 'memory-policy-groups' },
+        extraction,
+        recallSection,
+        h(
+          'details',
+          { className: 'memory-credentials' },
+          h('summary', null, t('credentials')),
+          h(
+            'div',
+            { className: 'memory-advanced-grid' },
+            ...FIELDS.filter(
+              (field) =>
+                field.group === 'credentials' &&
+                (!iam || field.key !== 'apiKeyEnv') &&
+                (!provider || field.key !== 'actorId'),
+            ).map(renderField),
+          ),
         ),
       ),
     ),
@@ -408,7 +516,7 @@ function MemoryRowConfig(props: SettingsProps): unknown {
           type: 'submit',
           variant: 'primary',
           size: 'md',
-          disabled: disabled || Object.keys(draft).length === 0,
+          disabled: disabled || ops.length === 0,
         },
         t(saving ? 'saving' : 'save'),
       ),

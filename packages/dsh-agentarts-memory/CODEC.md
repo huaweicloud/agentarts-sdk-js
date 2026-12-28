@@ -107,7 +107,7 @@ raw 行数据段超过 10 片（payload JSON 超过约 100 万字符）时，编
 
 ## skip_extract 判定
 
-行级 `skip_extract` 由插件实例的抽取开关（`extract.enabled`，默认开启）、事件类型白名单（`extract.types`，默认 user/message、assistant/message、tool/call、tool/result 四种全选，显式 `[]` 全部跳过）与单行条件共同决定，完整设计见 [EXTRACTION.md](EXTRACTION.md)：
+行级 `skip_extract` 由插件实例的抽取开关（`extract.enabled`，默认开启）、事件类型白名单（`extract.types`，默认 user/message 和 assistant/message，显式 `[]` 全部跳过）与单行条件共同决定，完整设计见 [EXTRACTION.md](EXTRACTION.md)：
 
 | 条件 | skip_extract |
 | --- | --- |
