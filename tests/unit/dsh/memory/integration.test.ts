@@ -2997,6 +2997,132 @@ test('a stalled credential resolution frees the recall probe after the local bud
   assert.equal(stub.requests.length, 2, 'the freed scope queried again');
   assert.match(recovered.messages[0].content[0].text, /TypeScript/);
 });
+
+async function mountCheck(config: DshConfig, services: Record<string, unknown> = {}) {
+  let handler!: (request: Request) => Promise<Response>;
+  const { ctx, log } = makeCtx({
+    ...services,
+    connection: {
+      fetch: {
+        register(route: { path: string; methods: string[]; fetch: typeof handler }) {
+          assert.equal(route.path, '/api/dsh-agentarts-memory/check');
+          assert.deepEqual(route.methods, ['POST']);
+          handler = route.fetch;
+        },
+      },
+    },
+  });
+  ctx.inject = (names, install) => {
+    assert.deepEqual(names, ['connection']);
+    install(ctx);
+  };
+  await apply(ctx, config);
+  return {
+    log,
+    dispose: () => {
+      for (const dispose of [...log.effects]) dispose();
+    },
+    check: async (draft: object) => {
+      const result = await handler(
+        new Request('https://dsh.example/api/dsh-agentarts-memory/check', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(draft),
+        }),
+      );
+      assert.equal(result.status, 200);
+      return result.json();
+    },
+  };
+}
+
+test('setup check validates missing values, reuses the redacted key and never starts persistence', async () => {
+  const run = await mountCheck({ spaceId: 'saved-space', apiKey: 'saved-key' });
+  const send = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ items: [] }));
+  try {
+    assert.deepEqual(await run.check({}), { error: 'missingEndpoint' });
+    assert.deepEqual(await run.check({ spaceId: '   ' }), { error: 'missingSpace' });
+    assert.deepEqual(await run.check({ endpoint: 'https://memory.example/v1' }), {
+      error: 'invalidEndpoint',
+    });
+    assert.deepEqual(await run.check({ endpoint: 'https://other.example' }), {
+      error: 'newOrigin',
+    });
+    const endpoint = 'https://memory.cn-southwest-2.huaweicloud-agentarts.com';
+    assert.deepEqual(await run.check({ endpoint, apiKey: '' }), { error: 'missingKey' });
+    assert.deepEqual(await run.check({ endpoint, apiKeyEnv: 'bad-ref' }), {
+      error: 'invalidReference',
+    });
+    assert.deepEqual(await run.check({ endpoint, 'identity.mode': 'provider' }), {
+      error: 'missingProvider',
+    });
+    assert.equal(send.mock.calls.length, 0);
+    assert.deepEqual(await run.check({ endpoint }), { ok: true });
+    const [url, init] = send.mock.calls[0];
+    assert.equal(String(url), endpoint + '/v1/core/spaces/saved-space/sessions?limit=1&offset=0');
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer saved-key');
+    assert.equal(run.log.journal, undefined);
+  } finally {
+    send.mockRestore();
+    run.dispose();
+  }
+});
+
+test('check uses a single read with the proposed target and credentials, without changing the live journal', async () => {
+  let status = 200;
+  const stub = await startStub({
+    status: () => status,
+    body: { items: [{ id: 'private-session' }], message: 'private-message' },
+  });
+  const run = await mountCheck(configured(stub.url), {
+    credentials: {
+      resolve: async (ref: string) => (ref === 'VALID_REF' ? { value: 'ref-key' } : undefined),
+    },
+  });
+  try {
+    const journal = run.log.journal!;
+    assert.deepEqual(await run.check({ spaceId: 'other', apiKey: 'candidate-key' }), { ok: true });
+    assert.deepEqual(await run.check({ apiKey: '', apiKeyEnv: 'VALID_REF' }), { ok: true });
+    assert.deepEqual(
+      stub.requests.map((r) => [r.method, r.url, r.authorization]),
+      [
+        ['GET', '/v1/core/spaces/other/sessions?limit=1&offset=0', 'Bearer candidate-key'],
+        ['GET', '/v1/core/spaces/space-1/sessions?limit=1&offset=0', 'Bearer ref-key'],
+      ],
+    );
+    for (const [code, error] of [
+      [401, 'accessDenied'],
+      [403, 'accessDenied'],
+      [404, 'spaceNotFound'],
+      [503, 'checkFailed'],
+    ] as const) {
+      status = code;
+      assert.deepEqual(await run.check({}), { error });
+    }
+    assert.equal(stub.requests.length, 6);
+    assert.equal(run.log.journal, journal);
+    assert.equal(stub.requests.at(-1)?.authorization, 'Bearer stub-key');
+  } finally {
+    run.dispose();
+    await stub.close();
+  }
+});
+
+test('check rejects non-list responses and conflicting environment overrides', async () => {
+  const stub = await startStub({ body: { message: 'not a session page' } });
+  vi.stubEnv('AGENTARTS_MEMORY_SPACE_ID', 'overridden');
+  const run = await mountCheck(configured(stub.url));
+  try {
+    assert.deepEqual(await run.check({ spaceId: 'other' }), { error: 'environmentConflict' });
+    assert.equal(stub.requests.length, 0);
+    assert.deepEqual(await run.check({}), { error: 'checkFailed' });
+    assert.match(stub.requests[0].url!, /spaces\/overridden\//);
+  } finally {
+    run.dispose();
+    await stub.close();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // PR #59 review, finding 3: the settings page's extraction overrides must be
 // resolved from the SAME source the runtime reads (launch-environment snapshot

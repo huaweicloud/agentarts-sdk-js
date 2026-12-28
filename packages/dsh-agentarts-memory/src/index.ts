@@ -8,6 +8,7 @@
 
 import Schema from '@deepseek-ai/schemastery';
 
+import { registerConnectionCheck, REF_NAME } from './check-connection.js';
 import { createLogger } from './memory/log.js';
 import {
   type DeploymentConfig,
@@ -353,15 +354,6 @@ function memoryIdentityService(ctx: ToolContext): MemoryIdentityProvider {
   return service as MemoryIdentityProvider;
 }
 
-/**
- * Register the merged plugin.
- *
- * @param ctx - Cordis plugin context
- * @param config - the row's `config` from the bundle patch
- */
-/** A POSIX-identifier credential reference, validated locally (credentialRef parity). */
-const REF_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
 /** Read one optional Cordis service without a hard dependency on its package. */
 function serviceOf(ctx: ToolContext, name: string): Record<string, unknown> | undefined {
   const service =
@@ -372,6 +364,38 @@ function serviceOf(ctx: ToolContext, name: string): Record<string, unknown> | un
     : undefined;
 }
 
+/**
+ * Desktop disables JSONL and starts this plugin concurrently. During teardown
+ * the old service is already inactive, but still owns its registration until
+ * its dependents finish unloading. A non-strict lookup sees that reservation.
+ */
+async function waitForPersistenceRelease(ctx: ToolContext): Promise<void> {
+  const occupied = () => ctx.get?.('sessionPersistence', false) !== undefined;
+  if (!occupied()) return;
+
+  let cleanup: Dispose | void;
+  await new Promise<void>((resolve, reject) => {
+    const off = ctx.on('internal/service', (service: string) => {
+      if (service === 'sessionPersistence' && !occupied()) resolve();
+    });
+    const timer = setTimeout(() => {
+      reject(
+        new Error(
+          'Timed out waiting for sessionPersistence to be released. Check for another enabled persistence plugin.',
+        ),
+      );
+    }, 10_000);
+    cleanup = ctx.effect(() => {
+      return () => {
+        clearTimeout(timer);
+        off();
+        reject(new Error('Plugin unloaded while waiting for sessionPersistence'));
+      };
+    }, `${name}: persistence handoff`);
+  }).finally(() => cleanup?.());
+}
+
+/** Register the settings check, session persistence and memory features. */
 export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<void> {
   // Environment values read through the launch-environment snapshot when the
   // host provides one: values the Desktop launcher captured reach plugins
@@ -443,21 +467,17 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
         describe?: (ref: string) => Promise<{ configured?: boolean }>;
       }
     | undefined;
-  const resolveApiKey = async (): Promise<string | undefined> => {
-    const literal = liveOf(config.apiKey)?.trim();
-    if (literal) return literal;
-    // A mounted credentials service is authoritative, including when it holds
-    // no value for the reference; the environment is read only when the host
-    // mounts no service. The reference name is re-read so a live apiKeyEnv
-    // save reaches the next request without a restart.
-    const reference = apiKeyRefNow();
+  const resolveKey = async (reference: string): Promise<string | undefined> => {
     if (!REF_NAME.test(reference))
       throw new Error(`apiKeyEnv "${reference}" is not a credential reference name`);
+    // A mounted credential store is authoritative, even on a miss.
     if (credentials?.resolve !== undefined) {
       return (await credentials.resolve(reference))?.value?.trim() || undefined;
     }
     return envOf(reference)?.trim() || undefined;
   };
+  const resolveApiKey = async (): Promise<string | undefined> =>
+    liveOf(config.apiKey)?.trim() || resolveKey(apiKeyRefNow());
   const apiKeyConfigured = async (): Promise<boolean> => {
     if (liveOf(config.apiKey)?.trim()) return true;
     if (credentials?.describe !== undefined) {
@@ -486,6 +506,22 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     }
     return url;
   };
+  registerConnectionCheck(ctx, {
+    current: () => ({
+      endpoint: liveOf(config.endpoint),
+      spaceId: liveOf(config.spaceId),
+      authType: liveAuthType(),
+      apiKey: liveOf(config.apiKey),
+      apiKeyEnv: apiKeyRefNow(),
+      'identity.mode': liveOf(config.identity?.mode),
+    }),
+    overrides: () => ({
+      endpoint: envOf(ENV_ENDPOINT)?.trim(),
+      spaceId: envOf(ENV_SPACE_ID)?.trim(),
+    }),
+    resolveKey,
+    hasProvider: () => typeof serviceOf(ctx, MEMORY_IDENTITY_SERVICE)?.resolve === 'function',
+  });
   const configurationMissing = (): string[] => {
     const missing: string[] = [];
     if (liveSpaceId() === '')
@@ -595,6 +631,7 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
         };
       }, `${name}: recall settings`);
     };
+    await waitForPersistenceRelease(ctx);
     const persistence = ctx.plugin(DshSessionPersistence, journal);
     try {
       await persistence;

@@ -1,6 +1,13 @@
 /** Shared settings panel for the bundle and its component row. */
 import { resolveConfig, type RawMemoryConfig } from '../memory/memory-config.js';
 import { DIALOGUE_EXTRACT_TYPES, EXTRACT_EVENT_TYPES } from '../shared/message-parts.js';
+import {
+  CHECK_PATH,
+  CHECK_TIMEOUT_MS,
+  CHECK_FIELDS,
+  CHECK_ERRORS,
+  type CheckError,
+} from '../shared/connection-check.js';
 import { en, zh, type CopyKey, type Translate } from './locales.js';
 
 /** The plugin's module name, as the bundle patch declares it. */
@@ -102,7 +109,10 @@ export function buildOps(
     ops.push({ op: 'set', path: key.split('.'), value });
   };
   for (const key of [...FIELDS.map((field) => field.key), 'extract.enabled', 'extract.types']) {
-    if (Object.hasOwn(draft, key)) set(key, draft[key]);
+    if (!Object.hasOwn(draft, key)) continue;
+    // DSH marks even an empty secret string as set. Remove the field on clear.
+    if (key === 'apiKey' && !String(draft[key]).trim()) ops.push({ op: 'unset', path: [key] });
+    else set(key, draft[key]);
   }
 
   const recall = draft.recallChoice;
@@ -182,7 +192,52 @@ interface ConfigForm {
   mutate(ops: readonly SettingsPathOp[], revision?: number): Promise<boolean>;
 }
 
-type SettingsProps = ConfigForm & { view: 'summary' | 'page'; t: Translate };
+// Use the same relative URL and optional shell transport as DSH's built-in
+// upload routes. Only the Host can resolve a redacted key or IAM credentials.
+async function checkConnection(draft: Record<string, DraftValue>): Promise<CheckError | undefined> {
+  const page = globalThis as typeof globalThis & {
+    document: { baseURI: string };
+    __DSH_TRANSPORT__?: { fetch?: typeof fetch };
+  };
+  const changes = Object.fromEntries(
+    CHECK_FIELDS.filter((key) => Object.hasOwn(draft, key)).map((key) => [key, draft[key]]),
+  );
+  const send =
+    page.__DSH_TRANSPORT__?.fetch ?? ((url: string, init: RequestInit) => fetch(url, init));
+  const signal = AbortSignal.timeout(CHECK_TIMEOUT_MS);
+  try {
+    const response = await send(new URL(CHECK_PATH.slice(1), page.document.baseURI).href, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(changes),
+      redirect: 'error',
+      mode: 'same-origin',
+      signal,
+    });
+    if (!response.ok) throw new Error('Connection check unavailable');
+    const result = (await response.json()) as { ok?: boolean; error?: CheckError };
+    if (signal.aborted) return 'checkTimeout';
+    if (result.ok === true) return undefined;
+    return result.error && CHECK_ERRORS.includes(result.error) ? result.error : 'checkFailed';
+  } catch (error) {
+    if (signal.aborted) return 'checkTimeout';
+    throw error;
+  }
+}
+
+interface SettingsMirror {
+  getSnapshot(): {
+    view?: {
+      namespaces: readonly {
+        ns: string;
+        secrets?: readonly { path: readonly string[]; set: boolean }[];
+      }[];
+    };
+  };
+}
+
+type FormProps = ConfigForm & { hasSavedKey(): boolean };
+type SettingsProps = FormProps & { view: 'summary' | 'page'; t: Translate };
 
 function MemoryRowConfig(props: SettingsProps): unknown {
   const react = require('react') as ReactSurface;
@@ -194,10 +249,11 @@ function MemoryRowConfig(props: SettingsProps): unknown {
   const h = react.createElement;
   const id = react.useId();
   const [draft, setDraft] = react.useState<Record<string, DraftValue>>({});
+  const [showKey, setShowKey] = react.useState(false);
   const [saving, setSaving] = react.useState(false);
-  const [feedback, setFeedback] = react.useState<'saved' | 'refused' | 'failed' | undefined>(
-    undefined,
-  );
+  const [feedback, setFeedback] = react.useState<
+    'saved' | 'refused' | 'failed' | CheckError | undefined
+  >(undefined);
   const state = react.useSyncExternalStore(props.subscribe, props.getSnapshot);
   const value = state.value;
 
@@ -220,38 +276,43 @@ function MemoryRowConfig(props: SettingsProps): unknown {
   const disabled = saving || !state.writable;
   const current = (key: string): unknown => draft[key] ?? storedAt(value, key);
   const edit = (key: string, next: DraftValue): void => {
+    if (key === 'authType' || (key === 'apiKey' && !next)) setShowKey(false);
     setDraft((previous) => ({ ...previous, [key]: next }));
     setFeedback(undefined);
   };
   const iam = current('authType') === 'IAM';
   const provider = current('identity.mode') === 'provider';
-  const keyStored = Boolean(storedAt(value, 'apiKey'));
+  const keyStored = props.hasSavedKey() || Boolean(storedAt(value, 'apiKey'));
   const keyStagedForRemoval = keyStored && draft.apiKey === '';
 
   const ops = buildOps(draft, value);
-  const save = (event: { preventDefault(): void }): void => {
+  const save = async (event: { preventDefault(): void }): Promise<void> => {
     event.preventDefault();
     if (ops.length === 0 || disabled) return;
+    setShowKey(false);
     setSaving(true);
     setFeedback(undefined);
-    void props
-      .mutate(ops, state.revision)
-      .then((accepted) => {
-        setFeedback(accepted ? 'saved' : 'refused');
-        if (accepted) setDraft({});
-      })
-      .catch(() => {
-        setFeedback('failed');
-      })
-      .finally(() => {
-        setSaving(false);
-      });
+    try {
+      const error = await checkConnection(draft);
+      if (error) {
+        setFeedback(error);
+        return;
+      }
+      const accepted = await props.mutate(ops, state.revision);
+      setFeedback(accepted ? 'saved' : 'refused');
+      if (accepted) setDraft({});
+    } catch {
+      setFeedback('failed');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const renderField = (spec: FieldSpec): unknown => {
     const fieldId = `${id}-${spec.key}`;
     const hintId = `${fieldId}-hint`;
     const isKey = spec.key === 'apiKey';
+    const required = spec.key === 'spaceId' || spec.key === 'endpoint' || isKey;
     const hintKey =
       isKey && keyStagedForRemoval
         ? 'apiKeyRemoved'
@@ -266,6 +327,7 @@ function MemoryRowConfig(props: SettingsProps): unknown {
       name: spec.key,
       value: String(isKey ? (draft.apiKey ?? '') : (current(spec.key) ?? '')),
       disabled,
+      'aria-required': required || undefined,
       'aria-describedby': hintKey && hintId,
       onChange: (event: { currentTarget: { value: string } }): void =>
         edit(spec.key, event.currentTarget.value),
@@ -280,7 +342,7 @@ function MemoryRowConfig(props: SettingsProps): unknown {
         )
       : h('input', {
           ...controlProps,
-          type: isKey ? 'password' : 'text',
+          type: isKey && !showKey ? 'password' : 'text',
           inputMode: spec.inputMode,
           placeholder:
             isKey && keyStored && !keyStagedForRemoval ? t('apiKeySaved') : spec.placeholder,
@@ -294,7 +356,12 @@ function MemoryRowConfig(props: SettingsProps): unknown {
       h(
         'div',
         { className: 'memory-label' },
-        h('label', { htmlFor: fieldId }, label),
+        h(
+          'label',
+          { htmlFor: fieldId },
+          label,
+          required ? h('span', { className: 'memory-required', 'aria-hidden': true }, ' *') : null,
+        ),
         isKey && keyStored && !keyStagedForRemoval
           ? h(
               Button,
@@ -309,7 +376,42 @@ function MemoryRowConfig(props: SettingsProps): unknown {
             )
           : null,
       ),
-      control,
+      isKey
+        ? h(
+            'div',
+            { className: 'memory-key-input' },
+            control,
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'memory-key-toggle',
+                disabled: disabled || !draft.apiKey,
+                'aria-label': t(showKey ? 'hideKey' : 'showKey'),
+                title: t(showKey ? 'hideKey' : 'showKey'),
+                'aria-controls': fieldId,
+                'aria-pressed': showKey,
+                onClick: () => setShowKey((visible) => !visible),
+              },
+              h(
+                'svg',
+                {
+                  viewBox: '0 0 24 24',
+                  width: 18,
+                  height: 18,
+                  fill: 'none',
+                  stroke: 'currentColor',
+                  strokeWidth: 1.8,
+                  strokeLinecap: 'round',
+                  'aria-hidden': true,
+                },
+                h('path', { d: 'M2 12Q6 5 12 5T22 12Q18 19 12 19T2 12Z' }),
+                h('circle', { cx: 12, cy: 12, r: 3 }),
+                showKey ? h('path', { d: 'M3 3L21 21' }) : null,
+              ),
+            ),
+          )
+        : control,
       hint,
     );
   };
@@ -525,7 +627,7 @@ function MemoryRowConfig(props: SettingsProps): unknown {
         {
           className: 'memory-hint',
           role: 'status',
-          'data-error': feedback === 'failed' || feedback === 'refused' ? '' : undefined,
+          'data-error': feedback && feedback !== 'saved' ? '' : undefined,
         },
         feedback ? t(feedback) : '',
       ),
@@ -539,11 +641,11 @@ export function apply(ctx: {
   slots: {
     inject: (name: string, register: () => unknown) => unknown;
     register: (
-      options: { name: string; key: string; locale: string; inject: () => ConfigForm },
+      options: { name: string; key: string; locale: string; inject: () => FormProps },
       component: typeof MemoryRowConfig,
     ) => unknown;
   };
-  configForms: { get: (namespace: string) => ConfigForm };
+  configForms: { get: (namespace: string) => ConfigForm; describe?(): SettingsMirror };
   locale: {
     register: (
       namespace: string,
@@ -555,7 +657,16 @@ export function apply(ctx: {
   ctx.effect(() => ctx.locale.register(LOCALE, { en, zh }));
   // The bundle slot provides the view, while both contributions use the same live form.
   const form = ctx.configForms.get(ROW_ID);
+  const mirror = ctx.configForms.describe?.();
   const settings = {
+    // The shared form omits secrets. Read only DSH's presence flag from the
+    // same mirror, so the mask never becomes a draft value or a mutation.
+    hasSavedKey: () =>
+      mirror
+        ?.getSnapshot()
+        .view?.namespaces.find((row) => row.ns === ROW_ID)
+        ?.secrets?.some(({ path, set }) => set && path.length === 1 && path[0] === 'apiKey') ??
+      false,
     subscribe: form.subscribe.bind(form),
     getSnapshot: form.getSnapshot.bind(form),
     mutate: form.mutate.bind(form),

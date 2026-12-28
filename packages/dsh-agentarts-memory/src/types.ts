@@ -57,9 +57,10 @@ export interface SystemPromptRegistry {
  * an `inject` dependency of the merged plugin.
  */
 export interface CordisContext {
+  inject?(services: string[], apply: (scope: CordisContext) => void): unknown;
   on(event: string, listener: (...args: any[]) => any): Dispose;
   effect(register: () => any, label?: string): Dispose | void;
-  get(key: string): any;
+  get(key: string, strict?: boolean): any;
   reflect?: { get(key: string): any };
   logger?: Logger;
   plugin(plugin: unknown, options?: unknown): PromiseLike<unknown> & { dispose?(): unknown };

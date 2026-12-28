@@ -20,9 +20,25 @@ dsh plugin --profile tui add /absolute/path/to/huaweicloud-dsh-agentarts-memory-
 
 安装后插件会以 `AgentArts 记忆`（`AgentArts memory`）显示。未配置 Space ID、数据面地址或 API Key 时，插件不会报错卸载，而是进入待配置状态：日志会列出缺失的配置项和对应的环境变量，此时不注册任何功能，会话等待持久化服务就绪。配置值已填写但格式非法（例如数据面地址不是 HTTPS origin）时仍会在启动时报错。
 
+安装并启用插件时，DSH 会停用内置 JSONL 存储。若已有配置，插件会等旧服务释放 `sessionPersistence` 后再接管，最多等待 10 秒。若超时，请检查是否还启用了其他会话存储插件。卸载后，默认配置会恢复 JSONL。切换前请先结束正在运行的任务。两种存储之间不会自动迁移历史会话。
+
+### Desktop 0.4.0-rc.1 本地安装包免重启升级
+
+1. 结束正在运行的任务，记下上次安装时选择的 `.tgz` 完整路径，在插件页卸载旧版。
+2. 将旧安装包移到别处备份，把新版放到**原目录并沿用原文件名**。例如上次选择了 `~/Downloads/huaweicloud-dsh-agentarts-memory-0.1.0.tgz`，这次也应选择这个文件，避免使用浏览器自动添加 ` (1)` 的副本。
+3. 在插件页重新安装并启用，核对保留的配置后新建任务。首次补齐配置时请先保存设置。
+
+如果更换了安装包路径，Desktop 可能继续执行缓存的旧代码。若已从其他路径安装并遇到 `sessionPersistence` 重复注册，请完全退出 Desktop（macOS 按 ⌘Q）后重新打开。
+
 ### Desktop 配置方法
 
-在 Desktop 或 Web 插件管理页的 **设置** 标签页填写记忆库 ID、接入地址和认证信息。首次补齐配置后，插件约一秒内注册持久化和记忆工具。
+在 Desktop 或 Web 插件管理页的 **设置** 标签页填写记忆库 ID、接入地址和认证信息。接入地址输入框中的示例不会自动保存。
+
+标有红色星号的字段为必填项。使用 API 密钥认证时，也可以通过凭证引用提供密钥。点击密钥框中的眼睛可查看或隐藏本次输入。重新打开设置时，已保存的密钥显示为掩码，宿主不会将原文传回页面。
+
+每次点击 **保存设置**，插件都会先检查有效配置，再由 DSH 宿主使用本次配置请求一次会话列表（`limit=1`），验证超时为 3 秒。空列表也算成功。验证失败时，页面保留输入，原配置不变。验证通过后才保存设置。此检查只验证会话列表读取权限，无法确认写入或记忆检索权限。直接编辑 YAML 不触发这项检查。
+
+未改动的密钥由宿主读取。首次使用或切换到自定义接入地址时，请重新填写 API Key，或先在宿主配置该地址，再使用凭证引用或 IAM。
 
 在 **高级设置** 中可调整以下内容。
 
@@ -44,7 +60,7 @@ dsh plugin --profile tui add /absolute/path/to/huaweicloud-dsh-agentarts-memory-
     actorId: your-user-id
 ```
 
-也可以在启动 Desktop 的环境中设置 `AGENTARTS_MEMORY_SPACE_ID` 和 `AGENTARTS_MEMORY_DATA_ENDPOINT`，它们优先于设置页与配置项。默认凭证引用读取 `HUAWEICLOUD_SDK_MEMORY_API_KEY`。宿主日志位于 Desktop 应用日志目录（Linux 下通常在应用 userData 的 `logs` 目录），待配置提示关键字为 `setup pending`。
+也可以在启动 Desktop 的环境中设置 `AGENTARTS_MEMORY_SPACE_ID` 和 `AGENTARTS_MEMORY_DATA_ENDPOINT`，它们优先于设置页与配置项。默认凭证引用读取 `HUAWEICLOUD_SDK_MEMORY_API_KEY`。Desktop 的崩溃报告目录可能没有普通启动日志。请先查看插件详情中的组件状态和设置页提示。
 
 首次安装需要从 npm 下载依赖。默认使用 API Key 认证。在启动 DSH 的进程环境中设置以下变量。将示例值替换为你的记忆库配置，数据面地址使用记忆库所在区域的 HTTPS 地址。
 

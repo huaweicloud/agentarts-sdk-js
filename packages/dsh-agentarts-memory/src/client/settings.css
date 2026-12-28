@@ -200,3 +200,41 @@
 [data-agentarts-memory-settings] .memory-credentials {
   border-block-start: 1px solid var(--dsw-alias-border-l2);
 }
+
+[data-agentarts-memory-settings] .memory-required {
+  color: var(--dsw-alias-label-error, #d93025);
+}
+
+[data-agentarts-memory-settings] .memory-key-input {
+  position: relative;
+  min-inline-size: 0;
+}
+
+[data-agentarts-memory-settings] .memory-key-input input {
+  padding-inline-end: 38px;
+}
+
+[data-agentarts-memory-settings] .memory-key-toggle {
+  position: absolute;
+  inset-block: 1px;
+  inset-inline-end: 1px;
+  display: grid;
+  place-items: center;
+  inline-size: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-md);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+}
+
+[data-agentarts-memory-settings] .memory-key-toggle:disabled {
+  color: var(--dsw-alias-label-tertiary);
+  cursor: default;
+}
+
+[data-agentarts-memory-settings] .memory-key-toggle:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -2px;
+}

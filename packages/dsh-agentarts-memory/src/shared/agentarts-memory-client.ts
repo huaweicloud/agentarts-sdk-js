@@ -1,5 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { BasicCredentials } from '@huaweicloud/huaweicloud-sdk-core';
+// Desktop 0.4.0-rc.1 can reload the SDK's CommonJS modules while the ESM
+// import of this base class is still pending. Evaluate it before the SDK
+// entry points so ClientRequestException always has a defined superclass.
+import '@huaweicloud/huaweicloud-sdk-core/exception/ServiceResponseException.js';
 import { MemoryHttpService } from '@huaweicloud/agentarts-sdk/sdk/memory';
 import {
   BaseHTTPClient,
@@ -34,6 +38,8 @@ export interface ListPage<T> {
 
 /** Options of {@link AgentArtsMemoryClient.listSessions}. */
 export interface ListSessionsOptions {
+  /** An interactive settings check should never retry. */
+  singleAttempt?: boolean;
   limit?: number;
   offset?: number;
   signal?: AbortSignal;
@@ -266,12 +272,12 @@ export class AgentArtsMemoryClient {
     );
   }
 
-  listSessions({ limit, offset, signal }: ListSessionsOptions = {}): Promise<ListPage<any>> {
+  listSessions({ limit, offset, signal, singleAttempt }: ListSessionsOptions = {}): Promise<ListPage<any>> {
     const query = new URLSearchParams();
     if (limit !== undefined) query.set('limit', String(limit));
     if (offset !== undefined) query.set('offset', String(offset));
     const path = query.size ? '/sessions?' + query : '/sessions';
-    return this.#request('GET', path, undefined, false, signal);
+    return this.#request('GET', path, undefined, false, signal, singleAttempt ? 1 : undefined);
   }
 
   deleteSession(id: string, connection?: PinnedConnection): Promise<void> {

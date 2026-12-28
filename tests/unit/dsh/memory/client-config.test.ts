@@ -1,4 +1,4 @@
-import { test } from 'vitest';
+import { afterEach, test, vi } from 'vitest';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -9,6 +9,8 @@ import { resolve } from 'node:path';
 // tests run the built artifact through a stub module loader, the same wire
 // the browser walks: registration shape, slot injection, rendering paths,
 // and the hot save mutation (every field commits without a restart).
+
+afterEach(() => vi.unstubAllGlobals());
 
 const root = resolve(import.meta.dirname, '../../../../packages/dsh-agentarts-memory');
 
@@ -121,6 +123,7 @@ type Component = (
 function mountComponent(
   snapshot: Snapshot = { status: 'ready', value: {}, revision: 1, writable: true },
   mutate: Form['mutate'] = async () => true,
+  savedKey = false,
 ) {
   const { registration, require, setRerender, resetHooks } = loadRegistration();
   const clientExports = registration.factory(require) as Exports;
@@ -137,6 +140,16 @@ function mountComponent(
       },
     },
     configForms: {
+      describe: () => ({
+        getSnapshot: () => ({
+          view: {
+            namespaces: [
+              { ns: 'other', secrets: [{ path: ['apiKey'], set: true }] },
+              { ns: 'dsh-agentarts-memory', secrets: [{ path: ['apiKey'], set: savedKey }] },
+            ],
+          },
+        }),
+      }),
       get: (namespace: string): Form => {
         assert.equal(namespace, 'dsh-agentarts-memory');
         return { getSnapshot: () => snapshot, subscribe: () => () => {}, mutate };
@@ -266,6 +279,112 @@ test('the form follows DSH language and does not render the saved key as an inpu
   assert.doesNotMatch(JSON.stringify(page), /stored-secret/);
 });
 
+test('required fields are marked visually and for assistive technology', () => {
+  const page = mountComponent().renderBundle();
+  for (const name of ['spaceId', 'endpoint', 'apiKey', 'actorId', 'assistantId', 'apiKeyEnv']) {
+    const required = ['spaceId', 'endpoint', 'apiKey'].includes(name);
+    const field = deepFind(page, (el) => el.props?.['data-field'] === name)!;
+    assert.equal(
+      Boolean(deepFind(field, (el) => el.props?.name === name)?.props?.['aria-required']),
+      required,
+    );
+    const label = deepFind(field, (el) => el.type === 'label');
+    assert.equal(
+      deepFind(label, (el) => el.props?.className === 'memory-required')?.children[0],
+      required ? ' *' : undefined,
+    );
+  }
+});
+
+test('the redacted secret shows a mask on reopen, and only new input can be revealed', async () => {
+  vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
+  const send = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ ok: true }));
+  vi.stubGlobal('fetch', send);
+  const mutate = vi.fn(async (_ops: readonly unknown[]) => true);
+  const { renderBundle, setRerender, resetHooks } = mountComponent(
+    {
+      status: 'ready',
+      value: { spaceId: 'one', endpoint: 'https://memory.example' },
+      writable: true,
+    },
+    mutate,
+    true,
+  );
+  let tree = renderBundle();
+  setRerender(() => {
+    resetHooks();
+    tree = renderBundle();
+  });
+  const field = (name: string) => deepFind(tree, (el) => el.props?.name === name)!.props!;
+  const toggle = () => deepFind(tree, (el) => el.props?.className === 'memory-key-toggle')!.props!;
+  const edit = (name: string, value: string) =>
+    (field(name).onChange as (e: { currentTarget: { value: string } }) => void)({
+      currentTarget: { value },
+    });
+  const submit = () =>
+    (tree.props!.onSubmit as (e: { preventDefault(): void }) => Promise<void>)({
+      preventDefault() {},
+    });
+  assert.match(String(field('apiKey').placeholder), /••••.*已保存/);
+  assert.equal(field('apiKey').value, '');
+  assert.equal(toggle().disabled, true);
+  edit('spaceId', 'two');
+  await submit();
+  assert.equal(send.mock.calls[0][1].body, JSON.stringify({ spaceId: 'two' }));
+  assert.deepEqual(mutate.mock.calls[0][0], [{ op: 'set', path: ['spaceId'], value: 'two' }]);
+  edit('apiKey', 'new-test-key');
+  assert.equal(field('apiKey').type, 'password');
+  assert.equal(toggle().disabled, false);
+  assert.equal(toggle().type, 'button');
+  (toggle().onClick as () => void)();
+  assert.equal(field('apiKey').type, 'text');
+  assert.equal(field('apiKey').value, 'new-test-key');
+  (toggle().onClick as () => void)();
+  assert.equal(field('apiKey').type, 'password');
+  (toggle().onClick as () => void)();
+  edit('authType', 'IAM');
+  edit('authType', 'API_KEY');
+  assert.equal(field('apiKey').type, 'password');
+  (toggle().onClick as () => void)();
+  await submit();
+  assert.equal(field('apiKey').type, 'password');
+  assert.equal(field('apiKey').value, '');
+  assert.match(String(field('apiKey').placeholder), /••••/);
+  assert.doesNotMatch(JSON.stringify(tree), /new-test-key/);
+  const clear = deepFind(tree, (el) => el.type === 'button' && el.children[0] === '移除密钥')!;
+  (clear.props!.onClick as () => void)();
+  assert.equal(field('apiKey').placeholder, undefined);
+  await submit();
+  assert.deepEqual(mutate.mock.calls.at(-1)![0], [{ op: 'unset', path: ['apiKey'] }]);
+});
+
+test('client caps the connection check at three seconds and never saves on timeout', async () => {
+  vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
+  const controller = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal);
+  vi.stubGlobal('fetch', async () => {
+    controller.abort();
+    throw new Error('aborted');
+  });
+  const mutate = vi.fn();
+  const { renderBundle, setRerender, resetHooks } = mountComponent(undefined, mutate);
+  let tree = renderBundle();
+  setRerender(() => {
+    resetHooks();
+    tree = renderBundle();
+  });
+  const input = deepFind(tree, (el) => el.props?.name === 'spaceId')!;
+  (input.props!.onChange as (e: { currentTarget: { value: string } }) => void)({
+    currentTarget: { value: 'space' },
+  });
+  await (tree.props!.onSubmit as (e: { preventDefault(): void }) => Promise<void>)({
+    preventDefault() {},
+  });
+  assert.equal(timeout.mock.calls[0][0], 3000);
+  assert.match(JSON.stringify(tree), /连接验证超时/);
+  assert.equal(mutate.mock.calls.length, 0);
+});
+
 test('IAM explains its launch requirements and omits API-key inputs', () => {
   const { renderBundle } = mountComponent({
     status: 'ready',
@@ -336,6 +455,8 @@ test('existing YAML and environment rules project faithfully and an unrelated ed
 });
 
 test('checking tool extraction writes both tool events together with the dialogue events', async () => {
+  vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
+  vi.stubGlobal('fetch', async () => Response.json({ ok: true }));
   const writes: unknown[] = [];
   const { renderBundle, resetHooks, setRerender } = mountComponent(
     { status: 'ready', value: {}, writable: true },
@@ -355,7 +476,9 @@ test('checking tool extraction writes both tool events together with the dialogu
   (checkbox.props!.onChange as (event: { currentTarget: { checked: boolean } }) => void)({
     currentTarget: { checked: true },
   });
-  (page.props!.onSubmit as (event: { preventDefault(): void }) => void)({ preventDefault() {} });
+  await (page.props!.onSubmit as (event: { preventDefault(): void }) => Promise<void>)({
+    preventDefault() {},
+  });
   assert.deepEqual(writes, [
     {
       op: 'set',
@@ -365,10 +488,18 @@ test('checking tool extraction writes both tool events together with the dialogu
   ]);
 });
 
-test('a save is one hot mutation, no restart anywhere', async () => {
+test('a save checks the draft before one revision-fenced mutation', async () => {
+  vi.stubGlobal('document', { baseURI: 'https://dsh.example/profile/' });
+  const send = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ ok: true }));
+  vi.stubGlobal('__DSH_TRANSPORT__', { fetch: send });
   const mutateCalls: Array<[ReadonlyArray<unknown>, number | undefined]> = [];
   const { renderBundle, setRerender, resetHooks } = mountComponent(
-    { status: 'ready', value: { spaceId: 's1' }, revision: 7, writable: true },
+    {
+      status: 'ready',
+      value: { spaceId: 's1', endpoint: 'https://memory.example' },
+      revision: 7,
+      writable: true,
+    },
     async (ops, revision) => {
       mutateCalls.push([ops, revision]);
       return true;
@@ -386,16 +517,60 @@ test('a save is one hot mutation, no restart anywhere', async () => {
   (spaceInput.props!.onChange as (event: { currentTarget: { value: string } }) => void)({
     currentTarget: { value: 's2' },
   });
-  const button = deepFind(tree, (el) => el.type === 'button');
+  const button = deepFind(tree, (el) => el.type === 'button' && el.props?.type === 'submit');
   assert.ok(button !== undefined, 'save button rendered');
   assert.equal(button.children[0], '保存设置');
-  (tree.props!.onSubmit as (event: { preventDefault(): void }) => void)({ preventDefault() {} });
-
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await (tree.props!.onSubmit as (event: { preventDefault(): void }) => Promise<void>)({
+    preventDefault() {},
+  });
+  assert.equal(send.mock.calls.length, 1);
+  assert.equal(send.mock.calls[0][0], 'https://dsh.example/profile/api/dsh-agentarts-memory/check');
+  const init = send.mock.calls[0][1];
+  assert.equal(init.body, JSON.stringify({ spaceId: 's2' }));
   assert.equal(mutateCalls.length, 1);
   assert.equal(mutateCalls[0]![1], 7, 'revision fenced');
   assert.deepEqual(mutateCalls[0]![0], [{ op: 'set', path: ['spaceId'], value: 's2' }]);
-  assert.match(JSON.stringify(tree), /已保存，后续请求将使用新设置/);
+  assert.match(JSON.stringify(tree), /已验证会话列表可读，设置已保存/);
+});
+
+test('failed checks keep the draft, never mutate and never display raw errors', async () => {
+  vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
+  const send = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ error: 'missingEndpoint' }))
+    .mockResolvedValueOnce(Response.json({ error: 'accessDenied' }))
+    .mockRejectedValueOnce(new Error('private-detail'));
+  vi.stubGlobal('fetch', send);
+  const mutate = vi.fn();
+  const { renderBundle, setRerender, resetHooks } = mountComponent(undefined, mutate);
+  let tree = renderBundle();
+  setRerender(() => {
+    resetHooks();
+    tree = renderBundle();
+  });
+  const edit = (name: string, value: string) => {
+    const input = deepFind(tree, (el) => el.props?.name === name)!;
+    (input.props!.onChange as (event: { currentTarget: { value: string } }) => void)({
+      currentTarget: { value },
+    });
+  };
+  const submit = async () => {
+    await (tree.props!.onSubmit as (event: { preventDefault(): void }) => Promise<void>)({
+      preventDefault() {},
+    });
+  };
+  edit('spaceId', 'draft-space');
+  edit('apiKey', 'draft-key');
+  await submit();
+  assert.match(JSON.stringify(tree), /请填写接入地址/);
+  edit('endpoint', 'https://test.example');
+  await submit();
+  assert.match(JSON.stringify(tree), /访问被拒绝/);
+  assert.equal(deepFind(tree, (el) => el.props?.name === 'apiKey')?.props?.value, 'draft-key');
+  await submit();
+  assert.doesNotMatch(JSON.stringify(tree), /private-detail/);
+  assert.match(JSON.stringify(tree), /无法连接 DSH/);
+  assert.equal(mutate.mock.calls.length, 0);
 });
 
 test('the registration rebuilds reproducibly', () => {
