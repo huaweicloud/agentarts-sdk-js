@@ -235,7 +235,7 @@ export function applyRecall(
   context: RecallContext,
   identities: SessionIdentities,
   cooldown: SearchCooldown = new SearchCooldown(),
-): void {
+): () => void {
   /** Identity + full search options → hits (RFC 0002), behind the TTL cache. */
   const cache = new SearchCache(config.recall.cacheMs);
   // Parked scopes skip the request entirely — recall never waits on a
@@ -390,7 +390,7 @@ export function applyRecall(
     | { kind: 'reject' }
     | { kind: 'enter'; messages: readonly PendingMessage[]; startsRequestSeries?: true };
 
-  ctx.on('agent/pre-step', async (payload: PreStepPayload, next: () => Promise<Decision>) => {
+  const disposeListener = ctx.on('agent/pre-step', async (payload: PreStepPayload, next: () => Promise<Decision>) => {
     // Admission belongs to the whole waterfall. Never retry or swallow a downstream error.
     const decision = await next();
     if (decision.kind !== 'enter' || payload.step !== 1 || !decision.messages.length)
@@ -579,4 +579,9 @@ export function applyRecall(
       return decision;
     }
   });
+  // The listener is returned, not owned by `ctx.effect`: the caller-owned
+  // recall scope disposes it on every settings-driven reconfiguration, so a
+  // mode switch replaces the listener (with its captured config and cache)
+  // instead of stacking a second one.
+  return disposeListener;
 }

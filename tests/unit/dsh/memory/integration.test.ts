@@ -6,6 +6,7 @@ import {
   type DshConfig,
 } from '../../../../packages/dsh-agentarts-memory/src/index.js';
 import { AgentArtsMemoryClient } from '../../../../packages/dsh-agentarts-memory/src/shared/agentarts-memory-client.js';
+import { DshSessionPersistence } from '../../../../packages/dsh-agentarts-memory/src/persistence/session-persistence.js';
 import type { SessionJournal } from '../../../../packages/dsh-agentarts-memory/src/persistence/journal.js';
 import type { ToolDefinition } from '../../../../packages/dsh-agentarts-memory/src/types.js';
 import { makeSession } from './session.js';
@@ -34,6 +35,9 @@ function makeCtx(services: Record<string, unknown> = {}) {
     effects: [] as Array<() => void>,
     warns: [] as string[],
     infos: [] as string[],
+    errors: [] as string[],
+    /** Fiber-level disposables, mirroring real Cordis `_disposables`. */
+    fiberDisposables: [] as Array<() => void>,
   };
   let scope: Array<() => void> | undefined;
   let configChanged: ((paths: string[][]) => void) | undefined;
@@ -57,15 +61,26 @@ function makeCtx(services: Record<string, unknown> = {}) {
           configChanged = undefined;
         };
       }
-      return register(log.listeners, { name, handler });
+      // Real Cordis registers ctx.on through ctx.effect: during another
+      // effect's execution the listener lands on the plugin fiber, NOT in
+      // the running effect's scope. Mirror that — nested listeners leak
+      // unless the outer callback returns their disposers itself.
+      const dispose = register(log.listeners, { name, handler });
+      log.fiberDisposables.push(dispose);
+      return dispose;
     },
     effect(run: () => any) {
-      const parent = scope;
+      // Real Cordis 4: an effect owns exactly the disposer its callback
+      // RETURNS. Nested ctx.effect/ctx.on calls made while it runs attach to
+      // the plugin fiber and are NOT collected by the outer effect. The fake
+      // mirrors this so the plugin code cannot silently rely on lexical
+      // nesting the real host does not provide.
       const children: Array<() => void> = [];
+      const parent = scope;
       scope = children;
       try {
-        const dispose = run();
-        if (typeof dispose === 'function') children.push(dispose);
+        const returned = run();
+        if (typeof returned === 'function') children.push(returned as () => void);
       } finally {
         scope = parent;
       }
@@ -74,7 +89,6 @@ function makeCtx(services: Record<string, unknown> = {}) {
         for (const child of children.splice(0).reverse()) child();
       };
       const remove = register(log.effects, dispose);
-      parent?.push(dispose);
       return dispose;
     },
     get(name: string) {
@@ -88,6 +102,7 @@ function makeCtx(services: Record<string, unknown> = {}) {
     logger: {
       warn: (message: string) => void log.warns.push(message),
       info: (message: string) => void log.infos.push(message),
+      error: (message: string) => void log.errors.push(message),
     },
   };
   return {
@@ -174,6 +189,57 @@ test('the setup watcher wires the plugin when the settings arrive', { timeout: 8
   assert.notEqual(log.journal, undefined, 'watcher wired the persistence service');
   assert.ok(log.tools.length > 0, 'watcher wired the memory tools');
   assert.match(log.infos.join(' '), /configuration arrived/);
+});
+
+test('a settings save wires the pending plugin at once, not on the next interval tick', async (t) => {
+  const stub = await startStub({ responseFor: (_url, body) => body });
+  t.onTestFinished(stub.close);
+  const { ctx, log, configChanged } = makeCtx();
+  let endpoint = '';
+  await apply(ctx, {
+    spaceId: 'space-1',
+    endpoint: { get: () => endpoint },
+    apiKey: '{{SECRET_p3vfj2kx}}',
+  });
+  assert.equal(log.journal, undefined, 'parked while the endpoint is empty');
+
+  // The save event itself must wire the plugin: a user saving the connection
+  // and immediately starting a new session cannot wait for the 1s interval.
+  endpoint = stub.url;
+  configChanged([['endpoint']]);
+  await vi.waitFor(
+    () => {
+      assert.notEqual(log.journal, undefined, 'the save event wired the plugin');
+    },
+    { timeout: 400, interval: 10 },
+  );
+});
+
+test('a failing remote listing degrades instead of killing the session stack', async (t) => {
+  const stub = await startStub({ status: 401 });
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx();
+  await apply(ctx, {
+    spaceId: 'space-1',
+    endpoint: stub.url,
+    apiKey: 'rejected-key',
+  });
+  assert.notEqual(log.journal, undefined, 'the plugin is wired');
+  // The cordis Service base needs reflect.provide; the minimal harness ctx
+  // does not carry it.
+  const pluginCtx = Object.assign(Object.create(ctx) as object, {
+    reflect: { provide: () => () => {}, get: () => undefined },
+  });
+  const persistence = new DshSessionPersistence(pluginCtx, log.journal!);
+
+  // The host's workspace activates against this listing; throwing here would
+  // leave every session command dead over a credential fault.
+  assert.deepEqual(await persistence.list(), []);
+  assert.ok(
+    log.errors.some((entry) => /session listing failed/.test(entry)),
+    'the degraded listing reports the fault loudly',
+  );
+  assert.equal(stub.requests.length, 1, 'the listing was really attempted');
 });
 
 test('first setup retries a corrected endpoint and disposes a failed persistence registration', async (t) => {

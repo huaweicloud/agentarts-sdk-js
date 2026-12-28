@@ -325,6 +325,13 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     { get?: (name: string) => { value?: string } | undefined } | undefined;
   const envOf = (name: string): string | undefined =>
     launchEnv?.get?.(name)?.value ?? process.env[name];
+  // The extraction settings read the same snapshot: a Desktop launch carries
+  // DSH_AGENTARTS_MEMORY_EXTRACT_* only in the captured environment, not in
+  // the GUI process's process.env.
+  const launchEnvironmentSnapshot = new Proxy({} as Record<string, string | undefined>, {
+    get: (_target, prop: string | symbol): string | undefined =>
+      typeof prop === 'string' ? envOf(prop) : undefined,
+  });
   const readMemoryConfig = () =>
     resolveConfig(
       config.memory,
@@ -450,7 +457,7 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     // Fail fast when the live settings ask for provider mode the host cannot
     // serve (hot switches made later surface per operation instead).
     if ((liveOf(config.identity?.mode) ?? 'static') === 'provider') memoryIdentityService(ctx);
-    const readExtraction = () => extractOptions(config.extract);
+    const readExtraction = () => extractOptions(config.extract, launchEnvironmentSnapshot);
     readExtraction(); // Validate the environment and settings before registering persistence.
     const journal = new SessionJournal(client, codec, {
       identity: identities,
@@ -475,27 +482,36 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
 
       // Own recall, tools, and their guidance as a single replaceable scope.
       // The persistence service and its outstanding writes remain active.
+      // Every nested registration returns its own disposer, and the effect
+      // callback returns one composed teardown: Cordis 4 scopes an effect to
+      // the disposer its callback returns, so a `ctx.effect`/`ctx.on` issued
+      // while another effect's callback is running would otherwise attach to
+      // the plugin fiber and survive this scope's disposal — stacking
+      // tools, prompt sections and pre-step listeners on every settings save.
       recallScope.dispose = ctx.effect(() => {
+        const teardown: Array<() => void> = [];
         if (memoryConfig.tools.enabled) {
-          applyTools(ctx, client, memoryConfig, recallContext, identities, cooldown);
+          teardown.push(applyTools(ctx, client, memoryConfig, recallContext, identities, cooldown));
           toolsActive = true;
           journal.toolOrigin ??= new MemoryToolOrigin(MEMORY_TOOL_NAMES, () => toolsActive);
           const systemPrompt = ctx.get?.('systemPrompt') as SystemPromptRegistry | undefined;
           if (memoryConfig.recall.mode !== 'off' && systemPrompt?.section) {
-            ctx.effect(
-              () =>
-                systemPrompt.section({
-                  name: 'tool:agentarts_memory',
-                  order: PROMPT_ORDER,
-                  text: toolSectionText(memoryConfig),
-                }),
-              `${name}: prompt section`,
-            );
+            const section = systemPrompt.section({
+              name: 'tool:agentarts_memory',
+              order: PROMPT_ORDER,
+              text: toolSectionText(memoryConfig),
+            });
+            if (typeof section === 'function') teardown.push(section as () => void);
           }
         }
         if (memoryConfig.recall.mode === 'auto') {
-          applyRecall(ctx, client, memoryConfig, recallContext, identities, cooldown);
+          teardown.push(
+            applyRecall(ctx, client, memoryConfig, recallContext, identities, cooldown),
+          );
         }
+        return () => {
+          for (const dispose of teardown.reverse()) dispose();
+        };
       }, `${name}: recall settings`);
     };
     const persistence = ctx.plugin(DshSessionPersistence, journal);
@@ -557,9 +573,14 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     }
   };
   const watcher = setInterval(() => void tick(), 1000);
+  // A settings save must wire the plugin at once, not on the next interval
+  // tick: the user saving the connection and immediately starting a new
+  // session would otherwise hit a waiting session stack for up to a second.
+  const offVolatile = ctx.on?.('loader/volatile-update', () => void tick());
   const stop = () => {
     stopped = true;
     clearInterval(watcher);
+    offVolatile?.();
   };
   ctx.effect(() => stop, `${name}: setup watcher`);
 }

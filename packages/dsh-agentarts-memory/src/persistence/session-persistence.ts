@@ -249,9 +249,27 @@ export class DshSessionPersistence extends SessionPersistence {
     options: { signal?: AbortSignal } = {},
   ): Promise<readonly SessionPersistenceSnapshot[]> {
     const entries: SessionPersistenceSnapshot[] = [];
-    for await (const item of this.journal.listSessions({ signal: options.signal })) {
-      const snapshot = await this.stat(SessionId(item.id), options);
-      if (snapshot) entries.push(snapshot);
+    try {
+      for await (const item of this.journal.listSessions({ signal: options.signal })) {
+        const snapshot = await this.stat(SessionId(item.id), options);
+        if (snapshot) entries.push(snapshot);
+      }
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      // The host's workspace activates against this listing and propagates
+      // any failure, which would leave the whole session stack — every
+      // "new session" included — dead over a remote credential or
+      // connectivity fault. Degrade to the rows read so far and report the
+      // fault loudly instead: creation, stat and append stay honest, so the
+      // same fault still surfaces on the next real operation. A later
+      // unknown-session lookup re-lists on demand and recovers the index.
+      // `this.ctx` (not a private field): cordis re-prototypes service
+      // instances, and private brands do not survive that.
+      this.ctx.logger.error(
+        `AgentArts session listing failed; the stored-session index is incomplete ` +
+          `until the next successful listing: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return entries;
     }
     return entries;
   }
@@ -284,9 +302,10 @@ class DshSessionHandle implements SessionHandle {
    * The connection the Session was created under. A deferred seed and its
    * failure cleanup belong to that backend: both are pinned to it, so a
    * settings switch cannot write the seed to — or delete the same ID from —
-   * a different Space or endpoint.
+   * a different Space or endpoint. TypeScript-private only: the runtime
+   * property must survive host-side prototype surgery on handles.
    */
-  #seedConnection: PinnedConnection | undefined;
+  private seedConnection: PinnedConnection | undefined;
   closed = false;
   retiring?: Promise<void>;
   lastCount: number;
@@ -308,7 +327,7 @@ class DshSessionHandle implements SessionHandle {
     this.access = writer ? 'write' : 'read';
     this.writer = writer;
     this.deferredSeed = deferredSeed;
-    this.#seedConnection = deferredSeed ? journal.captureConnection() : undefined;
+    this.seedConnection = deferredSeed ? journal.captureConnection() : undefined;
     this.lastCount = head.next_seq;
   }
 
@@ -450,7 +469,7 @@ class DshSessionHandle implements SessionHandle {
         [...this.journal.batches(records(batch), this.writer.identity)],
         batch[0].seq,
         options.signal,
-        this.#seedConnection,
+        this.seedConnection,
       );
     } catch (error) {
       await this.retire(error);
@@ -502,7 +521,7 @@ class DshSessionHandle implements SessionHandle {
       // Check after draining: a seed that committed must never be removed.
       // The cleanup stays pinned to the backend the Session was created under.
       if (this.deferredSeed)
-        await this.journal.removeSeed(this.id, failure, this.#seedConnection);
+        await this.journal.removeSeed(this.id, failure, this.seedConnection);
       if (failure !== undefined) throw persistenceError(this.id, failure);
     } finally {
       this.release(this);

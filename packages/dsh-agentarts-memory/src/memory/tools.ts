@@ -24,7 +24,7 @@
 import type { Session } from '@deepseek-ai/dsh-session';
 import { renderFragments, renderMemory, type MemoryRef, type RecallContext } from './context.js';
 import { classifyFailure, MemoryError } from './failure.js';
-import type { ResolvedMemoryConfig } from './memory-config.js';
+import { MEMORY_LIMITS, type ResolvedMemoryConfig } from './memory-config.js';
 import type { SessionIdentities } from '../shared/identity.js';
 import { buildSearchBody, normalizeSearchResponse } from './search-shape.js';
 import { truncateByCodePoints } from './query.js';
@@ -35,20 +35,21 @@ import { AgentArtsMemoryClient } from '../shared/agentarts-memory-client.js';
 import type { ToolContext } from '../types.js';
 
 /**
- * Register one resource whose disposer must run when the plugin unloads.
+ * Take one registration's disposer into the caller-owned recall scope.
  *
- * `ctx.tools.register()` already hands back an exact disposer; owning it with
- * `ctx.effect` keeps teardown correct even though the tool layer is keyed on
- * the owning context rather than the caller.
+ * `ctx.tools.register()` already hands back an exact disposer. Returning it —
+ * instead of owning it with a nested `ctx.effect` — matters: Cordis 4 scopes
+ * an effect to the disposer its callback *returns*, so nested `ctx.effect`
+ * calls during another effect's execution attach to the plugin fiber and
+ * survive that outer effect's disposal, leaking registrations on every
+ * settings-driven reconfiguration.
  *
- * @param ctx - Cordis plugin context
  * @param register - performs the registration
+ * @returns the registration's disposer, never null
  */
-function own(ctx: ToolContext, register: () => unknown): void {
-  ctx.effect(() => {
-    const dispose = register();
-    return typeof dispose === 'function' ? (dispose as () => void) : () => {};
-  }, 'agentarts memory registration');
+function take(register: () => unknown): () => void {
+  const dispose = register();
+  return typeof dispose === 'function' ? (dispose as () => void) : () => {};
 }
 
 /** Exact names of the memory tools this plugin registers (RFC 0004 origin tracking). */
@@ -114,6 +115,8 @@ function renderSearchOutput(value: unknown): { text: string; refs: MemoryRef[] }
  * @param context - shared view of committed recall and search messages
  * @param identities - the plugin's platform-identity policy
  * @param cooldown - the search cooldown shared with the auto-recall lanes
+ * @returns one disposer that unregisters everything this call registered,
+ *          in reverse order — the caller owns the scope (see {@link take})
  */
 export function applyTools(
   ctx: ToolContext,
@@ -122,10 +125,11 @@ export function applyTools(
   context: RecallContext,
   identities: SessionIdentities,
   cooldown: SearchCooldown,
-): void {
+): () => void {
   const diagnostics = createDiagnosticLogger(ctx, 'dsh-agentarts-memory');
-  own(ctx, () =>
-    ctx.tools.register({
+  const disposers: Array<() => void> = [
+    take(() =>
+      ctx.tools.register({
       name: 'huawei_memory_search',
       description:
         'Search the shared cloud long-term memory (Huawei Cloud AgentArts) by semantic similarity and return matching facts with their scores. Matches already in context are counted in already_in_context and omitted from results.',
@@ -190,7 +194,14 @@ export function applyTools(
         // code points, never silently rejected.
         const query = truncateByCodePoints(String(raw.query ?? '').trim());
         if (query === '') throw new Error('query must not be empty');
-        const topK = Number.isInteger(raw.top_k) ? (raw.top_k as number) : undefined;
+        // Clamp to the advertised limits: 0, negatives or oversized values
+        // would otherwise reach the backend and fail there as a 400.
+        const topK = Number.isInteger(raw.top_k)
+          ? Math.min(
+              MEMORY_LIMITS.topK.max,
+              Math.max(MEMORY_LIMITS.topK.min, raw.top_k as number),
+            )
+          : undefined;
         const strategyType = typeof raw.strategy_type === 'string' ? raw.strategy_type : undefined;
 
         try {
@@ -354,59 +365,63 @@ export function applyTools(
           throw classifyFailure(error, 'memory search');
         }
       },
-    }),
-  );
-
-  own(ctx, () =>
-    ctx.tools.register({
-      name: 'huawei_memory_save',
-      description:
-        'Memory saving is unavailable. This tool returns saved: false and does not store the supplied text.',
-      parameters: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['content'],
-        properties: {
-          content: {
-            type: 'string',
-            description: 'The fact to remember, as one or two self-contained sentences.',
-          },
-        },
-      },
-      output: {
-        schema: {
+      }),
+    ),
+    take(() =>
+      ctx.tools.register({
+        name: 'huawei_memory_save',
+        description:
+          'Memory saving is unavailable. This tool returns saved: false and does not store the supplied text.',
+        parameters: {
           type: 'object',
           additionalProperties: false,
-          required: ['saved', 'content', 'note'],
+          required: ['content'],
           properties: {
-            saved: { type: 'boolean' },
-            content: { type: 'string' },
-            note: { type: 'string' },
+            content: {
+              type: 'string',
+              description: 'The fact to remember, as one or two self-contained sentences.',
+            },
           },
         },
-        render(_args: unknown, value: unknown) {
-          const result = (value ?? {}) as { saved?: boolean; content?: string };
-          return [
-            {
-              type: 'text',
-              text: result.saved
-                ? `Saved to memory: ${result.content ?? ''}`
-                : `Memory saving is not enabled on this build: ${result.content ?? ''}`,
+        output: {
+          schema: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['saved', 'content', 'note'],
+            properties: {
+              saved: { type: 'boolean' },
+              content: { type: 'string' },
+              note: { type: 'string' },
             },
-          ];
+          },
+          render(_args: unknown, value: unknown) {
+            const result = (value ?? {}) as { saved?: boolean; content?: string };
+            return [
+              {
+                type: 'text',
+                text: result.saved
+                  ? `Saved to memory: ${result.content ?? ''}`
+                  : `Memory saving is not enabled on this build: ${result.content ?? ''}`,
+              },
+            ];
+          },
         },
-      },
-      async execute(args: unknown) {
-        const raw =
-          args !== null && typeof args === 'object' ? (args as Record<string, unknown>) : {};
-        const content = String(raw.content ?? '').trim();
-        if (content === '') throw new Error('content must not be empty');
-        return {
-          saved: false,
-          content,
-          note: 'memory writing is not enabled on this build; the fact was not stored',
-        };
-      },
-    }),
-  );
+        async execute(args: unknown) {
+          const raw =
+            args !== null && typeof args === 'object' ? (args as Record<string, unknown>) : {};
+          const content = String(raw.content ?? '').trim();
+          if (content === '') throw new Error('content must not be empty');
+          return {
+            saved: false,
+            content,
+            note: 'memory writing is not enabled on this build; the fact was not stored',
+          };
+        },
+      }),
+    ),
+  ];
+
+  return () => {
+    for (const dispose of disposers.reverse()) dispose();
+  };
 }

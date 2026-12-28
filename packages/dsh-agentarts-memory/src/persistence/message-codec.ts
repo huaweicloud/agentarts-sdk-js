@@ -109,7 +109,8 @@ const projections = new Map<string, Projection>([
 
 // `extractAllowed` marks an extract-enabled ordinary append: messageRow then
 // drops skip_extract only where the row fully qualifies. Every other caller —
-// seeds, fork copies, receipt re-encodes — keeps the default of true.
+// seeds, fork copies, receipt re-encodes — leaves the parameter at its
+// default of false, so those rows stay skip_extract=true (conservative).
 function encodeMessageWith(
   identity: SessionIdentity | undefined,
 ): (
