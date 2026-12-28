@@ -2999,15 +2999,24 @@ test('a stalled credential resolution frees the recall probe after the local bud
 });
 
 async function mountCheck(config: DshConfig, services: Record<string, unknown> = {}) {
-  let handler!: (request: Request) => Promise<Response>;
+  const handlers = new Map<string, (request: Request) => Promise<Response>>();
   const { ctx, log } = makeCtx({
     ...services,
     connection: {
       fetch: {
-        register(route: { path: string; methods: string[]; fetch: typeof handler }) {
-          assert.equal(route.path, '/api/dsh-agentarts-memory/check');
-          assert.deepEqual(route.methods, ['POST']);
-          handler = route.fetch;
+        register(route: {
+          path: string;
+          methods: string[];
+          requestBody?: string;
+          fetch: (request: Request) => Promise<Response>;
+        }) {
+          assert.ok(
+            route.path === '/api/dsh-agentarts-memory/check' ||
+              route.path === '/api/dsh-agentarts-memory/status',
+          );
+          assert.deepEqual(route.methods, [route.path.endsWith('/status') ? 'GET' : 'POST']);
+          assert.equal(route.requestBody, 'buffered');
+          handlers.set(route.path, route.fetch);
         },
       },
     },
@@ -3022,7 +3031,16 @@ async function mountCheck(config: DshConfig, services: Record<string, unknown> =
     dispose: () => {
       for (const dispose of [...log.effects]) dispose();
     },
+    status: async () => {
+      const handler = handlers.get('/api/dsh-agentarts-memory/status')!;
+      const result = await handler(
+        new Request('https://dsh.example/api/dsh-agentarts-memory/status'),
+      );
+      assert.equal(result.status, 200);
+      return result.json() as Promise<{ ok?: boolean; ready?: boolean }>;
+    },
     check: async (draft: object) => {
+      const handler = handlers.get('/api/dsh-agentarts-memory/check')!;
       const result = await handler(
         new Request('https://dsh.example/api/dsh-agentarts-memory/check', {
           method: 'POST',
@@ -3120,6 +3138,34 @@ test('check rejects non-list responses and conflicting environment overrides', a
   } finally {
     run.dispose();
     await stub.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// PR #59 round 9: the client half polls an owner-only status route to learn
+// when THIS plugin's persistence handoff settled (the host can keep the
+// previous sessionPersistence for up to 10s after the first save).
+// ---------------------------------------------------------------------------
+
+test('the status route reports readiness only once the persistence service mounts', async () => {
+  // Complete configuration wires the plugin at once: the service is mounted.
+  const ready = await mountCheck(configured('http://127.0.0.1:1'));
+  try {
+    assert.ok(ready.log.journal, 'the plugin wired');
+    assert.deepEqual(await ready.status(), { ok: true, ready: true });
+  } finally {
+    ready.dispose();
+  }
+
+  // A half-configured plugin parks in setup-pending mode: the route still
+  // answers (it registers independently of persistence) but reports not
+  // ready, so the client keeps waiting for the handoff.
+  const pending = await mountCheck({ spaceId: 'space-1', apiKey: 'saved-key' });
+  try {
+    assert.equal(pending.log.journal, undefined, 'the plugin is parked');
+    assert.deepEqual(await pending.status(), { ok: true, ready: false });
+  } finally {
+    pending.dispose();
   }
 });
 

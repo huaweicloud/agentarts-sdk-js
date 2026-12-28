@@ -6,6 +6,7 @@ import {
   CHECK_TIMEOUT_MS,
   CHECK_FIELDS,
   CHECK_ERRORS,
+  STATUS_PATH,
   type CheckError,
 } from '../shared/connection-check.js';
 import { en, zh, type CopyKey, type Translate } from './locales.js';
@@ -648,6 +649,42 @@ export const inject = ['slots', 'configForms', 'locale', 'sessions', 'remote'];
 
 /** How long a config save waits for delayed persistence wiring before refreshing again. */
 const WIRING_RETRY_MS = 1200;
+/**
+ * Bounds for the readiness watch. The host releases a previous
+ * sessionPersistence registration within 10s (`waitForPersistenceRelease`),
+ * so a first save's handoff can legitimately outlast the wiring retry.
+ */
+const HANDOFF_WAIT_MS = 10_000;
+const READINESS_POLL_MS = 250;
+const READINESS_PROBE_TIMEOUT_MS = 1500;
+
+type Readiness = 'ready' | 'pending' | 'absent';
+
+// Probe the plugin's own owner-only status route with the same transport the
+// settings check uses. `absent` (404) means the plugin's server half is not
+// loaded: there is nothing to wait for, so the watcher stops.
+async function probePersistenceStatus(): Promise<Readiness> {
+  const page = globalThis as typeof globalThis & {
+    document: { baseURI: string };
+    __DSH_TRANSPORT__?: { fetch?: typeof fetch };
+  };
+  const send =
+    page.__DSH_TRANSPORT__?.fetch ?? ((url: string, init: RequestInit) => fetch(url, init));
+  try {
+    const response = await send(new URL(STATUS_PATH.slice(1), page.document.baseURI).href, {
+      method: 'GET',
+      redirect: 'error',
+      mode: 'same-origin',
+      signal: AbortSignal.timeout(READINESS_PROBE_TIMEOUT_MS),
+    });
+    if (response.status === 404) return 'absent';
+    if (!response.ok) return 'pending';
+    const result = (await response.json().catch(() => null)) as { ready?: boolean } | null;
+    return result?.ready === true ? 'ready' : 'pending';
+  } catch {
+    return 'pending';
+  }
+}
 
 export function apply(ctx: {
   slots: {
@@ -678,45 +715,116 @@ export function apply(ctx: {
   // plugin's client half arrives after the initial list was already loaded.
   ctx.effect(() => {
     const timers = new Set<ReturnType<typeof setTimeout>>();
-    const refresh = (): void => {
-      const sessions = ctx.sessions;
-      if (typeof sessions?.refresh !== 'function') return;
+    const wakes = new Set<() => void>();
+    let disposed = false;
+    // DSH 0.4.0-rc.1's SessionManager.refreshList() reuses an in-flight pull
+    // (`listInflight`), so a refresh issued while an older request is still
+    // pending simply JOINS it: a Space switch mid-pull would keep showing the
+    // previous backend's rows no matter how often refresh() is called. Track
+    // the NEED for a reload instead: the runner awaits the current pull, and
+    // every need registered while it waits collapses into exactly one more
+    // independent pull once that pull has settled.
+    let need = false;
+    let running = false;
+    const requestRefresh = (): void => {
+      if (disposed) return;
+      need = true;
+      void runRefresh();
+    };
+    const runRefresh = async (): Promise<void> => {
+      if (running || disposed) return;
+      running = true;
       try {
-        void Promise.resolve(sessions.refresh.call(sessions)).catch(() => {});
-      } catch {
-        // A failed refresh leaves the current list; the next change retries.
+        while (need && !disposed) {
+          need = false;
+          const sessions = ctx.sessions;
+          if (typeof sessions?.refresh !== 'function') return;
+          try {
+            await Promise.resolve(sessions.refresh.call(sessions));
+          } catch {
+            // A failed refresh leaves the current list; the next change retries.
+          }
+        }
+      } finally {
+        running = false;
       }
     };
+    // A first save's persistence handoff can outlast the wiring retry: the
+    // host waits (up to 10s) for the previous sessionPersistence to release,
+    // and every list pull before that moment returns the interim set. Poll
+    // the plugin's owner-only status route until its own service reports
+    // mounted, then reload once. Bounded, merged with any concurrent watch,
+    // and cancelled by disposal.
+    let watching = false;
+    const watchReadiness = (): void => {
+      if (disposed || watching) return;
+      watching = true;
+      const startedAt = Date.now();
+      void (async () => {
+        while (!disposed && Date.now() - startedAt < HANDOFF_WAIT_MS) {
+          const state = await probePersistenceStatus();
+          if (disposed) return;
+          if (state === 'ready') {
+            requestRefresh();
+            return;
+          }
+          if (state === 'absent') return;
+          await sleep(READINESS_POLL_MS);
+        }
+      })().finally(() => {
+        watching = false;
+      });
+    };
+    const sleep = (ms: number): Promise<void> =>
+      new Promise<void>((resolve) => {
+        const wake = () => {
+          timers.delete(timer);
+          wakes.delete(wake);
+          resolve();
+        };
+        const timer = setTimeout(wake, ms);
+        timers.add(timer);
+        wakes.add(wake);
+      });
     const schedule = (delayMs: number): void => {
       const timer = setTimeout(() => {
         timers.delete(timer);
-        refresh();
+        requestRefresh();
       }, delayMs);
       timers.add(timer);
     };
-    // At boot the initial list pull is still pending and fetches whatever
-    // persistence is mounted by the time it runs; only a list that already
-    // settled can hold another backend's rows.
-    if (ctx.sessions?.list?.getSnapshot?.().phase === 'ready') schedule(0);
+    // Hot-load: the initial list pull may still be pending — if it was served
+    // by the previous backend it settles with that backend's rows, so a
+    // reload must be REQUESTED (the runner joins the pending pull and pulls
+    // again once it settles), never skipped on the list's phase.
+    requestRefresh();
+    watchReadiness();
     const disposers: Array<() => void> = [];
     const remote = ctx.remote;
     if (typeof remote?.$on === 'function') {
       disposers.push(
         remote.$on('plugin-manager/changed', () => {
-          schedule(0);
+          requestRefresh();
+          watchReadiness();
         }),
         remote.$on('settings/document-updated', (namespace: string) => {
           if (namespace !== ROW_ID) return;
-          schedule(0);
+          requestRefresh();
           // The host wires persistence asynchronously after the saved config
-          // commits; refresh again once that handoff has settled.
+          // commits; refresh again once that wiring has had time to land.
           schedule(WIRING_RETRY_MS);
+          // A first save's handoff can take far longer than the retry: watch
+          // the plugin's own readiness and reload when it reports mounted.
+          watchReadiness();
         }),
       );
     }
     return () => {
+      disposed = true;
       for (const timer of timers) clearTimeout(timer);
       timers.clear();
+      for (const wake of [...wakes]) wake();
+      wakes.clear();
       for (const dispose of disposers) dispose();
     };
   });

@@ -29,3 +29,12 @@ export const CHECK_ERRORS = [
   'checkFailed',
 ] as const;
 export type CheckError = (typeof CHECK_ERRORS)[number];
+
+/**
+ * Owner-only readiness probe for the plugin's own persistence handoff. The
+ * host can keep the previous sessionPersistence registered for up to 10s
+ * after this plugin's first save; list pulls issued in that window return
+ * the interim set. The client half polls this route until the plugin's
+ * service is mounted, then reloads the Workspaces list once.
+ */
+export const STATUS_PATH = '/api/dsh-agentarts-memory/status';

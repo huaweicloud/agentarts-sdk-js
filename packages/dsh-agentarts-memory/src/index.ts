@@ -506,6 +506,11 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     }
     return url;
   };
+  // Flips once THIS scope's persistence service has mounted: the host can
+  // keep the previous sessionPersistence registered for up to 10s after the
+  // first save, and the client half polls the status route to learn the
+  // handoff settled before reloading the Workspaces list.
+  const persistenceReady = { value: false };
   registerConnectionCheck(ctx, {
     current: () => ({
       endpoint: liveOf(config.endpoint),
@@ -521,7 +526,7 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     }),
     resolveKey,
     hasProvider: () => typeof serviceOf(ctx, MEMORY_IDENTITY_SERVICE)?.resolve === 'function',
-  });
+  }, { isReady: () => persistenceReady.value });
   const configurationMissing = (): string[] => {
     const missing: string[] = [];
     if (liveSpaceId() === '')
@@ -635,11 +640,15 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     const persistence = ctx.plugin(DshSessionPersistence, journal);
     try {
       await persistence;
+      // The handoff settled and this scope's service owns session storage:
+      // the client's readiness poll may release its final list reload now.
+      persistenceReady.value = true;
       configureRecall();
       ctx.on?.('loader/volatile-update', (paths: readonly (readonly string[])[]) => {
         if (paths.some(([root]) => root === 'memory')) configureRecall();
       });
     } catch (error) {
+      persistenceReady.value = false;
       try {
         await recallScope.dispose?.();
       } finally {

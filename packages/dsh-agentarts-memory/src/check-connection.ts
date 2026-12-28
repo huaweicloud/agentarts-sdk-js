@@ -4,6 +4,7 @@ import {
   CHECK_FIELDS,
   CHECK_PATH,
   CHECK_TIMEOUT_MS,
+  STATUS_PATH,
   type CheckError,
   type ConnectionDraft,
 } from './shared/connection-check.js';
@@ -105,10 +106,24 @@ async function check(
 
 /** Connection authenticates exact routes and admits only the owner. Register
  * independently of persistence so even an incomplete installation can check a draft. */
-export function registerConnectionCheck(ctx: ToolContext, source: SettingsSource): void {
+export function registerConnectionCheck(
+  ctx: ToolContext,
+  source: SettingsSource,
+  options: { isReady?: () => boolean } = {},
+): void {
   ctx.inject?.(['connection'], (scope) => {
     const lifetime = new AbortController();
     scope.effect(() => () => lifetime.abort());
+    // The readiness probe the client polls while the host completes this
+    // plugin's persistence handoff: one boolean, no session data, no config.
+    scope.get('connection').fetch.register({
+      path: STATUS_PATH,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      async fetch(): Promise<Response> {
+        return Response.json({ ok: true, ready: options.isReady?.() === true });
+      },
+    });
     scope.get('connection').fetch.register({
       path: CHECK_PATH,
       methods: ['POST'],

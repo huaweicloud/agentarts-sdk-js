@@ -127,7 +127,7 @@ function mountComponent(
   snapshot: Snapshot = { status: 'ready', value: {}, revision: 1, writable: true },
   mutate: Form['mutate'] = async () => true,
   savedKey = false,
-  options: { listPhase?: string } = {},
+  options: { listPhase?: string; sessions?: { refresh: () => Promise<void> } } = {},
 ) {
   const { registration, require, setRerender, resetHooks } = loadRegistration();
   const clientExports = registration.factory(require) as Exports;
@@ -167,7 +167,7 @@ function mountComponent(
       },
     },
     sessions: {
-      refresh,
+      refresh: options.sessions?.refresh ?? refresh,
       list: { getSnapshot: () => ({ phase: options.listPhase ?? 'pending' }) },
     },
     remote: {
@@ -360,7 +360,13 @@ test('the redacted secret shows a mask on reopen, and only new input can be reve
   assert.equal(toggle().disabled, true);
   edit('spaceId', 'two');
   await submit();
-  assert.equal(send.mock.calls[0][1].body, JSON.stringify({ spaceId: 'two' }));
+  // The effect's readiness probe may also use this transport; the save's
+  // check call is the one carrying the draft body.
+  const checkCall = send.mock.calls.find((call) =>
+    String(call[0]).endsWith('/api/dsh-agentarts-memory/check'),
+  )!;
+  assert.ok(checkCall, 'the save sent one connection check');
+  assert.equal(checkCall[1].body, JSON.stringify({ spaceId: 'two' }));
   assert.deepEqual(mutate.mock.calls[0][0], [{ op: 'set', path: ['spaceId'], value: 'two' }]);
   edit('apiKey', 'new-test-key');
   assert.equal(field('apiKey').type, 'password');
@@ -410,7 +416,10 @@ test('client caps the connection check at three seconds and never saves on timeo
   await (tree.props!.onSubmit as (e: { preventDefault(): void }) => Promise<void>)({
     preventDefault() {},
   });
-  assert.equal(timeout.mock.calls[0][0], 3000);
+  assert.ok(
+    timeout.mock.calls.some((call) => call[0] === 3000),
+    'the check is capped at three seconds',
+  );
   assert.match(JSON.stringify(tree), /连接验证超时/);
   assert.equal(mutate.mock.calls.length, 0);
 });
@@ -553,9 +562,12 @@ test('a save checks the draft before one revision-fenced mutation', async () => 
   await (tree.props!.onSubmit as (event: { preventDefault(): void }) => Promise<void>)({
     preventDefault() {},
   });
-  assert.equal(send.mock.calls.length, 1);
-  assert.equal(send.mock.calls[0][0], 'https://dsh.example/profile/api/dsh-agentarts-memory/check');
-  const init = send.mock.calls[0][1];
+  const checkCalls = send.mock.calls.filter((call) =>
+    String(call[0]).endsWith('/api/dsh-agentarts-memory/check'),
+  );
+  assert.equal(checkCalls.length, 1);
+  assert.equal(checkCalls[0]![0], 'https://dsh.example/profile/api/dsh-agentarts-memory/check');
+  const init = checkCalls[0]![1];
   assert.equal(init.body, JSON.stringify({ spaceId: 's2' }));
   assert.equal(mutateCalls.length, 1);
   assert.equal(mutateCalls[0]![1], 7, 'revision fenced');
@@ -567,6 +579,8 @@ test('failed checks keep the draft, never mutate and never display raw errors', 
   vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
   const send = vi
     .fn()
+    // The effect's mount-time readiness probe consumes the first call.
+    .mockResolvedValueOnce(Response.json({ ok: true, ready: true }))
     .mockResolvedValueOnce(Response.json({ error: 'missingEndpoint' }))
     .mockResolvedValueOnce(Response.json({ error: 'accessDenied' }))
     .mockRejectedValueOnce(new Error('private-detail'));
@@ -616,26 +630,30 @@ test('a hot-loaded client refreshes a session list that already settled', async 
 test('plugin changes and this plugin settings save reload the session list', async () => {
   vi.useFakeTimers();
   const { refresh, emitRemote, dispose } = mountComponent();
-  assert.equal(refresh.mock.calls.length, 0, 'pending initial list fetches the current backend');
+  assert.equal(
+    refresh.mock.calls.length,
+    1,
+    'the hot-load requests a reload even over a still-pending initial pull',
+  );
 
   emitRemote('settings/document-updated', 'other-plugin', 1);
   await vi.advanceTimersByTimeAsync(0);
-  assert.equal(refresh.mock.calls.length, 0, 'another namespace does not reload sessions');
+  assert.equal(refresh.mock.calls.length, 1, 'another namespace does not reload sessions');
 
   emitRemote('settings/document-updated', 'dsh-agentarts-memory', 2);
   await vi.advanceTimersByTimeAsync(0);
-  assert.equal(refresh.mock.calls.length, 1, 'config save refreshes immediately');
+  assert.equal(refresh.mock.calls.length, 2, 'config save refreshes immediately');
   await vi.advanceTimersByTimeAsync(1_200);
-  assert.equal(refresh.mock.calls.length, 2, 'delayed retry covers asynchronous persistence wiring');
+  assert.equal(refresh.mock.calls.length, 3, 'delayed retry covers asynchronous persistence wiring');
 
   emitRemote('plugin-manager/changed', { reason: 'install' });
   await vi.advanceTimersByTimeAsync(0);
-  assert.equal(refresh.mock.calls.length, 3, 'install/enable announces the replacement backend');
+  assert.equal(refresh.mock.calls.length, 4, 'install/enable announces the replacement backend');
 
   dispose();
   emitRemote('plugin-manager/changed', { reason: 'remove' });
   await vi.advanceTimersByTimeAsync(0);
-  assert.equal(refresh.mock.calls.length, 3, 'disposed client stops listening');
+  assert.equal(refresh.mock.calls.length, 4, 'disposed client stops listening');
 });
 
 test('a failed host session-list refresh is contained', async () => {
@@ -644,8 +662,162 @@ test('a failed host session-list refresh is contained', async () => {
   refresh.mockRejectedValueOnce(new Error('offline'));
   emitRemote('plugin-manager/changed', { reason: 'install' });
   await vi.advanceTimersByTimeAsync(0);
-  assert.equal(refresh.mock.calls.length, 1);
+  // One joined call rejected (the hot-load reload), the change event ran one
+  // more pull, and neither rejected refresh escapes the effect.
+  assert.equal(refresh.mock.calls.length, 2);
   dispose();
+});
+
+// ---------------------------------------------------------------------------
+// PR #59 round 9: DSH 0.4.0-rc.1's SessionManager.refreshList() reuses an
+// in-flight pull (`listInflight`), and a first save's persistence handoff can
+// outlast the fixed wiring retry (the host waits up to 10s for the previous
+// sessionPersistence to release). The reload must therefore track the NEED
+// for a pull — joining the current one and pulling again once it settles —
+// and watch the plugin's own readiness before its final reload.
+// ---------------------------------------------------------------------------
+
+/** A DSH-shaped list manager: refresh() joins an in-flight pull and each pull
+ * resolves after `delayMs`, serving the backend that was live when it started. */
+function singleFlightManager(delayMs: number) {
+  const state = {
+    /** Backend each started pull will serve. */
+    backend: 'A',
+    sessions: [] as string[],
+    started: 0,
+    inflight: null as Promise<void> | null,
+  };
+  const manager = {
+    refresh: (): Promise<void> => {
+      if (state.inflight !== null) return state.inflight;
+      const backend = state.backend;
+      state.started += 1;
+      state.inflight = new Promise<void>((resolve) => {
+        setTimeout(() => {
+          state.sessions = backend === 'A' ? ['a-session'] : ['b-session'];
+          state.inflight = null;
+          resolve();
+        }, delayMs);
+      });
+      return state.inflight;
+    },
+  };
+  return { state, manager };
+}
+
+test('a space switch during a long list pull reloads after the stale pull settles', async () => {
+  vi.useFakeTimers();
+  const { state, manager } = singleFlightManager(1_800);
+  // The Workspaces list is already loading against A when the client mounts.
+  void manager.refresh();
+  const { emitRemote, dispose } = mountComponent(undefined, undefined, false, {
+    sessions: manager,
+  });
+  await vi.advanceTimersByTimeAsync(10);
+  // The save lands while A's 1.8s pull is still pending.
+  state.backend = 'B';
+  emitRemote('settings/document-updated', 'dsh-agentarts-memory', 1);
+  await vi.advanceTimersByTimeAsync(1_200);
+  // The wiring retry joined the pending pull: still no independent request.
+  assert.equal(state.started, 1, 'refresh() during a pending pull never starts a second one');
+  await vi.advanceTimersByTimeAsync(600);
+  // The stale pull settled; the tracked need triggers exactly one new pull.
+  assert.equal(state.started, 2, 'the need collapses into one independent reload');
+  await vi.advanceTimersByTimeAsync(1_800 + 12_000);
+  assert.deepEqual(state.sessions, ['b-session'], 'the final list holds only the new backend');
+  dispose();
+});
+
+test('a hot load over a pending stale pull reloads once the plugin reports ready', async () => {
+  vi.useFakeTimers();
+  const { state, manager } = singleFlightManager(1_800);
+  void manager.refresh();
+  vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
+  vi.stubGlobal('fetch', async (url: string) =>
+    String(url).endsWith('/api/dsh-agentarts-memory/status')
+      ? Response.json({ ok: true, ready: true })
+      : new Response(null, { status: 404 }),
+  );
+  const { dispose } = mountComponent(undefined, undefined, false, { sessions: manager });
+  // The plugin's persistence mounted while the old-backend pull is pending.
+  state.backend = 'B';
+  await vi.advanceTimersByTimeAsync(1_800 + 1_800 + 12_000);
+  assert.equal(state.started, 2, 'the joined stale pull is followed by exactly one reload');
+  assert.deepEqual(state.sessions, ['b-session'], 'the final list holds only the new backend');
+  dispose();
+});
+
+test('a persistence handoff later than the wiring retry still reloads the list', async () => {
+  vi.useFakeTimers();
+  let ready = false;
+  let sessions: string[] = [];
+  let pulls = 0;
+  const manager = {
+    refresh: (): Promise<void> => {
+      pulls += 1;
+      return new Promise<void>((resolve) => {
+        setTimeout(() => {
+          sessions = ready ? ['b-session'] : [];
+          resolve();
+        }, 50);
+      });
+    },
+  };
+  const statusProbes: number[] = [];
+  vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (!String(url).endsWith('/api/dsh-agentarts-memory/status'))
+      return new Response(null, { status: 404 });
+    statusProbes.push(Date.now());
+    return Response.json({ ok: true, ready });
+  });
+  const { emitRemote, dispose } = mountComponent(undefined, undefined, false, {
+    sessions: manager,
+  });
+  await vi.advanceTimersByTimeAsync(10);
+  emitRemote('settings/document-updated', 'dsh-agentarts-memory', 1);
+  // Both the immediate and the 1.2s retry pull land before the handoff.
+  await vi.advanceTimersByTimeAsync(1_250);
+  assert.equal(pulls >= 2, true, 'the early pulls already completed');
+  assert.deepEqual(sessions, []);
+  // The previous sessionPersistence releases at 1.6s — after both early pulls.
+  setTimeout(() => {
+    ready = true;
+  }, 1_600 - Date.now());
+  await vi.advanceTimersByTimeAsync(12_000);
+  assert.deepEqual(sessions, ['b-session'], 'the readiness watch reloads after the handoff');
+  const probesAtEnd = statusProbes.length;
+  assert.ok(probesAtEnd > 0 && probesAtEnd < 60, 'polling stayed bounded');
+  await vi.advanceTimersByTimeAsync(5_000);
+  assert.equal(statusProbes.length, probesAtEnd, 'polling stopped once ready');
+  dispose();
+});
+
+test('disposing the client cancels the readiness watch', async () => {
+  vi.useFakeTimers();
+  let pulls = 0;
+  const manager = {
+    refresh: (): Promise<void> => {
+      pulls += 1;
+      return Promise.resolve();
+    },
+  };
+  const statusProbes: number[] = [];
+  vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (!String(url).endsWith('/api/dsh-agentarts-memory/status'))
+      return new Response(null, { status: 404 });
+    statusProbes.push(Date.now());
+    return Response.json({ ok: true, ready: false });
+  });
+  const { dispose } = mountComponent(undefined, undefined, false, { sessions: manager });
+  await vi.advanceTimersByTimeAsync(10);
+  dispose();
+  const pullsAtDispose = pulls;
+  const probesAtDispose = statusProbes.length;
+  await vi.advanceTimersByTimeAsync(10_000);
+  assert.equal(pulls, pullsAtDispose, 'no reload after disposal');
+  assert.equal(statusProbes.length, probesAtDispose, 'no readiness probe after disposal');
 });
 
 test('the registration rebuilds reproducibly', () => {
