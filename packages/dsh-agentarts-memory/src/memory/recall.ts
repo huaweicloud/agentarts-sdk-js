@@ -529,16 +529,31 @@ export function applyRecall(
         deadline,
       );
 
+      // The two lanes share ONE total budget (RFC 0009: 分类额度服从单次总
+      // 上限): the preference section's own cap never exceeds the round's
+      // total, and the task section spends only what the total leaves after
+      // the preference text actually rendered plus the joining separator.
+      // Without this, two lanes that each spend their full budget concatenate
+      // to 150% of the configured limit, and a preference budget configured
+      // above the total would render uncapped.
+      const totalBudgetTokens = config.recall.tokenBudget;
       const preference = renderPreferenceBlock(preferenceSelected.fresh, {
-        tokenBudget: config.recall.preferenceTokenBudget,
+        tokenBudget: Math.min(config.recall.preferenceTokenBudget, totalBudgetTokens),
       });
+      const totalBudgetChars = Math.round(totalBudgetTokens * CHARS_PER_TOKEN);
+      const preferenceSpent = preference.block !== '' ? preference.block.length : 0;
+      const taskBudgetChars =
+        totalBudgetChars - preferenceSpent - (preference.block !== '' ? 2 : 0);
       const task =
-        taskSelected.fresh.length > 0
-          ? renderRecallBlock(taskSelected.fresh, {
-              tokenBudget: config.recall.tokenBudget,
-              minScore: config.recall.minScore,
-              searchToolAvailable: config.tools.enabled,
-            })
+        taskSelected.fresh.length > 0 && taskBudgetChars >= 120
+          ? renderRecallBlock(
+              taskSelected.fresh,
+              {
+                tokenBudget: taskBudgetChars / CHARS_PER_TOKEN,
+                minScore: config.recall.minScore,
+                searchToolAvailable: config.tools.enabled,
+              },
+            )
           : { block: '', included: [], refs: [] as MemoryRef[] };
 
       // Re-confirm the binding after every await (S1): revoked or changed

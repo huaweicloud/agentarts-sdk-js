@@ -358,11 +358,16 @@ class DshSessionHandle implements SessionHandle {
     // covers them.
     await this.#drain();
     options.signal?.throwIfAborted();
-    const head = await this.journal.head(this.id, options.signal);
+    // Pin the whole read — the head lookup and every history page — to the
+    // connection live when the read started: a settings switch mid-pagination
+    // would otherwise serve page 1 from one Space and page 2 from another,
+    // splicing two backends into one history under one contiguity check.
+    const connection = this.journal.captureConnection();
+    const head = await this.journal.head(this.id, options.signal, { connection });
     harnessMetadata(head);
     if (head.next_seq < this.lastCount) throw new Error('Session log regressed');
     this.lastCount = head.next_seq;
-    const raw = await this.journal.records(this.id, offset, length, options.signal, head);
+    const raw = await this.journal.records(this.id, offset, length, options.signal, head, connection);
     const events = validateStoredEvents(
       this.header,
       raw.map((r) => r.payload as unknown as SessionEvent),

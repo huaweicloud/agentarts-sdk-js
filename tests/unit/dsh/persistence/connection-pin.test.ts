@@ -362,6 +362,90 @@ test('a parentSource create whose parent page is pending refuses before writing 
 });
 
 // ---------------------------------------------------------------------------
+// Round 8, finding 1: a paginated read whose connection moves between pages.
+// ---------------------------------------------------------------------------
+
+test('a paginated read refuses after a mid-read switch instead of splicing two spaces', async (t) => {
+  const store = switchingStore();
+  const { persistence, dispose } = await mountPersistence(store);
+  t.onTestFinished(dispose);
+
+  // 101 committed user rows in A: one full page (100 rows) plus a follow-up.
+  const writer = await persistence.create({ ...header, isSeeded: false } as never, {});
+  const rows: SessionEvent[] = [];
+  for (let at = 0; at < 101; at++) {
+    rows.push({
+      type: 'user/message',
+      seq: at,
+      time: 1000 + at,
+      surfaceOp: 'append',
+      data: {
+        id: `u-${at}`,
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: `A-row-${at}` }],
+      },
+    } as never);
+  }
+  await writer.append(rows);
+  await writer.close();
+  store.calls.splice(0, store.calls.length);
+
+  // B holds an unrelated same-ID Session: whatever it contains, the read that
+  // started on A must never pull a page from it.
+  store.preexisting(id, 'space-B', 'space-b-owner');
+
+  // Park the FIRST follow-up page (offset > 0): the head probe and page 1
+  // have already been served from A when the settings move, exactly like a
+  // Space switch mid-pagination.
+  const secondPage = deferred<void>();
+  const pages: Array<{ offset: number; pinned: string | undefined; served: boolean }> = [];
+  const listMessages = store.listMessages.bind(store);
+  store.listMessages = async (sessionId, options, connection) => {
+    const entry = { offset: options?.offset ?? 0, pinned: connection?.target.space, served: false };
+    pages.push(entry);
+    if ((options?.offset ?? 0) === 0) {
+      const page = await listMessages(sessionId, options, connection);
+      entry.served = true;
+      return page;
+    }
+    store.listMessages = listMessages;
+    await secondPage.promise;
+    const page = await listMessages(sessionId, options, connection);
+    entry.served = true;
+    return page;
+  };
+
+  const reader = await persistence.open(id as never, 'read');
+  const reading = reader.read(0, 101);
+  // Let the head probe and page 1 — and nothing past them — complete on A.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  store.switchTo({ endpoint: 'http://backend-b', space: 'space-B', authentication: 'key-b' });
+  secondPage.resolve();
+  const readFailure = (await reading.then(
+    () => assert.fail('the switched read must fail'),
+    (error: unknown) => error,
+  )) as SessionStoreError;
+  assert.equal(readFailure.code, 'MEMORY_CONNECTION_CHANGED');
+  // The open probe runs unpinned; from the read's own head probe on, every
+  // request is pinned to A. The follow-up page was refused at dispatch — it
+  // was never served, by A or by B — so B's same-ID rows cannot enter the
+  // history under one contiguity check.
+  assert.deepEqual(pages, [
+    { offset: 0, pinned: undefined, served: true },
+    { offset: 0, pinned: 'space-A', served: true },
+    { offset: 0, pinned: 'space-A', served: true },
+    { offset: 100, pinned: 'space-A', served: false },
+  ]);
+  assert.ok(
+    store.rowsOf(id, 'space-B').every(
+      (row: unknown) => (row as { owner?: string }).owner === 'space-b-owner',
+    ),
+    'B keeps its own rows; none of them entered the history',
+  );
+});
+
+// ---------------------------------------------------------------------------
 // Finding 4: a failed connection capture must not consume the queue budget.
 // ---------------------------------------------------------------------------
 
