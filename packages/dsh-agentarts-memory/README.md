@@ -12,6 +12,8 @@
 
 在 DSH Desktop 的 **Settings → Plugins → Add Plugin → Install third-party plugin** 中选择本地 `.tgz` 文件。使用命令行时，在 `tui` 配置中安装插件，将下面的路径替换为插件包的绝对路径。
 
+> **必须选择 `.tgz` 包，不要填解包后的目录路径。** Web 端 **Add plugin** 弹窗的提示文字是 “local directory path”，但目录路径会被当作 `link:` 安装：依赖（`@huaweicloud/agentarts-sdk` 等）不会安装，插件显示 Not running，设置页面不会出现。填 `.tgz` 的绝对路径（如 `/Users/you/Downloads/huaweicloud-dsh-agentarts-memory-0.1.0.tgz`）时依赖才会装齐、插件正常运行。
+
 ```bash
 dsh plugin --profile tui add /absolute/path/to/huaweicloud-dsh-agentarts-memory-0.1.0.tgz
 ```
