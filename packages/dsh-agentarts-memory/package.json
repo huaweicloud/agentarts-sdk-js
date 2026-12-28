@@ -11,6 +11,7 @@
       "import": "./dist/index.js"
     },
     "./client": "./dist/client/index.js",
+    "./desktop-startup": "./dist/desktop-startup.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },

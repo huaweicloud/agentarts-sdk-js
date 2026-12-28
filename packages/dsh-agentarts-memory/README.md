@@ -2,7 +2,7 @@
 
 `@huaweicloud/dsh-agentarts-memory` 将 DeepSeek Harness（DSH）的会话日志保存到华为云 AgentArts 记忆库。你可以在重启后恢复会话、列出会话或从已有会话创建分支。插件还提供长期记忆检索，支持按需开启记忆提取和自动召回。
 
-**启用前请确认存储位置。** 插件会禁用当前 DSH 配置中的 `session-persistence-jsonl`，将新会话日志写入云端。关闭记忆提取或检索后，插件仍会上传会话日志。切回本地持久化时，DSH 不会自动将云端日志复制到本地。
+**启用前请确认存储位置。** AgentArts 会话存储启用后，新会话日志写入云端。关闭记忆提取或检索后，插件仍会上传会话日志。本地和云端历史保留在各自的存储中，切换存储不会迁移历史会话。
 
 ## 安装和启动
 
@@ -18,15 +18,15 @@
 dsh plugin --profile tui add /absolute/path/to/huaweicloud-dsh-agentarts-memory-0.1.0.tgz
 ```
 
-安装后插件会以 `AgentArts 记忆`（`AgentArts memory`）显示。未配置 Space ID、数据面地址或 API Key 时，插件不会报错卸载，而是进入待配置状态：日志会列出缺失的配置项和对应的环境变量，此时不注册任何功能，会话等待持久化服务就绪。配置值已填写但格式非法（例如数据面地址不是 HTTPS origin）时仍会在启动时报错。
+安装后插件会以 `AgentArts 记忆`（`AgentArts memory`）显示。Desktop 热安装期间继续使用现有会话存储。在 Desktop 设置页保存连接配置，然后完全退出并重新打开应用，以启用 AgentArts 会话存储。重启前可以继续打开工作区、创建会话和完成正在运行的任务。
 
-安装并启用插件时，DSH 会停用内置 JSONL 存储。若已有配置，插件会等旧服务释放 `sessionPersistence` 后再接管，最多等待 10 秒。若超时，请检查是否还启用了其他会话存储插件。卸载后，默认配置会恢复 JSONL。切换前请先结束正在运行的任务。两种存储之间不会自动迁移历史会话。
+在 CLI 和普通 Web profile 中，插件启用时仍会停用内置 JSONL 存储。缺少配置时，宿主等待 AgentArts 持久化服务就绪。预先填写连接配置可以避免等待。若日志提示另一持久化服务仍占用注册，请检查是否启用了其他会话存储插件。
 
-### Desktop 0.4.0-rc.1 本地安装包免重启升级
+### Desktop 0.4.0-rc.1 本地安装包升级
 
-1. 结束正在运行的任务，记下上次安装时选择的 `.tgz` 完整路径，在插件页卸载旧版。
-2. 将旧安装包移到别处备份，把新版放到**原目录并沿用原文件名**。例如上次选择了 `~/Downloads/huaweicloud-dsh-agentarts-memory-0.1.0.tgz`，这次也应选择这个文件，避免使用浏览器自动添加 ` (1)` 的副本。
-3. 在插件页重新安装并启用，核对保留的配置后新建任务。首次补齐配置时请先保存设置。
+1. 先结束正在运行的任务。旧版正在持有 AgentArts 会话存储时，卸载会让旧服务退出，应把它视为一次维护操作。
+2. 在插件页卸载旧版。将旧安装包移到别处备份，把新版放到**原目录并沿用原文件名**。例如上次选择了 `~/Downloads/huaweicloud-dsh-agentarts-memory-0.1.0.tgz`，这次也应选择这个文件，避免使用浏览器自动添加 ` (1)` 的副本。
+3. 安装新版并核对配置，然后完全退出并重开 Desktop。已有完整连接配置的 profile 会在新进程启动时选用 AgentArts。
 
 如果更换了安装包路径，Desktop 可能继续执行缓存的旧代码。若已从其他路径安装并遇到 `sessionPersistence` 重复注册，请完全退出 Desktop（macOS 按 ⌘Q）后重新打开。
 
@@ -36,7 +36,9 @@ dsh plugin --profile tui add /absolute/path/to/huaweicloud-dsh-agentarts-memory-
 
 标有红色星号的字段为必填项。使用 API 密钥认证时，也可以通过凭证引用提供密钥。点击密钥框中的眼睛可查看或隐藏本次输入。重新打开设置时，已保存的密钥显示为掩码，宿主不会将原文传回页面。
 
-每次点击 **保存设置**，插件都会先检查有效配置，再由 DSH 宿主使用本次配置请求一次会话列表（`limit=1`），验证超时为 3 秒。空列表也算成功。验证失败时，页面保留输入，原配置不变。验证通过后才保存设置。此检查只验证会话列表读取权限，无法确认写入或记忆检索权限。直接编辑 YAML 不触发这项检查。
+保存 AgentArts 连接配置时，DSH 宿主使用本次配置请求一次会话列表（`limit=1`），验证超时为 3 秒。空列表也算成功。验证失败时，页面保留输入，原配置不变。验证通过后才保存设置。此检查只验证会话列表读取权限，无法确认写入或记忆检索权限。直接编辑 YAML 不触发这项检查。
+
+Desktop 页面的「重启后的会话存储」可以选择 AgentArts 或本地（JSONL）。保存后，页面会提示待生效的变更。切回本地时无需连接云端即可保存。如果准备卸载正在提供 AgentArts 存储的插件，先保存本地模式，重启确认本地存储已生效，再卸载插件。
 
 未改动的密钥由宿主读取。首次使用或切换到自定义接入地址时，请重新填写 API Key，或先在宿主配置该地址，再使用凭证引用或 IAM。
 
@@ -48,11 +50,12 @@ dsh plugin --profile tui add /absolute/path/to/huaweicloud-dsh-agentarts-memory-
 
 设置页会显示已有的提取范围。通过 YAML 指定的自定义组合可以继续使用，也可选择「改用对话提取」。由宿主环境变量控制的选项会标明来源，并在页面上锁定。打开页面或保存其他设置会保留原配置。
 
-保存后，后续事件和请求使用新设置，无需重启 DSH。环境变量的优先级仍适用。需要预置配置时，可以通过 profile 补丁文件写入相同的设置。Desktop 的补丁文件为 `$DSH_HOME/profiles/desktop/cordis.patch.yml`，默认为 `~/.dsh/profiles/desktop/cordis.patch.yml`。
+Desktop 的存储类型、接入地址、记忆库、认证方式、密钥配置和会话身份在重启后生效。凭证服务中同一个引用指向的密钥仍可实时轮换。记忆提取和召回设置继续即时生效。普通 Web 和 CLI 保留原有的连接热更新行为。环境变量的优先级仍适用。需要预置配置时，可以通过 profile 补丁文件写入相同的设置。Desktop 的补丁文件为 `$DSH_HOME/profiles/desktop/cordis.patch.yml`，默认为 `~/.dsh/profiles/desktop/cordis.patch.yml`。
 
 ```yaml
 - id: dsh-agentarts-memory
   config:
+    desktopSessionStorage: agentarts
     spaceId: your-space-id
     endpoint: https://memory.cn-southwest-2.huaweicloud-agentarts.com
     authType: API_KEY

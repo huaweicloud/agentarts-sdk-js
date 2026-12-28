@@ -174,15 +174,18 @@ test('no absolute machine path is baked into the sources', async () => {
   }
 });
 
-test('the bundle takes over local persistence and ships the linked documentation', async () => {
+test('the bundle selects persistence through its Loader expression and ships the linked documentation', async () => {
   const base = new URL('../../../../packages/dsh-agentarts-memory/', import.meta.url);
   const read = (path: string) => readFile(new URL(path, base), 'utf8');
-  const patches = parse(await read('cordis.patch.yml'));
+  const patches = parse(await read('cordis.patch.yml'), {
+    customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (value: string) => ({ expression: value }) }],
+  });
   const disabled = patches
     .filter((patch: { disabled?: boolean }) => patch.disabled)
     .map((patch: { id: string }) => patch.id);
   // The cloud store replaces the local JSONL persistence; no other row is touched.
   assert.deepEqual(disabled, ['session-persistence-jsonl']);
+  assert.match(patches[0].disabled.expression, /desktopStartupStorage/);
   const [row] = patches.flatMap((patch: { insert?: unknown[] }) => patch.insert ?? []);
   const manifest = JSON.parse(await read('package.json'));
   assert.equal(row.name, manifest.name);

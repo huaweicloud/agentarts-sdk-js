@@ -1,14 +1,26 @@
 # Use AgentArts instead of local JSONL persistence.
-# Recommended: configure everything in the Desktop plugin's 设置 page after
-# install — saves are hot (the next request uses the new values, and an
-# unconfigured plugin wires itself within a second of the first save).
+# Desktop selects its storage provider at startup. Settings saved from the
+# Desktop form take effect for session storage after restarting the app.
 # Configure extraction and recall in Advanced settings or preset them here.
 # The API key is a credential reference by default (HUAWEICLOUD_SDK_MEMORY_API_KEY);
 # a literal key goes in the 设置 page, not in files.
 # Changing spaceId or actorId switches the data scope - see README.
 # For IAM and per-session identity configuration, see README.md.
 - id: session-persistence-jsonl
-  disabled: true
+  disabled: !!js |
+    (() => {
+      const profile = ctx.get('profileContext')
+      if (profile?.name !== 'desktop') return true
+      try {
+        const { createRequire } = process.getBuiltinModule('node:module')
+        const { join } = process.getBuiltinModule('node:path')
+        const { desktopStartupStorage } = createRequire(join(profile.dir, 'package.json'))('@huaweicloud/dsh-agentarts-memory/desktop-startup')
+        return desktopStartupStorage(ctx) === 'agentarts'
+      } catch {
+        ctx.logger.warn('AgentArts could not load the Desktop startup selector. Local session storage remains active.')
+        return false
+      }
+    })()
 - insert:
     - id: dsh-agentarts-memory
       name: '@huaweicloud/dsh-agentarts-memory'

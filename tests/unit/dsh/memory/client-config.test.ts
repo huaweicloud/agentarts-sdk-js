@@ -8,7 +8,7 @@ import { resolve } from 'node:path';
 // (window.__ModuleLoader__.load) compiled by scripts/build-client.mjs. These
 // tests run the built artifact through a stub module loader, the same wire
 // the browser walks: registration shape, slot injection, rendering paths,
-// and the hot save mutation (every field commits without a restart).
+// and the settings save mutation.
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -422,6 +422,49 @@ test('client caps the connection check at three seconds and never saves on timeo
   );
   assert.match(JSON.stringify(tree), /连接验证超时/);
   assert.equal(mutate.mock.calls.length, 0);
+});
+
+test('Desktop stages cloud activation in the validated settings save and prompts to restart', async () => {
+  vi.stubGlobal('dshDesktop', { protocolVersion: 1 });
+  vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
+  const check = vi.fn(async () => Response.json({ ok: true }));
+  vi.stubGlobal('fetch', check);
+  const mutate = vi.fn(async () => true);
+  const { renderBundle, setRerender, resetHooks, refresh, emitRemote, dispose } = mountComponent({
+    status: 'ready',
+    value: { desktopStorageStatus: { current: 'local', restartRequired: false } },
+    revision: 7,
+    writable: true,
+  }, mutate);
+  let tree = renderBundle();
+  setRerender(() => {
+    resetHooks();
+    tree = renderBundle();
+  });
+  const edit = (name: string, value: string) => {
+    const field = deepFind(tree, el => el.props?.name === name)!;
+    (field.props!.onChange as (event: { currentTarget: { value: string } }) => void)({
+      currentTarget: { value },
+    });
+  };
+  const submit = () => (tree.props!.onSubmit as (event: { preventDefault(): void }) => Promise<void>)({
+    preventDefault() {},
+  });
+  edit('spaceId', 'test-space');
+  edit('endpoint', 'https://memory.example');
+  edit('apiKey', 'fixture');
+  await submit();
+  assert.equal(check.mock.calls.length, 1);
+  assert.deepEqual(mutate.mock.calls[0], [[
+    { op: 'set', path: ['spaceId'], value: 'test-space' },
+    { op: 'set', path: ['endpoint'], value: 'https://memory.example' },
+    { op: 'set', path: ['apiKey'], value: 'fixture' },
+    { op: 'set', path: ['desktopSessionStorage'], value: 'agentarts' },
+  ], 7]);
+  assert.match(JSON.stringify(tree), /完全退出并重新打开 DSH Desktop/);
+  emitRemote('settings/document-updated', 'dsh-agentarts-memory', 8);
+  assert.equal(refresh.mock.calls.length, 0);
+  dispose();
 });
 
 test('IAM explains its launch requirements and omits API-key inputs', () => {

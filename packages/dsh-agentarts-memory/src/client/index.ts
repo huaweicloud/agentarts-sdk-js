@@ -6,8 +6,10 @@ import {
   CHECK_TIMEOUT_MS,
   CHECK_FIELDS,
   CHECK_ERRORS,
+  DESKTOP_STORAGE_FIELD,
   STATUS_PATH,
   type CheckError,
+  type DesktopStorageStatus,
 } from '../shared/connection-check.js';
 import { en, zh, type CopyKey, type Translate } from './locales.js';
 
@@ -81,6 +83,7 @@ export const FIELDS: readonly FieldSpec[] = [
   },
 ];
 
+const CONNECTION_FIELDS = new Set(FIELDS.map(field => field.key));
 type DraftValue = string | boolean | readonly string[];
 
 export type SettingsPathOp =
@@ -253,7 +256,7 @@ function MemoryRowConfig(props: SettingsProps): unknown {
   const [showKey, setShowKey] = react.useState(false);
   const [saving, setSaving] = react.useState(false);
   const [feedback, setFeedback] = react.useState<
-    'saved' | 'refused' | 'failed' | CheckError | undefined
+    'saved' | 'savedLocally' | 'restartSaved' | 'refused' | 'failed' | CheckError | undefined
   >(undefined);
   const state = react.useSyncExternalStore(props.subscribe, props.getSnapshot);
   const value = state.value;
@@ -286,7 +289,15 @@ function MemoryRowConfig(props: SettingsProps): unknown {
   const keyStored = props.hasSavedKey() || Boolean(storedAt(value, 'apiKey'));
   const keyStagedForRemoval = keyStored && draft.apiKey === '';
 
+  const desktop = storedAt(value, 'desktopStorageStatus') as DesktopStorageStatus | undefined;
+  const nextStorage = current(DESKTOP_STORAGE_FIELD) === 'local' ? 'local' : 'agentarts';
   const ops = buildOps(draft, value);
+  if (desktop && (
+    Object.hasOwn(draft, DESKTOP_STORAGE_FIELD) ||
+    (ops.length > 0 && storedAt(value, DESKTOP_STORAGE_FIELD) === undefined)
+  )) {
+    ops.push({ op: 'set', path: [DESKTOP_STORAGE_FIELD], value: nextStorage });
+  }
   const save = async (event: { preventDefault(): void }): Promise<void> => {
     event.preventDefault();
     if (ops.length === 0 || disabled) return;
@@ -294,13 +305,20 @@ function MemoryRowConfig(props: SettingsProps): unknown {
     setSaving(true);
     setFeedback(undefined);
     try {
-      const error = await checkConnection(draft);
+      const checkCloud = !desktop || nextStorage === 'agentarts';
+      const error = checkCloud ? await checkConnection(draft) : undefined;
       if (error) {
         setFeedback(error);
         return;
       }
       const accepted = await props.mutate(ops, state.revision);
-      setFeedback(accepted ? 'saved' : 'refused');
+      const committed = props.getSnapshot();
+      const applied = committed.revision !== state.revision
+        ? storedAt(committed.value, 'desktopStorageStatus') as DesktopStorageStatus | undefined
+        : undefined;
+      const restart = applied?.restartRequired ?? (desktop && (nextStorage !== desktop.current ||
+        (desktop.current === 'agentarts' && ops.some(op => CONNECTION_FIELDS.has(op.path.join('.'))))));
+      setFeedback(accepted ? (restart ? 'restartSaved' : checkCloud ? 'saved' : 'savedLocally') : 'refused');
       if (accepted) setDraft({});
     } catch {
       setFeedback('failed');
@@ -567,6 +585,24 @@ function MemoryRowConfig(props: SettingsProps): unknown {
     { 'data-agentarts-memory-settings': '', onSubmit: save },
     stylesheet,
     !state.writable ? h('p', { className: 'memory-notice', role: 'status' }, t('readOnly')) : null,
+    desktop ? h('div', { className: 'memory-field' },
+      h('label', { htmlFor: `${id}-storage` }, t('desktopStorage')),
+      h('select', {
+        id: `${id}-storage`,
+        name: DESKTOP_STORAGE_FIELD,
+        disabled,
+        value: nextStorage,
+        onChange: (event: { currentTarget: { value: string } }) =>
+          edit(DESKTOP_STORAGE_FIELD, event.currentTarget.value),
+      },
+      h('option', { value: 'agentarts' }, t('cloudStorage')),
+      h('option', { value: 'local' }, t('localStorage'))),
+      h('p', { className: 'memory-hint' },
+        t(desktop.current === 'local' ? 'usingLocalStorage' : 'usingCloudStorage')),
+      desktop.restartRequired && feedback !== 'restartSaved'
+        ? h('p', { className: 'memory-notice', role: 'status' }, t('restartPending'))
+        : null,
+    ) : null,
     !storedAt(value, 'spaceId') || !storedAt(value, 'endpoint')
       ? h('p', { className: 'memory-notice' }, t('setup'))
       : null,
@@ -628,7 +664,7 @@ function MemoryRowConfig(props: SettingsProps): unknown {
         {
           className: 'memory-hint',
           role: 'status',
-          'data-error': feedback && feedback !== 'saved' ? '' : undefined,
+          'data-error': feedback && !['saved', 'savedLocally', 'restartSaved'].includes(feedback) ? '' : undefined,
         },
         feedback ? t(feedback) : '',
       ),
@@ -704,7 +740,7 @@ export function apply(ctx: {
   sessions?: ClientSessions;
   remote?: ClientRemote;
   effect: (install: () => () => void) => unknown;
-}): void {
+}, config?: { desktopStorageStatus?: { get(): DesktopStorageStatus | undefined } }): void {
   ctx.effect(() => ctx.locale.register(LOCALE, { en, zh }));
 
   // Installing or saving this plugin can replace the Host's sessionPersistence
@@ -714,6 +750,11 @@ export function apply(ctx: {
   // host announces a plugin change, this plugin's settings change, or this
   // plugin's client half arrives after the initial list was already loaded.
   ctx.effect(() => {
+    // Desktop's provider is selected before startup and settings saves cannot
+    // replace it or change its session scope. Let DSH own its subscriptions.
+    const desktop = () => config?.desktopStorageStatus?.get() !== undefined ||
+      'dshDesktop' in globalThis;
+    if (desktop()) return () => {};
     const timers = new Set<ReturnType<typeof setTimeout>>();
     const wakes = new Set<() => void>();
     let disposed = false;
@@ -727,7 +768,7 @@ export function apply(ctx: {
     let need = false;
     let running = false;
     const requestRefresh = (): void => {
-      if (disposed) return;
+      if (disposed || desktop()) return;
       need = true;
       void runRefresh();
     };
@@ -762,7 +803,7 @@ export function apply(ctx: {
     // round that was already running when it arrived.
     let watchDeadline = 0;
     const watchReadiness = (): void => {
-      if (disposed) return;
+      if (disposed || desktop()) return;
       watchDeadline = Date.now() + HANDOFF_WAIT_MS;
       if (watching) return;
       watching = true;

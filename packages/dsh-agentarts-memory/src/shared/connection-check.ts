@@ -1,5 +1,12 @@
 export const CHECK_TIMEOUT_MS = 3000;
 
+export const DESKTOP_STORAGE_FIELD = 'desktopSessionStorage';
+export type DesktopStorage = 'local' | 'agentarts';
+export interface DesktopStorageStatus {
+  readonly current: DesktopStorage;
+  readonly restartRequired: boolean;
+}
+
 /** Only the changed connection fields cross the owner-only DSH route. */
 export const CHECK_PATH = '/api/dsh-agentarts-memory/check';
 export const CHECK_FIELDS = [

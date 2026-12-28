@@ -9,6 +9,7 @@
 import Schema from '@deepseek-ai/schemastery';
 
 import { registerConnectionCheck, REF_NAME } from './check-connection.js';
+import { configuredDesktopStorage, desktopStartupConnection, desktopStartupStorage } from './desktop-startup.js';
 import { createLogger } from './memory/log.js';
 import {
   type DeploymentConfig,
@@ -29,6 +30,11 @@ import { DshSessionPersistence } from './persistence/session-persistence.js';
 import { SessionJournal, EXTRACT_EVENT_TYPES } from './persistence/journal.js';
 import { createDshCodec } from './persistence/message-codec.js';
 import { DIALOGUE_EXTRACT_TYPES } from './shared/message-parts.js';
+import {
+  DESKTOP_STORAGE_FIELD,
+  type DesktopStorage,
+  type DesktopStorageStatus,
+} from './shared/connection-check.js';
 import { AgentArtsMemoryClient, resolveMemoryEndpoint } from './shared/agentarts-memory-client.js';
 import { CredentialProvider, MEMORY_API_KEY_ENV } from './shared/credential-provider.js';
 import {
@@ -93,11 +99,13 @@ export interface DshConfig extends Omit<
   identity?: {
     mode?: IdentityMode | Live<IdentityMode>;
   };
+  desktopSessionStorage?: Live<DesktopStorage>;
+  desktopStorageStatus?: Live<DesktopStorageStatus>;
   /**
    * The settings page's mirror of the host's extraction overrides. A volatile
    * reference: `apply` commits the launch-environment-derived value into it
    * and re-commits it after every volatile-only save (see
-   * {@link commitExtractionEnvironment}).
+   * {@link commitSettingsMirror}).
    */
   extractionEnvironment?: Live<{ enabled?: boolean; types?: string[] }>;
   extract?: {
@@ -203,10 +211,7 @@ function frozenSnapshot(value: unknown): unknown {
  * `loader/volatile-update` listener re-commits after each such save, keeping
  * the settings page's view pinned to the same source the runtime reads.
  */
-function commitExtractionEnvironment(
-  field: unknown,
-  value: { enabled?: boolean; types?: string[] },
-): void {
+function commitSettingsMirror(field: unknown, value: unknown): void {
   if (isVolatileRef(field)) field[VOLATILE_WRITE](frozenSnapshot(value));
 }
 
@@ -214,52 +219,54 @@ function commitExtractionEnvironment(
  * Settings namespace of this plugin's row: the id `cordis.patch.yml` inserts
  * and the key configuration surfaces address this plugin's config by.
  *
- * The connection fields are volatile so the DSH settings service can
- * update them in the running plugin. Operations read the current values
- * through accessors. On first setup, the plugin starts its services once
- * the required fields become available.
+ * Volatile fields remain writable in the DSH settings form. Desktop captures
+ * the connection at startup, while other profiles read live settings.
  */
 export const MEMORY_SETTINGS_NAMESPACE = 'dsh-agentarts-memory';
 
 export const Config = Schema.object({
+  [DESKTOP_STORAGE_FIELD]: Schema.union(['local', 'agentarts'])
+    .volatile()
+    .description('Session storage for the next Desktop process. Changes require restarting Desktop.'),
+  desktopStorageStatus: Schema.any().volatile(),
   endpoint: Schema.string()
     .volatile()
     .description(
-      `AgentArts memory data-plane endpoint, e.g. https://memory.cn-southwest-2.huaweicloud-agentarts.com (or ${ENV_ENDPOINT}). Live: saving applies to subsequent requests.`,
+      `AgentArts memory data-plane endpoint, e.g. https://memory.cn-southwest-2.huaweicloud-agentarts.com (or ${ENV_ENDPOINT}). Desktop applies changes after restart.`,
     ),
   spaceId: Schema.string()
     .volatile()
     .description(
-      `AgentArts memory Space ID from the console (or ${ENV_SPACE_ID}). Data-scope key: switching it moves subsequent reads and writes to another Space — existing sessions and memories stay in the old Space and become invisible until you switch back. Live: saving applies to subsequent requests.`,
+      `AgentArts memory Space ID from the console (or ${ENV_SPACE_ID}). Session history stays in its original Space. Desktop applies changes after restart.`,
     ),
   authType: Schema.union(['API_KEY', 'IAM'])
     .default('API_KEY')
     .volatile()
     .description(
-      'AgentArts memory data-plane authentication (IAM requires an HTTPS endpoint). Live: saving applies to subsequent requests.',
+      'AgentArts memory data-plane authentication (IAM requires an HTTPS endpoint). Desktop applies changes after restart.',
     ),
   apiKey: Schema.string()
     .role('secret')
     .volatile()
     .description(
-      'Literal AgentArts memory API key; prefer apiKeyEnv so no secret enters configuration files. Live: saving commits without a restart.',
+      'Literal AgentArts memory API key. Prefer a credential reference. Desktop applies changes after restart.',
     ),
   apiKeyEnv: Schema.string()
     .role('credential-ref')
     .default(MEMORY_API_KEY_ENV)
     .volatile()
     .description(
-      `Credential reference resolved per request through the credentials service and the launch environment; defaults to ${MEMORY_API_KEY_ENV}. Live: saving commits without a restart.`,
+      `Credential reference resolved per request; defaults to ${MEMORY_API_KEY_ENV}. Desktop applies reference changes after restart.`,
     ),
   actorId: Schema.string()
     .volatile()
     .description(
-      `Static actor id, overridden by AGENTARTS_MEMORY_USER_ID; default (${DEFAULT_ACTOR_ID}). Memories are isolated per user, so switching it switches the visible scope. Live: saving applies to subsequent requests.`,
+      `Static actor id, overridden by AGENTARTS_MEMORY_USER_ID; default (${DEFAULT_ACTOR_ID}). Desktop applies changes after restart.`,
     ),
   assistantId: Schema.string()
     .volatile()
     .description(
-      'Platform assistant id stamped on sessions and messages (default dsh); keep it the same when reading back what was written. Live: saving applies to subsequent requests.',
+      'Platform assistant id stamped on sessions and messages (default dsh). Desktop applies changes after restart.',
     ),
   identity: Schema.object({
     mode: Schema.union(['static', 'provider'])
@@ -269,7 +276,7 @@ export const Config = Schema.object({
         'static: use AGENTARTS_MEMORY_USER_ID, then actorId, then ' +
           `${DEFAULT_ACTOR_ID}. provider: resolve the actor per DSH session id from the ` +
           `"${MEMORY_IDENTITY_SERVICE}" Cordis service (MemoryIdentityProvider); unresolvable ` +
-          'or conflicting identities refuse the operation instead of falling back. Live: saving applies to subsequent requests.',
+          'or conflicting identities refuse the operation instead of falling back. Desktop applies changes after restart.',
       ),
   }).description('How the platform identity of a session is selected.'),
   extractionEnvironment: Schema.any()
@@ -422,8 +429,6 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
       },
       config,
     );
-  const { spaceId, actorId, assistantId } = readMemoryConfig();
-
   // The settings page must show the extraction overrides the RUNTIME will
   // actually apply — resolved from the same launch-environment snapshot, not
   // from the process environment the schema default could see at import
@@ -443,23 +448,50 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
       return {};
     }
   };
-  commitExtractionEnvironment(config.extractionEnvironment, readExtractionForSettings());
+  commitSettingsMirror(config.extractionEnvironment, readExtractionForSettings());
   const reseedExtractionEnvironment = (paths: readonly (readonly string[])[]): void => {
     if (paths.some((path) => path[0] === 'extractionEnvironment'))
-      commitExtractionEnvironment(config.extractionEnvironment, readExtractionForSettings());
+      commitSettingsMirror(config.extractionEnvironment, readExtractionForSettings());
   };
   ctx.on?.('loader/volatile-update', reseedExtractionEnvironment);
 
-  // The API key is a credential *reference* (credentialRef parity): the value
-  // never enters configuration files, and resolution is per request — a key
-  // stored or rotated through the credentials service reaches the next
-  // request without restarting this plugin. Both the literal key and the
-  // reference are live fields: a settings save commits them into the running
-  // fiber's references, and the reader below sees the new value immediately.
-  const apiKeyRefNow = (): string =>
-    (liveOf(config.apiKeyEnv)?.trim() || MEMORY_API_KEY_ENV).trim();
+  const desktopStorage = desktopStartupStorage(ctx);
+  const savedConnection = () => ({
+    endpoint: envOf(ENV_ENDPOINT)?.trim() || liveOf(config.endpoint)?.trim() || '',
+    spaceId: envOf(ENV_SPACE_ID)?.trim() || liveOf(config.spaceId)?.trim() || '',
+    authType: liveOf(config.authType) ?? 'API_KEY',
+    apiKey: liveOf(config.apiKey)?.trim() || '',
+    apiKeyEnv: liveOf(config.apiKeyEnv)?.trim() || MEMORY_API_KEY_ENV,
+    identityMode: liveOf(config.identity?.mode) ?? 'static',
+    actorId: envOf(ENV_USER_ID)?.trim() || liveOf(config.actorId)?.trim() || DEFAULT_ACTOR_ID,
+    assistantId: liveOf(config.assistantId)?.trim() || 'dsh',
+  });
+  // Desktop keeps one storage destination for the lifetime of the process.
+  // Credentials stored behind the same reference can still rotate normally.
+  const startupConnection = desktopStorage === 'agentarts'
+    ? desktopStartupConnection(ctx, savedConnection())
+    : undefined;
+  const runtimeConnection = () => startupConnection ?? savedConnection();
+  const publishDesktopStorage = (): void => {
+    if (!desktopStorage) return;
+    const saved = savedConnection();
+    const desired = configuredDesktopStorage({
+      ...saved,
+      apiKeyEnv: liveOf(config.apiKeyEnv),
+      [DESKTOP_STORAGE_FIELD]: liveOf(config.desktopSessionStorage),
+    }, envOf);
+    const changed = startupConnection !== undefined &&
+      (Object.keys(saved) as Array<keyof typeof saved>).some(key => saved[key] !== startupConnection[key]);
+    commitSettingsMirror(config.desktopStorageStatus, {
+      current: desktopStorage,
+      restartRequired: desired !== desktopStorage || changed,
+    } satisfies DesktopStorageStatus);
+  };
+  publishDesktopStorage();
+  if (desktopStorage) ctx.on?.('loader/volatile-update', publishDesktopStorage);
+  const apiKeyRefNow = (): string => runtimeConnection().apiKeyEnv;
   const apiKeyRef = apiKeyRefNow();
-  if (!REF_NAME.test(apiKeyRef))
+  if (desktopStorage !== 'local' && !REF_NAME.test(apiKeyRef))
     throw new Error(`apiKeyEnv "${apiKeyRef}" is not a credential reference name`);
   const credentials = serviceOf(ctx, 'credentials') as
     | {
@@ -477,7 +509,7 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     return envOf(reference)?.trim() || undefined;
   };
   const resolveApiKey = async (): Promise<string | undefined> =>
-    liveOf(config.apiKey)?.trim() || resolveKey(apiKeyRefNow());
+    runtimeConnection().apiKey || resolveKey(apiKeyRefNow());
   const apiKeyConfigured = async (): Promise<boolean> => {
     if (liveOf(config.apiKey)?.trim()) return true;
     if (credentials?.describe !== undefined) {
@@ -490,15 +522,9 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     return Boolean(envOf(apiKeyRefNow())?.trim());
   };
 
-  // Live (volatile) readers: a settings save commits into the running
-  // fiber's references, and every reader below re-reads through `.get()`, so
-  // an edit reaches the next request with no restart (house-style
-  // `resolveOptions`). The environment keeps its override precedence.
-  const liveSpaceId = (): string =>
-    envOf(ENV_SPACE_ID)?.trim() || liveOf(config.spaceId)?.trim() || '';
-  const liveEndpointSource = (): string =>
-    envOf(ENV_ENDPOINT)?.trim() || liveOf(config.endpoint)?.trim() || '';
-  const liveAuthType = (): 'API_KEY' | 'IAM' => liveOf(config.authType) ?? 'API_KEY';
+  const liveSpaceId = (): string => runtimeConnection().spaceId;
+  const liveEndpointSource = (): string => runtimeConnection().endpoint;
+  const liveAuthType = (): 'API_KEY' | 'IAM' => runtimeConnection().authType;
   const liveEndpoint = (): URL => {
     const url = resolveMemoryEndpoint(liveEndpointSource());
     if (liveAuthType() === 'IAM' && url.protocol !== 'https:') {
@@ -515,9 +541,9 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     current: () => ({
       endpoint: liveOf(config.endpoint),
       spaceId: liveOf(config.spaceId),
-      authType: liveAuthType(),
+      authType: savedConnection().authType,
       apiKey: liveOf(config.apiKey),
-      apiKeyEnv: apiKeyRefNow(),
+      apiKeyEnv: savedConnection().apiKeyEnv,
       'identity.mode': liveOf(config.identity?.mode),
     }),
     overrides: () => ({
@@ -527,6 +553,7 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     resolveKey,
     hasProvider: () => typeof serviceOf(ctx, MEMORY_IDENTITY_SERVICE)?.resolve === 'function',
   }, { isReady: () => persistenceReady.value });
+  if (desktopStorage === 'local') return;
   const configurationMissing = (): string[] => {
     const missing: string[] = [];
     if (liveSpaceId() === '')
@@ -541,16 +568,17 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
   const fullyConfigured = async (): Promise<boolean> =>
     configurationMissing().length === 0 && (liveAuthType() === 'IAM' || (await apiKeyConfigured()));
 
-  // One identity policy, live: identity.mode/actorId/assistantId edits govern
-  // every subsequent resolution. Provider mode resolves the host service per
-  // call, so a missing service surfaces per operation instead of failing startup.
+  // Keep persistence, extraction, and recall on the same identity policy.
   const identities = new SessionIdentities({
-    live: () => ({
-      mode: liveOf(config.identity?.mode) ?? 'static',
-      actorId: envOf(ENV_USER_ID)?.trim() || liveOf(config.actorId)?.trim() || DEFAULT_ACTOR_ID,
-      assistantId: liveOf(config.assistantId)?.trim() || 'dsh',
-      provider: { resolve: (id: string) => memoryIdentityService(ctx).resolve(id) },
-    }),
+    live: () => {
+      const { identityMode, actorId, assistantId } = runtimeConnection();
+      return {
+        mode: identityMode,
+        actorId,
+        assistantId,
+        provider: { resolve: (id: string) => memoryIdentityService(ctx).resolve(id) },
+      };
+    },
   });
   const credentialProvider = new CredentialProvider({
     authType: liveAuthType,
@@ -559,7 +587,7 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
   const authenticationSelection = (): readonly string[] => {
     const mode = liveAuthType();
     if (mode === 'IAM') return [mode];
-    const literal = liveOf(config.apiKey)?.trim();
+    const literal = runtimeConnection().apiKey;
     return literal ? [mode, 'literal', literal] : [mode, 'reference', apiKeyRefNow()];
   };
   const client = new AgentArtsMemoryClient(
@@ -568,7 +596,8 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     credentialProvider,
     authenticationSelection,
   );
-  const codec = createDshCodec(actorId.trim() !== '' ? { actorId, assistantId } : undefined);
+  const { actorId, assistantId } = runtimeConnection();
+  const codec = createDshCodec({ actorId, assistantId });
 
   // The wiring below registers the persistence service and the memory
   // features. It runs immediately when the live configuration is complete,
@@ -578,7 +607,7 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
   const wire = async (): Promise<void> => {
     // Fail fast when the live settings ask for provider mode the host cannot
     // serve (hot switches made later surface per operation instead).
-    if ((liveOf(config.identity?.mode) ?? 'static') === 'provider') memoryIdentityService(ctx);
+    if (runtimeConnection().identityMode === 'provider') memoryIdentityService(ctx);
     const readExtraction = () => extractOptions(config.extract, launchEnvironmentSnapshot);
     readExtraction(); // Validate the environment and settings before registering persistence.
     const journal = new SessionJournal(client, codec, {
@@ -658,6 +687,12 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     }
   };
 
+  if (desktopStorage === 'agentarts') {
+    // Boot picked the configured cloud provider. If its credentials are later
+    // unavailable, report the cloud error rather than switching to local writes.
+    await wire();
+    return;
+  }
   const missing = [
     ...configurationMissing(),
     ...(liveAuthType() === 'API_KEY' && !(await apiKeyConfigured())
