@@ -163,10 +163,12 @@ export function renderPreferenceBlock(
 ): RenderedPreference {
   const selected = selectPreferences(hits);
   if (!selected.length) return { block: '', included: [], refs: [] };
+  // The budget measures the preference lines only — the header is scaffolding
+  // and never displaces a preference.
   const budgetChars = Math.max(120, Math.round(limits.tokenBudget * CHARS_PER_TOKEN));
   const fragments: PositionedFragment[] = [];
   const included: MemoryHit[] = [];
-  let used = PREFERENCE_HEADER.length;
+  let used = 0;
   for (const hit of selected) {
     const text = `- (${hit.strategyType || 'user_preference'}) ${hit.content}`;
     if (used + text.length + 1 > budgetChars) continue;

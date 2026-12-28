@@ -165,7 +165,14 @@ export function renderRecallBlock(
   return fitFragments(header, usable, budgetChars, true);
 }
 
-/** Fit fragments under a character budget, skipping what does not fit. */
+/**
+ * Fit fragments under a character budget, skipping what does not fit.
+ *
+ * The budget measures the hit content only — the header is scaffolding, not
+ * recalled material, so it never displaces a hit. A hit that alone exceeds
+ * the whole budget is still not injected (a truncated memory can mislead);
+ * the guarantee is that the budget buys recalled content, never scaffolding.
+ */
 function fitFragments(
   header: string,
   hits: MemoryHit[],
@@ -174,7 +181,7 @@ function fitFragments(
 ): RenderedRecall {
   const fragments: PositionedFragment[] = [];
   const included: MemoryHit[] = [];
-  let used = header.length;
+  let used = 0;
   for (const hit of hits) {
     const text = renderMemory(hit, withScore);
     // A hit that does not fit does not end the sweep: shorter, lower-ranked

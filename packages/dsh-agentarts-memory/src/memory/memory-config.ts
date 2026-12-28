@@ -7,7 +7,7 @@ export const MEMORY_LIMITS = {
   recallTimeoutMs: { fallback: 1000, min: 100, max: 120000 },
   topK: { fallback: 5, min: 1, max: 50 },
   minScore: { fallback: 0.35, min: 0, max: 1 },
-  tokenBudget: { fallback: 600, min: 64, max: 8000 },
+  tokenBudget: { fallback: 600, min: 50, max: 8000 },
   cacheMs: { fallback: 60000, min: 0, max: 3600000 },
   minQueryChars: { fallback: 8, min: 0, max: 2000 },
   preferenceTokenBudget: { fallback: 150, min: 0, max: 8000 },

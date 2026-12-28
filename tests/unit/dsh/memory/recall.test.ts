@@ -77,12 +77,35 @@ test('renderRecallBlock respects the token budget', () => {
   }));
   const budget = { tokenBudget: 100, minScore: 0 };
   const { block, included } = renderRecallBlock(hits, budget);
-  assert.ok(block.length <= 100 * CHARS_PER_TOKEN, `block ${block.length} chars exceeds budget`);
+  // The budget measures the hit content: the header is scaffolding and may
+  // put the whole block past budgetChars, but never the recalled material.
+  const body = block.split('\n').slice(1).join('\n');
+  assert.ok(
+    body.length <= 100 * CHARS_PER_TOKEN,
+    `hit content ${body.length} chars exceeds budget`,
+  );
   const kept = block.split('\n').length - 1;
   assert.ok(kept > 0 && kept < hits.length, `expected truncation, kept ${kept}`);
   // Only the emitted hits may be marked as injected; the rest stay eligible.
   assert.equal(included.length, kept);
   assert.ok(included.every((hit) => block.includes(hit.content)));
+});
+
+test('a minimal budget still recalls a typical short hit — the header never consumes it', () => {
+  const hits = [
+    { content: 'a'.repeat(300), score: 0.91 },
+    { content: 'a typical short memory fact', score: 0.5 },
+  ];
+  // 50 tokens is the configured minimum: 150 chars of hit content. The
+  // header (185 chars) used to consume the whole budget, admitting no hit.
+  const { block, included, refs } = renderRecallBlock(hits, {
+    tokenBudget: 50,
+    minScore: 0,
+  });
+  assert.match(block, /a typical short memory fact/, 'the short hit is recalled');
+  assert.doesNotMatch(block, /a{300}/, 'the over-budget hit stays out');
+  assert.equal(included.length, 1);
+  assert.equal(refs.length, 1);
 });
 
 test('renderRecallBlock returns positioned refs matching the emitted text (RFC 0001)', () => {
@@ -286,7 +309,9 @@ test('renderPreferenceBlock omits score prefixes and fits the token budget', () 
     id: `p${i}`,
   }));
   const { block, included, refs } = renderPreferenceBlock(many, { tokenBudget: 150 });
-  assert.ok(block.length <= 150 * CHARS_PER_TOKEN, `block ${block.length} chars exceeds budget`);
+  // The budget measures the preference lines; the header is scaffolding.
+  const body = block.split('\n').slice(1).join('\n');
+  assert.ok(body.length <= 150 * CHARS_PER_TOKEN, `lines ${body.length} chars exceeds budget`);
   assert.match(block.split('\n')[1]!, /- \(user_preference\)/);
   assert.doesNotMatch(block, /\[0\.90\]/);
   assert.ok(included.length > 1 && included.length < many.length, 'expected truncation');
