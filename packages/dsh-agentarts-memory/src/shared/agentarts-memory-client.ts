@@ -115,6 +115,19 @@ class AgentArtsMemoryService extends MemoryHttpService {
   }
 }
 
+/**
+ * A pinned search whose backend the live settings switched away from before
+ * the request was dispatched. Not a transport fault: the memory layer maps it
+ * to a non-transient (conflict) failure, so it never parks a cooldown scope
+ * or logs as a network error. `name` is what `classifyFailure` reads.
+ */
+export class MemoryNamespaceSwitchError extends Error {
+  constructor() {
+    super('The memory backend was switched while this search was starting; it was not sent');
+    this.name = 'MemoryNamespaceSwitchError';
+  }
+}
+
 function requestError(error: MemoryAPIException, retryAfter: string | null): SessionStoreError {
   const { statusCode: status, errorCode: code, errorMsg } = error;
   let kind: SessionStoreError['kind'] = 'request_failed';
@@ -271,9 +284,46 @@ export class AgentArtsMemoryClient {
    *
    * @param body - search request body (`MemorySearchFilter` shape)
    * @param signal - cancellation carrying the caller's deadline
+   * @param target - optionally pin this request to one backend (endpoint +
+   *   space) captured when the caller captured its cooldown/cache namespace.
+   *   A live settings switch mid-flight would otherwise send the request to
+   *   whichever backend the credential await resolves under, while the
+   *   caller attributes the outcome to the old one. If the live backend moved
+   *   before this request is dispatched, the send is refused with
+   *   {@link MemoryNamespaceSwitchError} — a dedicated non-transient error,
+   *   never a network failure. Pinned to `null` the request reads the backend
+   *   live, as before.
    */
-  searchMemories(body: RequestBody, signal?: AbortSignal): Promise<any> {
-    return this.#request('POST', '/memories/search', body, false, signal, 1);
+  searchMemories(
+    body: RequestBody,
+    signal?: AbortSignal,
+    target?: { endpoint: URL; space: string } | null,
+  ): Promise<any> {
+    return this.#request('POST', '/memories/search', body, false, signal, 1, target);
+  }
+
+  /**
+   * The backend (endpoint + space) this instance would send to right now, as
+   * the pin callers pass to {@link searchMemories}.
+   */
+  currentTarget(): { endpoint: URL; space: string } {
+    return { endpoint: this.#endpointOf(), space: this.#spaceOf() };
+  }
+
+  /** Whether the live settings moved away from the pinned backend. */
+  #namespaceSwitched(target: { endpoint: URL; space: string }): boolean {
+    const current = this.currentTarget();
+    return (
+      current.endpoint.origin !== target.endpoint.origin || current.space !== target.space
+    );
+  }
+
+  /**
+   * The cooldown/cache namespace of one backend target, as consumed by the
+   * memory features: endpoint origin + the space path.
+   */
+  static namespaceOf(target: { endpoint: URL; space: string }): string {
+    return target.endpoint.origin + '/v1/core/spaces/' + pathSegment(target.space);
   }
 
   /**
@@ -292,6 +342,7 @@ export class AgentArtsMemoryClient {
     retry = false,
     signal?: AbortSignal,
     maxAttempts: number = MAX_ATTEMPTS,
+    target?: { endpoint: URL; space: string } | null,
   ): Promise<any> {
     const bytes = body === undefined ? undefined : JSON.stringify(body);
     // Retry only what repeating cannot corrupt: idempotent reads, and message
@@ -305,7 +356,7 @@ export class AgentArtsMemoryClient {
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
       try {
-        return await this.#requestOnce(method, path, bytes, signal);
+        return await this.#requestOnce(method, path, bytes, signal, target);
       } catch (error) {
         if (
           !(error instanceof SessionStoreError) ||
@@ -336,12 +387,34 @@ export class AgentArtsMemoryClient {
     path: string,
     bytes: string | undefined,
     signal: AbortSignal | undefined,
+    target?: { endpoint: URL; space: string } | null,
   ): Promise<any> {
+    // A pinned search holds its captured backend across the credential await:
+    // if the live settings moved on before the request is even dispatched, the
+    // old namespace must not receive the (possibly re-issued) credentials, and
+    // the caller attributed its cooldown/cache entry to it — so the send is
+    // refused with a dedicated non-transient error instead of being delivered.
+    if (target && this.#namespaceSwitched(target)) throw new MemoryNamespaceSwitchError();
+    // Read the live backend after the credentials resolve: an unpinned request
+    // (the journal's writes and reads) keeps its historical behavior of writing
+    // to whichever backend is current when the send happens, and a rotated
+    // credential pair that arrives with a settings change is never split onto
+    // a stale endpoint.
     const credentials = await this.#credentialProvider.getCredentials(signal);
-    const service = new AgentArtsMemoryService(this.#origin, credentials, signal);
+    // A pinned search may have spent its whole caller deadline inside that
+    // await — a credential provider is free to ignore the signal. Once the
+    // budget is spent, the request must not enter the network path with
+    // credentials that arrived after expiry; the fetch would refuse to start
+    // anyway. Limited to pinned searches so the journal's paths (no target)
+    // keep their behavior exactly.
+    if (target) signal?.throwIfAborted();
+    const endpoint = target ? target.endpoint : this.#endpointOf();
+    const spacePath = target ? '/v1/core/spaces/' + pathSegment(target.space) : this.#spacePath;
+    if (target && this.#namespaceSwitched(target)) throw new MemoryNamespaceSwitchError();
+    const service = new AgentArtsMemoryService(endpoint.origin, credentials, signal);
     try {
       // Use the wire payload to preserve seq, skip_extract and native message parts.
-      const result = await service._makeRequest(method, this.#spacePath + path, { data: bytes });
+      const result = await service._makeRequest(method, spacePath + path, { data: bytes });
       return service.response?.status === 204 ? undefined : result;
     } catch (error) {
       signal?.throwIfAborted();

@@ -18,14 +18,14 @@ interface RecordedRequest {
 /**
  * Start a stub server that records requests and answers with one canned body.
  *
- * @param options - status, body, delay, extra headers, and a per-request body
- *   override keyed by the request url
+ * @param options - status (fixed or per-request function), body, delay, extra
+ *   headers, and a per-request body override keyed by the request url
  */
 export async function startStub(
   options: {
-    status?: number;
+    status?: number | (() => number);
     body?: unknown;
-    delayMs?: number;
+    delayMs?: number | ((url: string | undefined) => number);
     headers?: Record<string, string>;
     responseFor?: (url: string | undefined, body: any) => unknown;
   } = {},
@@ -49,17 +49,20 @@ export async function startStub(
         body: requestBody,
       });
       const send = () => {
-        response.writeHead(status, {
+        const current = typeof status === 'function' ? status() : status;
+        response.writeHead(current, {
           'content-type': 'application/json',
           ...(options.headers ?? {}),
         });
         response.end(
-          status === 204
+          current === 204
             ? undefined
             : JSON.stringify(options.responseFor?.(request.url, requestBody) ?? body),
         );
       };
-      if (options.delayMs !== undefined) setTimeout(send, options.delayMs);
+      const delay =
+        typeof options.delayMs === 'function' ? options.delayMs(request.url) : options.delayMs;
+      if (delay !== undefined) setTimeout(send, delay);
       else send();
     });
   });

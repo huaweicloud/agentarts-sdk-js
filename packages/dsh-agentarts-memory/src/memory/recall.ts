@@ -43,10 +43,14 @@ import type { ResolvedMemoryConfig } from './memory-config.js';
 import type { MemoryHit, SearchBodyOptions } from './search-shape.js';
 import { buildSearchBody, normalizeSearchResponse } from './search-shape.js';
 import { SearchCache } from './search-cache.js';
+import { SearchCooldown } from './search-throttle.js';
+import { classifyFailure } from './failure.js';
+import { createDiagnosticLogger } from './log.js';
 import { composeQuery, isExplicitFollowUp, LOOKBACK_LIMIT, LOOKBACK_WINDOW } from './query.js';
 import { PREFERENCE_TOP_K, renderPreferenceBlock, selectPreferences } from './preferences.js';
+import { within } from './abort.js';
 import { identityKey, type SessionIdentities } from '../shared/identity.js';
-import type { AgentArtsMemoryClient } from '../shared/agentarts-memory-client.js';
+import { AgentArtsMemoryClient } from '../shared/agentarts-memory-client.js';
 import type { CordisContext } from '../types.js';
 
 /** Rough characters-per-token ratio used for the injection budget (conservative). */
@@ -214,22 +218,6 @@ export function createRecallMessage(text: string, refs: readonly MemoryRef[] = [
   return Object.freeze(message);
 }
 
-/** Bound non-cancellable provider and Session reads as well as HTTP requests. */
-async function within<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-  let rejectWait!: (reason: unknown) => void;
-  const expired = new Promise<never>((_, reject) => {
-    rejectWait = reject;
-  });
-  const abort = () => rejectWait(signal.reason);
-  signal.addEventListener('abort', abort, { once: true });
-  if (signal.aborted) abort();
-  try {
-    return await Promise.race([work, expired]);
-  } finally {
-    signal.removeEventListener('abort', abort);
-  }
-}
-
 /**
  * Register the `agent/pre-step` waterfall.
  *
@@ -238,6 +226,7 @@ async function within<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
  * @param config - resolved configuration
  * @param context - shared view of committed recall and search messages
  * @param identities - the plugin's platform-identity policy
+ * @param cooldown - the search cooldown shared with the explicit search tool
  */
 export function applyRecall(
   ctx: CordisContext,
@@ -245,35 +234,90 @@ export function applyRecall(
   config: ResolvedMemoryConfig,
   context: RecallContext,
   identities: SessionIdentities,
+  cooldown: SearchCooldown = new SearchCooldown(),
 ): void {
   /** Identity + full search options → hits (RFC 0002), behind the TTL cache. */
   const cache = new SearchCache(config.recall.cacheMs);
+  // Parked scopes skip the request entirely — recall never waits on a
+  // cooldown, it just goes without memory for one turn.
+  const diagnostics = createDiagnosticLogger(ctx, 'dsh-agentarts-memory');
 
   const search = async (
     identity: { actorId: string; assistantId?: string },
     options: SearchBodyOptions,
     signal: AbortSignal,
+    backend: { namespace: string; target: { endpoint: URL; space: string } },
   ): Promise<MemoryHit[]> => {
     signal.throwIfAborted();
-    const key = SearchCache.key(identity, options);
+    // All reads and writes of the success cache are namespaced: after a hot
+    // endpoint/space switch the same identity + query never reuses the
+    // previous namespace's data.
+    const key = backend.namespace + '\n' + SearchCache.key(identity, options);
     const cached = cache.get<MemoryHit>(key);
     if (cached !== undefined) return cached;
-    // Recall owns its deadline explicitly: the search sits in front of the
-    // model, so it gets the short `recall.timeoutMs`, not the operator
-    // timeout, and one HTTP attempt — a retry would only extend the wait.
+    const admission = cooldown.acquire(backend.namespace, identity);
+    if (!admission.ok) return [];
+    // The request is pinned to the backend this round captured, so it lands
+    // on the namespace its cache entry and cooldown scope belong to even if
+    // the live settings switch mid-flight.
     const body = buildSearchBody({
       ...options,
       actorId: identity.actorId,
       assistantId: identity.assistantId,
     });
-    const payload = await client.searchMemories(body, signal);
+    // The admission's lifetime is exactly one HTTP attempt: it is reported at
+    // the first outcome and again (idempotently) in the finally, so a
+    // post-HTTP throw, an interrupt between awaits, or a credential provider
+    // that ignores the signal and never settles can never strand the probe.
+    let reported = false;
+    const settle = (outcome: Parameters<typeof admission.report>[0]) => {
+      if (reported) return;
+      reported = true;
+      admission.report(outcome);
+    };
+    let payload: unknown;
+    try {
+      // The client forwards the signal into fetch, but the credential await
+      // in front of the wire may ignore it and never settle: racing the
+      // attempt against the signal guarantees the finally below runs, so the
+      // probe is settled even then.
+      payload = await within(client.searchMemories(body, signal, backend.target), signal);
+      // The HTTP attempt succeeded: free the probe now, before the local
+      // normalize/abort work, so a post-HTTP abort or a throwing read never
+      // keeps the scope occupied for the next turn.
+      settle({ kind: 'success' });
+    } catch (error) {
+      // Cancellation is decided by the actual signal state, not the error
+      // name: a caller that aborted with a custom reason must not be
+      // classified as a network failure.
+      if (signal.aborted) {
+        // A local deadline expiry or a caller cancellation is not a backend
+        // fault: no cooldown, no diagnostic — the next turn simply retries.
+        settle({ kind: 'cancelled' });
+        throw classifyFailure(error, 'recall search');
+      }
+      const failure = classifyFailure(error, 'recall search');
+      settle({
+        kind: 'failure',
+        code: failure.code,
+        ...(failure.retryAt !== undefined && { retryAt: failure.retryAt }),
+      });
+      diagnostics.warn(
+        `recall search failed: category=${failure.code}` +
+          (failure.status !== undefined ? ` status=${failure.status}` : '') +
+          (failure.backendCode !== undefined ? ` code=${failure.backendCode}` : ''),
+      );
+      throw failure;
+    } finally {
+      settle({ kind: 'cancelled' });
+    }
     signal.throwIfAborted();
     const hits = normalizeSearchResponse(payload);
     cache.set(key, hits);
     return hits;
   };
 
-  /** Preference checked-state, per session and identity (RFC 0005). */
+  /** Preference checked-state, per session, identity and namespace (RFC 0005). */
   interface PreferenceCheck {
     at: number;
     refs: MemoryRef[];
@@ -284,8 +328,11 @@ export function applyRecall(
   const preferenceDue = async (
     session: Session | undefined,
     identity: { actorId: string; assistantId?: string },
+    namespace: string,
   ): Promise<boolean> => {
-    const key = identityKey(identity);
+    // The checked state is namespaced: after a hot endpoint/space switch the
+    // preferences of the new namespace are re-read even within the old TTL.
+    const key = namespace + '\n' + identityKey(identity);
     const states = session ? checkedBySession.get(session) : checkedSessionless;
     const state = states?.get(key);
     if (!state) return true;
@@ -359,12 +406,20 @@ export function applyRecall(
       const limit = AbortSignal.timeout(ms);
       const deadline = payload.signal ? AbortSignal.any([payload.signal, limit]) : limit;
       deadline.throwIfAborted();
+      // Cancellation and a local budget expiry are not backend faults: check
+      // the host signal before any identity work, and let the deadline fire
+      // without parking or logging (the search path distinguishes them).
+      if (payload.signal?.aborted) return decision;
       const retrieval = AbortSignal.any([
         deadline,
         AbortSignal.timeout(ms - Math.min(50, Math.ceil(ms / 10))),
       ]);
       const identity = await within(identities.searchIdentity(sessionId), retrieval);
       if (!identity || retrieval.aborted) return decision;
+      // One backend snapshot for the whole round: cache reads and writes,
+      // cooldown scopes and the request target all refer to this namespace.
+      const target = client.currentTarget();
+      const backend = { namespace: AgentArtsMemoryClient.namespaceOf(target), target };
 
       // Search the admitted user input only. Other listeners can redact text
       // or append runtime context that must not become a search query.
@@ -379,15 +434,17 @@ export function applyRecall(
       const loadPreferences = async () => {
         if (config.recall.preferenceTokenBudget <= 0) return undefined;
         const options = { topK: PREFERENCE_TOP_K, strategyType: 'user_preference', rerank: false };
-        if (!(await preferenceDue(session, identity))) {
+        if (!(await preferenceDue(session, identity, backend.namespace))) {
           // Compare with visible corrections without injecting any further
           // preferences that did not fit on the first turn.
           return {
             due: false,
-            hits: cache.get<MemoryHit>(SearchCache.key(identity, options)) ?? [],
+            hits:
+              cache.get<MemoryHit>(backend.namespace + '\n' + SearchCache.key(identity, options)) ??
+              [],
           };
         }
-        return { due: true, hits: await search(identity, options, retrieval) };
+        return { due: true, hits: await search(identity, options, retrieval, backend) };
       };
       const loadTask = async () => {
         let query = composeQuery(userText);
@@ -404,6 +461,7 @@ export function applyRecall(
             rerank: config.rerank,
           },
           retrieval,
+          backend,
         );
       };
       const [preferenceRead, recalled] = await Promise.all([
@@ -478,8 +536,18 @@ export function applyRecall(
         deadline.aborted
       )
         return decision;
+      // The round's backend must still be current: data fetched from a
+      // namespace the operator just switched away from must not reach the
+      // session under the new namespace's identity.
+      const current = client.currentTarget();
+      if (
+        current.endpoint.origin !== backend.target.endpoint.origin ||
+        current.space !== backend.target.space
+      ) {
+        return decision;
+      }
       if (preference.block !== '') {
-        const key = identityKey(identity);
+        const key = backend.namespace + '\n' + identityKey(identity);
         if (session) {
           const states = checkedBySession.get(session) ?? new Map<string, PreferenceCheck>();
           states.set(key, { at: Date.now(), refs: preference.refs });

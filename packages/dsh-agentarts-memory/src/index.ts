@@ -22,6 +22,7 @@ import {
 import { RecallContext } from './memory/context.js';
 import { applyRecall } from './memory/recall.js';
 import { TOOLS_PROMPT, applyTools, MEMORY_TOOL_NAMES } from './memory/tools.js';
+import { SearchCooldown } from './memory/search-throttle.js';
 import { MemoryToolOrigin } from './memory/tool-origin.js';
 import { DshSessionPersistence } from './persistence/session-persistence.js';
 import { SessionJournal, EXTRACT_EVENT_TYPES } from './persistence/journal.js';
@@ -455,8 +456,9 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     }
 
     const recallContext = new RecallContext();
+    const cooldown = new SearchCooldown();
     if (memoryConfig.tools.enabled) {
-      applyTools(ctx, client, memoryConfig, recallContext, identities);
+      applyTools(ctx, client, memoryConfig, recallContext, identities, cooldown);
       if (memoryConfig.recall.mode === 'off') return;
       // Read the prompt registry without declaring a hard dependency on it, and
       // own the section with `ctx.effect` so unloading the plugin removes it.
@@ -479,7 +481,7 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
 
     // `tool` and `off` modes register no pre-step listener at all.
     if (memoryConfig.recall.mode === 'auto') {
-      applyRecall(ctx, client, memoryConfig, recallContext, identities);
+      applyRecall(ctx, client, memoryConfig, recallContext, identities, cooldown);
     }
   };
 
