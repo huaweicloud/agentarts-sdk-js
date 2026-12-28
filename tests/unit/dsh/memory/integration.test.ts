@@ -418,6 +418,185 @@ test('a Session read does not retry against either endpoint after the connection
   assert.equal(getCredentials.mock.calls.length, 1);
 });
 
+test('a seed cleanup after a mid-create switch deletes nothing from the new space', async (t) => {
+  const [a, b] = await Promise.all([
+    startStub({ responseFor: (_url, body) => body }),
+    startStub({ responseFor: (_url, body) => body }),
+  ]);
+  t.onTestFinished(async () => {
+    await Promise.all([a.close(), b.close()]);
+  });
+  let releaseSeed!: (value: { value: string }) => void;
+  const seedCredential = new Promise<{ value: string }>((resolve) => {
+    releaseSeed = resolve;
+  });
+  let resolutions = 0;
+  const resolve = vi.fn((ref: string) => {
+    resolutions += 1;
+    // The Session create resolves immediately; the first seed write hangs.
+    return resolutions === 1 ? Promise.resolve({ value: 'key-a' }) : seedCredential;
+  });
+  const { ctx, log } = makeCtx({
+    credentials: { resolve, describe: async () => ({ configured: true }) },
+  });
+  let endpoint = a.url;
+  let space = 'space-A';
+  let reference = 'key_a';
+  await apply(ctx, {
+    spaceId: { get: () => space },
+    endpoint: { get: () => endpoint },
+    apiKeyEnv: { get: () => reference },
+  });
+  // The new space already holds an unrelated Session under the same ID: a
+  // cleanup DELETE aimed at the live connection would destroy it.
+  const preexisting = new AgentArtsMemoryClient(
+    () => new URL(b.url),
+    'space-B',
+    { getCredentials: async () => ({ authType: 'API_KEY' as const, apiKey: 'b-owner' }) },
+  );
+  await preexisting.createSession({ id: 'seed-session', meta: { owner: 'space-b-writer' } });
+  assert.equal(b.requests.length, 1);
+
+  const journal = log.journal!;
+  const pending = journal.create('seed-session', 'dsh/v1', { id: 'seed-session' }, {
+    records: [
+      {
+        type: 'turn/start',
+        payload: { type: 'turn/start', seq: 0, time: 1000, data: { turn: 1 } },
+      },
+    ],
+  });
+  // The Session create lands in space A, then the seed write parks on its
+  // credential resolution.
+  await vi.waitFor(() => assert.equal(resolve.mock.calls.length, 2));
+  assert.deepEqual(
+    a.requests.map(({ method, url }) => [method, url]),
+    [['POST', '/v1/core/spaces/space-A/sessions']],
+  );
+  endpoint = b.url;
+  space = 'space-B';
+  reference = 'key_b';
+  releaseSeed({ value: 'key-a' });
+
+  const failure = await pending.then(
+    () => assert.fail('the switched create must fail'),
+    (error: unknown) => error,
+  ) as AggregateError;
+  assert.match(failure.message, /seed cleanup unconfirmed/);
+  assert.ok(
+    (failure.errors as unknown[]).some(
+      (item) => (item as { code?: string })?.code === 'MEMORY_CONNECTION_CHANGED',
+    ),
+    'the reported cause is the refused connection, not a delivery',
+  );
+  assert.deepEqual(
+    a.requests.map(({ method, url }) => [method, url]),
+    [['POST', '/v1/core/spaces/space-A/sessions']],
+    'the pinned cleanup never deletes from the creation backend either',
+  );
+  assert.deepEqual(
+    b.requests.map(({ method, url }) => [method, url]),
+    [['POST', '/v1/core/spaces/space-B/sessions']],
+    'the unrelated same-ID Session in space B survives untouched',
+  );
+});
+
+test('an append accepted before a space switch is refused, never delivered to the new space', async (t) => {
+  const [a, b] = await Promise.all([
+    startStub({ responseFor: (_url, body) => body }),
+    startStub({ responseFor: (_url, body) => body }),
+  ]);
+  t.onTestFinished(async () => {
+    await Promise.all([a.close(), b.close()]);
+  });
+  const { ctx, log } = makeCtx();
+  let space = 'space-A';
+  await apply(ctx, {
+    spaceId: { get: () => space },
+    endpoint: a.url,
+    apiKey: 'fixture-key',
+  });
+  const journal = log.journal!;
+  const writer = await journal.create('queued-session', 'dsh/v1', { id: 'queued-session' });
+  const message = {
+    type: 'user/message',
+    payload: {
+      type: 'user/message',
+      seq: 0,
+      time: 1000,
+      surfaceOp: 'append',
+      data: {
+        id: 'u-0',
+        role: 'user',
+        source: { kind: 'user' },
+        ...userMessage('queued before the switch'),
+      },
+    },
+  };
+  // The event is accepted — and its connection captured — inside the batching
+  // window; the switch lands before any flush could send it.
+  const pending = writer.append([message]);
+  space = 'space-B';
+  await assert.rejects(pending, { code: 'MEMORY_CONNECTION_CHANGED' });
+  await assert.rejects(writer.close(), { code: 'MEMORY_CONNECTION_CHANGED' });
+  assert.deepEqual(
+    a.requests.map(({ method, url }) => [method, url]),
+    [['POST', '/v1/core/spaces/space-A/sessions']],
+    'the queued message body never left for either space',
+  );
+  assert.deepEqual(
+    b.requests.map(({ method, url }) => [method, url]),
+    [],
+    'the new space receives nothing',
+  );
+});
+
+test('an append accepted before an endpoint switch is refused, never delivered to the new endpoint', async (t) => {
+  const [a, b] = await Promise.all([
+    startStub({ responseFor: (_url, body) => body }),
+    startStub({ responseFor: (_url, body) => body }),
+  ]);
+  t.onTestFinished(async () => {
+    await Promise.all([a.close(), b.close()]);
+  });
+  const { ctx, log } = makeCtx();
+  let endpoint = a.url;
+  await apply(ctx, {
+    spaceId: 'space-1',
+    endpoint: { get: () => endpoint },
+    apiKey: 'fixture-key',
+  });
+  const journal = log.journal!;
+  const writer = await journal.create('queued-session', 'dsh/v1', { id: 'queued-session' });
+  const message = {
+    type: 'user/message',
+    payload: {
+      type: 'user/message',
+      seq: 0,
+      time: 1000,
+      surfaceOp: 'append',
+      data: {
+        id: 'u-0',
+        role: 'user',
+        source: { kind: 'user' },
+        ...userMessage('queued before the endpoint switch'),
+      },
+    },
+  };
+  const pending = writer.append([message]);
+  endpoint = b.url;
+  await assert.rejects(pending, { code: 'MEMORY_CONNECTION_CHANGED' });
+  assert.deepEqual(
+    a.requests.map(({ method, url }) => [method, url]),
+    [['POST', '/v1/core/spaces/space-1/sessions']],
+  );
+  assert.deepEqual(
+    b.requests.map(({ method, url }) => [method, url]),
+    [],
+    'the new endpoint receives nothing',
+  );
+});
+
 test('an invalid credential-reference name fails fast', async () => {
   const { ctx } = makeCtx();
   await assert.rejects(

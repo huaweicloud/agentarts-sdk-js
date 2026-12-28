@@ -36,6 +36,7 @@ import {
   type SessionJournal,
 } from './journal.js';
 import { SessionIdentityError } from '../shared/identity.js';
+import type { PinnedConnection } from '../shared/agentarts-memory-client.js';
 
 function persistenceError(id: string, error: unknown): unknown {
   if ((error as { kind?: string })?.kind === 'missing_fork_prefix') {
@@ -279,6 +280,13 @@ class DshSessionHandle implements SessionHandle {
   access: SessionAccess;
   writer?: any;
   deferredSeed: boolean;
+  /**
+   * The connection the Session was created under. A deferred seed and its
+   * failure cleanup belong to that backend: both are pinned to it, so a
+   * settings switch cannot write the seed to — or delete the same ID from —
+   * a different Space or endpoint.
+   */
+  #seedConnection: PinnedConnection | undefined;
   closed = false;
   retiring?: Promise<void>;
   lastCount: number;
@@ -300,6 +308,7 @@ class DshSessionHandle implements SessionHandle {
     this.access = writer ? 'write' : 'read';
     this.writer = writer;
     this.deferredSeed = deferredSeed;
+    this.#seedConnection = deferredSeed ? journal.captureConnection() : undefined;
     this.lastCount = head.next_seq;
   }
 
@@ -436,10 +445,12 @@ class DshSessionHandle implements SessionHandle {
     try {
       // The whole inherited history is one durable operation, so a flush taken
       // mid-seed waits for every batch instead of the first one that landed.
+      // It stays on the backend the Session was created under.
       await this.writer.appendAll(
         [...this.journal.batches(records(batch), this.writer.identity)],
         batch[0].seq,
         options.signal,
+        this.#seedConnection,
       );
     } catch (error) {
       await this.retire(error);
@@ -489,7 +500,9 @@ class DshSessionHandle implements SessionHandle {
         failure ??= error;
       }
       // Check after draining: a seed that committed must never be removed.
-      if (this.deferredSeed) await this.journal.removeSeed(this.id, failure);
+      // The cleanup stays pinned to the backend the Session was created under.
+      if (this.deferredSeed)
+        await this.journal.removeSeed(this.id, failure, this.#seedConnection);
       if (failure !== undefined) throw persistenceError(this.id, failure);
     } finally {
       this.release(this);

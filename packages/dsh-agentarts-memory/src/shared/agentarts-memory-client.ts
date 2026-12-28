@@ -48,7 +48,21 @@ export interface ListMessagesOptions {
   recovery?: boolean;
 }
 
-type MemoryTarget = { endpoint: URL; space: string };
+export type MemoryTarget = { endpoint: URL; space: string };
+
+/**
+ * One live connection as captured at a moment: the backend target plus the
+ * authentication selection. Creation and append flows pin every request of
+ * one logical operation to the connection that was live when the operation
+ * started, so a settings switch mid-flight cannot move any part of it —
+ * writes, retries, recovery reads and failure cleanup included — to another
+ * backend. A pinned request whose live connection has moved by dispatch is
+ * refused with {@link MemoryNamespaceSwitchError} instead of being sent.
+ */
+export interface PinnedConnection {
+  target: MemoryTarget;
+  authentication: readonly string[];
+}
 
 /** Signs requests with V11-HMAC-SHA256 using fixed credentials. */
 class MemoryRequestSigner extends BaseHTTPClient {
@@ -235,13 +249,21 @@ export class AgentArtsMemoryClient {
     return '/v1/core/spaces/' + pathSegment(this.#spaceOf());
   }
 
-  createSession(session: RequestBody): Promise<any> {
+  createSession(session: RequestBody, connection?: PinnedConnection): Promise<any> {
     if (session.id !== undefined && session.id !== '') pathSegment(session.id as string);
-    return this.#request('POST', '/sessions', session);
+    return this.#request('POST', '/sessions', session, false, undefined, undefined, connection);
   }
 
-  getSession(id: string, signal?: AbortSignal): Promise<any> {
-    return this.#request('GET', sessionPath(id), undefined, false, signal);
+  getSession(id: string, signal?: AbortSignal, connection?: PinnedConnection): Promise<any> {
+    return this.#request(
+      'GET',
+      sessionPath(id),
+      undefined,
+      false,
+      signal,
+      undefined,
+      connection,
+    );
   }
 
   listSessions({ limit, offset, signal }: ListSessionsOptions = {}): Promise<ListPage<any>> {
@@ -252,13 +274,14 @@ export class AgentArtsMemoryClient {
     return this.#request('GET', path, undefined, false, signal);
   }
 
-  deleteSession(id: string): Promise<void> {
-    return this.#request('DELETE', sessionPath(id));
+  deleteSession(id: string, connection?: PinnedConnection): Promise<void> {
+    return this.#request('DELETE', sessionPath(id), undefined, false, undefined, undefined, connection);
   }
 
   listMessages(
     id: string,
     { offset, limit, signal, recovery = false }: ListMessagesOptions,
+    connection?: PinnedConnection,
   ): Promise<ListPage<any>> {
     const query = new URLSearchParams({
       sort_by: 'seq',
@@ -273,14 +296,28 @@ export class AgentArtsMemoryClient {
       false,
       signal,
       recovery ? 1 : MAX_ATTEMPTS,
+      connection,
     );
   }
 
-  getMessage(id: string, messageId: string): Promise<any> {
-    return this.#request('GET', messagesPath(id) + '/' + pathSegment(messageId));
+  getMessage(id: string, messageId: string, connection?: PinnedConnection): Promise<any> {
+    return this.#request(
+      'GET',
+      messagesPath(id) + '/' + pathSegment(messageId),
+      undefined,
+      false,
+      undefined,
+      undefined,
+      connection,
+    );
   }
 
-  appendMessages(id: string, body: RequestBody, checkIdentity?: () => void): Promise<any> {
+  appendMessages(
+    id: string,
+    body: RequestBody,
+    checkIdentity?: () => void,
+    connection?: PinnedConnection,
+  ): Promise<any> {
     return this.#request(
       'POST',
       messagesPath(id),
@@ -288,7 +325,7 @@ export class AgentArtsMemoryClient {
       true,
       undefined,
       MAX_ATTEMPTS,
-      undefined,
+      connection,
       checkIdentity,
     );
   }
@@ -315,7 +352,7 @@ export class AgentArtsMemoryClient {
     signal?: AbortSignal,
     target?: MemoryTarget | null,
   ): Promise<any> {
-    return this.#request('POST', '/memories/search', body, false, signal, 1, target);
+    return this.#request('POST', '/memories/search', body, false, signal, 1, { target });
   }
 
   /**
@@ -324,6 +361,16 @@ export class AgentArtsMemoryClient {
    */
   currentTarget(): MemoryTarget {
     return { endpoint: this.#endpointOf(), space: this.#spaceOf() };
+  }
+
+  /**
+   * The whole live connection — backend target plus authentication
+   * selection — as the pin callers pass to the session operations. Capture
+   * it once where a logical operation starts and pass it to every request
+   * of that operation, cleanup included.
+   */
+  captureConnection(): PinnedConnection {
+    return { target: this.currentTarget(), authentication: this.authenticationSelection() };
   }
 
   /**
@@ -350,15 +397,15 @@ export class AgentArtsMemoryClient {
     retry = false,
     signal?: AbortSignal,
     maxAttempts: number = MAX_ATTEMPTS,
-    target?: MemoryTarget | null,
+    pin?: { target?: MemoryTarget | null; authentication?: readonly string[] | null },
     checkIdentity?: () => void,
   ): Promise<any> {
     const bytes = body === undefined ? undefined : JSON.stringify(body);
-    const pinnedTarget = target ?? this.currentTarget();
+    const pinnedTarget = pin?.target ?? this.currentTarget();
     const origin = pinnedTarget.endpoint.origin;
     const namespace = AgentArtsMemoryClient.namespaceOf(pinnedTarget);
     const requestPath = namespace.slice(origin.length) + path;
-    const authentication = this.authenticationSelection();
+    const authentication = pin?.authentication ?? this.authenticationSelection();
     const checkDispatch = () => {
       signal?.throwIfAborted();
       let currentNamespace: string | undefined;

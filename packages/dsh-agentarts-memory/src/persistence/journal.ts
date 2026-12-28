@@ -17,6 +17,7 @@ import {
 } from '../shared/identity.js';
 import { MemoryToolOrigin, type OriginVerdict } from '../memory/tool-origin.js';
 import { SessionStoreError } from '../shared/session-store-error.js';
+import type { PinnedConnection } from '../shared/agentarts-memory-client.js';
 import type { DecodedEvent, DshCodec, DshEvent } from './message-codec.js';
 
 /** Messages per page / per batch, the data-plane maximum. */
@@ -66,24 +67,47 @@ export type DecodedJournalEvent = DecodedEvent;
 /** The store surface the journal needs (implemented by `AgentArtsMemoryClient`). */
 export interface MemoryStore {
   storageNamespace: string;
-  createSession(session: Record<string, unknown>): Promise<any>;
-  getSession(id: string, signal?: AbortSignal): Promise<any>;
+  /** Snapshot of the live connection; absent pins nothing (test doubles). */
+  captureConnection?(): PinnedConnection | undefined;
+  createSession(session: Record<string, unknown>, connection?: PinnedConnection): Promise<any>;
+  getSession(id: string, signal?: AbortSignal, connection?: PinnedConnection): Promise<any>;
   listSessions(options?: {
     limit?: number;
     offset?: number;
     signal?: AbortSignal;
   }): Promise<{ items: any[] }>;
-  deleteSession(id: string): Promise<void>;
+  deleteSession(id: string, connection?: PinnedConnection): Promise<void>;
   listMessages(
     id: string,
     options: { offset: number; limit: number; signal?: AbortSignal; recovery?: boolean },
+    connection?: PinnedConnection,
   ): Promise<{ items: any[]; total: number; offset: number }>;
-  getMessage(id: string, rowId: string): Promise<any>;
+  getMessage(id: string, rowId: string, connection?: PinnedConnection): Promise<any>;
   appendMessages(
     id: string,
     body: Record<string, unknown>,
     checkIdentity?: () => void,
+    connection?: PinnedConnection,
   ): Promise<any>;
+}
+
+/**
+ * Whether two captured connections describe the same backend and credential
+ * selection. Append batches merge only across one connection; `undefined`
+ * (a store without capture) batches with its own kind only.
+ */
+function sameConnection(
+  a: PinnedConnection | undefined,
+  b: PinnedConnection | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.target.endpoint.origin === b.target.endpoint.origin &&
+    a.target.space === b.target.space &&
+    a.authentication.length === b.authentication.length &&
+    a.authentication.every((value, index) => value === b.authentication[index])
+  );
 }
 
 /** The cloud Session head: the Session payload plus journal bookkeeping. */
@@ -297,33 +321,41 @@ export class SessionJournal {
     // Validate every seed record before creating a Session or committing a prefix.
     const batches = [...this.batches(records, identity)];
     signal?.throwIfAborted();
-    const session = await this.#store.createSession({
-      id,
-      meta,
-      ...(identity?.actorId ? { actor_id: identity.actorId } : {}),
-      ...(identity?.assistantId ? { assistant_id: identity.assistantId } : {}),
-    });
+    // Pin the whole creation — the Session create, the seed writes, the
+    // verification reads and any failure cleanup — to the connection live
+    // now: a settings switch mid-create must refuse the remainder, never
+    // send the cleanup DELETE of this ID to a different backend.
+    const connection = this.#store.captureConnection?.();
+    const session = await this.#store.createSession(
+      {
+        id,
+        meta,
+        ...(identity?.actorId ? { actor_id: identity.actorId } : {}),
+        ...(identity?.assistantId ? { assistant_id: identity.assistantId } : {}),
+      },
+      connection,
+    );
     if (session?.id !== id) throw new Error('AgentArts returned a different session ID');
     const head: SessionHead = { ...session, next_seq: 0, revision: '0' };
     if (this.identities?.mode === 'provider' && identity) {
       // Some create responses only return the id. Verify a complete head
       // before writing any seed, and never delete an unverified Session.
       if (head.actor_id === undefined || head.assistant_id === undefined || !head.meta?.harness) {
-        Object.assign(head, await this.head(id, signal, { identity }));
+        Object.assign(head, await this.head(id, signal, { identity, connection }));
       }
       this.identities.assertOwnership(head, identity, id);
     }
     const queue = new AppendQueue(this, id, head, identity);
     try {
       // The pending-seed marker survives ambiguous network failures during creation.
-      if (batches.length) await queue.appendAll(batches, queue.next, signal);
+      if (batches.length) await queue.appendAll(batches, queue.next, signal, connection);
       head.next_seq = queue.next;
       head.revision = String(queue.next);
     } catch (error) {
       // The initialization write did not land durably: the seed is incomplete,
       // so the Session must be cleaned up for the id to stay retryable.
       await queue.close().catch(() => {});
-      await this.removeSeed(id, error);
+      await this.removeSeed(id, error, connection);
       throw error;
     }
     // The whole seed is committed (or none was needed). A failure of the
@@ -332,7 +364,7 @@ export class SessionJournal {
     // initialization. Release the write handle and report the read error.
     if (!head.meta?.harness) {
       try {
-        Object.assign(head, await this.head(id, signal));
+        Object.assign(head, await this.head(id, signal, { connection }));
       } catch (error) {
         await queue.close().catch(() => {});
         throw error;
@@ -343,9 +375,13 @@ export class SessionJournal {
 
   // DELETE is keyed by ID alone. Even a timeout can mean the delete committed
   // and another writer has already rebuilt this ID. Never replay the request.
-  async removeSeed(id: string, failure?: unknown): Promise<void> {
+  // `connection` is the connection the Session was created under: the cleanup
+  // belongs to that backend, and when the live connection has moved elsewhere
+  // the pinned DELETE is refused before the wire so it cannot remove an
+  // unrelated same-ID Session of the new backend.
+  async removeSeed(id: string, failure?: unknown, connection?: PinnedConnection): Promise<void> {
     try {
-      await this.delete(id);
+      await this.delete(id, connection);
     } catch (cleanup) {
       if (
         (cleanup as SessionStoreError)?.kind === 'not_found' &&
@@ -394,8 +430,13 @@ export class SessionJournal {
     }
   }
 
-  delete(id: string): Promise<void> {
-    return this.#store.deleteSession(id);
+  delete(id: string, connection?: PinnedConnection): Promise<void> {
+    return this.#store.deleteSession(id, connection);
+  }
+
+  /** The store's live-connection snapshot, for callers pinning an operation. */
+  captureConnection(): PinnedConnection | undefined {
+    return this.#store.captureConnection?.();
   }
 
   storageMetadata(harness: { format: string; [key: string]: unknown }): Record<string, unknown> {
@@ -600,9 +641,10 @@ export class SessionJournal {
     limit: number,
     signal?: AbortSignal,
     recovery = false,
+    connection?: PinnedConnection,
   ): Promise<{ items: any[]; total: number; offset: number }> {
     signal?.throwIfAborted();
-    const page = await this.#store.listMessages(id, { offset, limit, signal, recovery });
+    const page = await this.#store.listMessages(id, { offset, limit, signal, recovery }, connection);
     signal?.throwIfAborted();
     if (
       !Number.isSafeInteger(page.total) ||
@@ -618,21 +660,25 @@ export class SessionJournal {
   async head(
     id: string,
     signal?: AbortSignal,
-    options?: { identity?: SessionIdentity },
+    options?: { identity?: SessionIdentity; connection?: PinnedConnection },
   ): Promise<SessionHead>;
   async head(
     id: string,
     signal: AbortSignal | undefined,
-    options: { allowMissing: true },
+    options: { allowMissing: true; connection?: PinnedConnection },
   ): Promise<SessionHead | undefined>;
   async head(
     id: string,
     signal?: AbortSignal,
-    { allowMissing = false, identity }: { allowMissing?: boolean; identity?: SessionIdentity } = {},
+    {
+      allowMissing = false,
+      identity,
+      connection,
+    }: { allowMissing?: boolean; identity?: SessionIdentity; connection?: PinnedConnection } = {},
   ): Promise<SessionHead | undefined> {
     let session: any;
     try {
-      session = await this.#store.getSession(id, signal);
+      session = await this.#store.getSession(id, signal, connection);
     } catch (error) {
       // Only the Session lookup can confirm that the session is absent.
       if (
@@ -657,7 +703,7 @@ export class SessionJournal {
       const bound = identity ?? (await this.identities.resolveWriter(id));
       this.identities.assertOwnership(session, bound, id);
     }
-    const { total } = await this.listMessages(id, 0, 1, signal);
+    const { total } = await this.listMessages(id, 0, 1, signal, false, connection);
     return { ...session, next_seq: total, revision: String(total) };
   }
 
@@ -746,6 +792,7 @@ export class SessionJournal {
     start: number,
     expected?: boolean[],
     identity?: SessionIdentity,
+    connection?: PinnedConnection,
   ): Promise<{ events: DecodedJournalEvent[] }> {
     // The batch fits in one ordered page. Serialize recovery across sessions
     // and give the probe a single HTTP attempt, independent of the POST budget.
@@ -757,7 +804,7 @@ export class SessionJournal {
     await previous;
     let page: { items: any[]; total: number; offset: number };
     try {
-      page = await this.listMessages(id, start, records.length, undefined, true);
+      page = await this.listMessages(id, start, records.length, undefined, true, connection);
     } finally {
       release();
     }
@@ -801,6 +848,7 @@ export class SessionJournal {
     batchId: string,
     encoded?: MessageRow[],
     identity?: SessionIdentity,
+    connection?: PinnedConnection,
   ): Promise<{ events: DecodedJournalEvent[] }> {
     const checkIdentity = () => this.identities?.assertStaticBinding(id, identity);
     checkIdentity();
@@ -809,7 +857,7 @@ export class SessionJournal {
     // lookup must reproduce exactly, including across retries of this batch.
     const expected = (body.messages as MessageRow[]).map((message) => message.skip_extract);
     try {
-      const receipt = await this.#store.appendMessages(id, body, checkIdentity);
+      const receipt = await this.#store.appendMessages(id, body, checkIdentity, connection);
       return this.verifyReceipt(receipt, records, start, expected, identity);
     } catch (error) {
       if (
@@ -825,7 +873,7 @@ export class SessionJournal {
         throw error;
       // Reconcile an earlier commit at the original position without retrying at a newer tail.
       try {
-        return await this.recoverReceipt(id, records, start, expected, identity);
+        return await this.recoverReceipt(id, records, start, expected, identity, connection);
       } catch (lookup) {
         if (
           (lookup as SessionStoreError)?.kind === 'conflict' ||
@@ -950,6 +998,10 @@ class AppendQueue {
     const captured = JSON.parse(json) as DshEvent[];
     this.#pendingRecords += captured.length;
     this.#pendingBytes += bytes;
+    // Snapshot the connection with the event itself — before any batching
+    // window, credential await or retry — so the records can only ever be
+    // delivered to the backend that was live when the caller accepted them.
+    const connection = this.#journal.captureConnection();
     return this.#enqueue({
       records: captured,
       allowExtraction,
@@ -959,6 +1011,7 @@ class AppendQueue {
       signal,
       total: captured.length,
       bytes,
+      connection,
     });
   }
 
@@ -975,11 +1028,14 @@ class AppendQueue {
 
   // One queue entry for a batch-split write: enqueuing the batches one at a time
   // would let flush() wait for a tail that does not contain the later batches yet,
-  // so a partially written seed could be reported as durable.
+  // so a partially written seed could be reported as durable. The entry inherits
+  // the creation's pinned connection, keeping the whole initialization on one
+  // backend including its failure cleanup.
   appendAll(
     batches: DshEvent[][],
     start: number,
     signal?: AbortSignal,
+    connection: PinnedConnection | undefined = this.#journal.captureConnection(),
   ): Promise<{ events: DecodedJournalEvent[] }> {
     const captured = JSON.parse(JSON.stringify(batches)) as DshEvent[][];
     return this.#enqueue({
@@ -990,6 +1046,7 @@ class AppendQueue {
       signal,
       seed: true,
       total: captured.reduce((sum, batch) => sum + batch.length, 0),
+      connection,
     });
   }
 
@@ -1122,6 +1179,7 @@ class AppendQueue {
             unit.key,
             unit.encoded,
             this.identity,
+            unit.connection,
           );
         } catch (error) {
           if (this.#failed) return;
@@ -1159,6 +1217,7 @@ class AppendQueue {
     }
     if (!head || head.identityCheck || head.originCheck) return undefined;
     const start = head.start + head.taken;
+    const connection = head.connection;
     if (head.seed) {
       if (!head.started) {
         head.signal?.throwIfAborted();
@@ -1173,6 +1232,7 @@ class AppendQueue {
         key: randomUUID(),
         members: [{ entry: head, count: records.length }],
         seed: true,
+        connection,
       };
     }
     const key = head.batchId ?? randomUUID();
@@ -1185,11 +1245,14 @@ class AppendQueue {
     // origin verdict (memory-tool and unknown-origin rows stay skipped); seed
     // batches take the seed branch above and always stay skipped.
     // Keep all promises reachable until the entire batch has been encoded.
+    // Records accepted under another connection never join this batch: one
+    // POST must stay deliverable to a single backend.
     for (const entry of this.#entries) {
       if (
         entry.seed ||
         entry.identityCheck ||
         entry.originCheck ||
+        !sameConnection(entry.connection, connection) ||
         entry.start + entry.taken !== start + records.length
       )
         break;
@@ -1223,7 +1286,7 @@ class AppendQueue {
       entry.taken += count;
       if (entry.taken === entry.total) this.#entries.shift();
     }
-    return { records, start, key, members, encoded };
+    return { records, start, key, members, encoded, connection };
   }
 
   #complete(entry: QueueEntry): void {
@@ -1338,6 +1401,13 @@ interface QueueSpec {
   seed?: boolean;
   total: number;
   bytes?: number;
+  /**
+   * The connection live when the event was accepted. Every batch carrying
+   * these records is pinned to it, so a settings switch between acceptance
+   * and the batching window refuses the write instead of delivering it to
+   * the new backend. `undefined` only merges with other unpinned entries.
+   */
+  connection?: PinnedConnection;
 }
 
 interface QueueEntry extends QueueSpec {
@@ -1364,6 +1434,8 @@ interface BatchUnit {
   members: Array<{ entry: QueueEntry; count: number }>;
   seed?: boolean;
   encoded?: MessageRow[];
+  /** The connection every member was accepted under; pins the POST. */
+  connection?: PinnedConnection;
 }
 
 /** A Session whose seed has not landed durably yet. */
