@@ -28,6 +28,7 @@ export async function startStub(
     delayMs?: number | ((url: string | undefined) => number);
     headers?: Record<string, string>;
     responseFor?: (url: string | undefined, body: any) => unknown;
+    beforeResponse?: () => Promise<void>;
   } = {},
 ) {
   const requests: RecordedRequest[] = [];
@@ -62,7 +63,8 @@ export async function startStub(
       };
       const delay =
         typeof options.delayMs === 'function' ? options.delayMs(request.url) : options.delayMs;
-      if (delay !== undefined) setTimeout(send, delay);
+      if (options.beforeResponse) void options.beforeResponse().then(send);
+      else if (delay !== undefined) setTimeout(send, delay);
       else send();
     });
   });

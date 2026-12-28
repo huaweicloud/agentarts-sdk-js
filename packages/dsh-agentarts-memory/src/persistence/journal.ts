@@ -10,7 +10,11 @@ import {
   type RowHarnessMeta,
   type SessionIdentity,
 } from '../shared/message-parts.js';
-import { SessionIdentities, type MemoryIdentity } from '../shared/identity.js';
+import {
+  SessionIdentities,
+  SessionIdentityError,
+  type MemoryIdentity,
+} from '../shared/identity.js';
 import { MemoryToolOrigin, type OriginVerdict } from '../memory/tool-origin.js';
 import { SessionStoreError } from '../shared/session-store-error.js';
 import type { DecodedEvent, DshCodec, DshEvent } from './message-codec.js';
@@ -75,7 +79,11 @@ export interface MemoryStore {
     options: { offset: number; limit: number; signal?: AbortSignal; recovery?: boolean },
   ): Promise<{ items: any[]; total: number; offset: number }>;
   getMessage(id: string, rowId: string): Promise<any>;
-  appendMessages(id: string, body: Record<string, unknown>): Promise<any>;
+  appendMessages(
+    id: string,
+    body: Record<string, unknown>,
+    checkIdentity?: () => void,
+  ): Promise<any>;
 }
 
 /** The cloud Session head: the Session payload plus journal bookkeeping. */
@@ -794,17 +802,20 @@ export class SessionJournal {
     encoded?: MessageRow[],
     identity?: SessionIdentity,
   ): Promise<{ events: DecodedJournalEvent[] }> {
+    const checkIdentity = () => this.identities?.assertStaticBinding(id, identity);
+    checkIdentity();
     const body = this.messageBatch(records, start, batchId, encoded, identity);
     // The request's own rows are the per-row booleans every receipt and range
     // lookup must reproduce exactly, including across retries of this batch.
     const expected = (body.messages as MessageRow[]).map((message) => message.skip_extract);
     try {
-      const receipt = await this.#store.appendMessages(id, body);
+      const receipt = await this.#store.appendMessages(id, body, checkIdentity);
       return this.verifyReceipt(receipt, records, start, expected, identity);
     } catch (error) {
       if (
-        error instanceof SessionStoreError &&
-        !['conflict', 'duplicate_message', 'unavailable'].includes(error?.kind)
+        error instanceof SessionIdentityError ||
+        (error instanceof SessionStoreError &&
+          !['conflict', 'duplicate_message', 'unavailable'].includes(error.kind))
       )
         throw error;
       if (

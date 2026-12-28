@@ -355,10 +355,7 @@ test('a pinned search does not send after the live namespace switched pre-send',
   }
 });
 
-test('an unpinned request reads the backend after the credentials resolve', async () => {
-  // The journal's paths (no pin) keep their historical order: the live
-  // backend is read once the credentials are in hand, so a concurrent
-  // settings save governs where the write lands.
+test('a delete captures its target even when the caller supplies no pin', async () => {
   const stubA = await startStub({ status: 204 });
   const stubB = await startStub({ status: 204 });
   try {
@@ -372,8 +369,8 @@ test('an unpinned request reads the backend after the credentials resolve', asyn
     const pending = client.deleteMemory('mem-9');
     endpoint.value = stubB.url;
     credentials.release();
-    await pending;
-    assert.equal(stubB.requests.length, 1, 'the unpinned write followed the live endpoint');
+    await assert.rejects(pending, { name: 'MemoryNamespaceSwitchError' });
+    assert.equal(stubB.requests.length, 0);
     assert.equal(stubA.requests.length, 0);
   } finally {
     await stubA.close();

@@ -425,10 +425,20 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
   });
   const credentialProvider = new CredentialProvider({
     authType: liveAuthType,
-    apiKey: liveOf(config.apiKey),
     resolveApiKey,
   });
-  const client = new AgentArtsMemoryClient(liveEndpoint, liveSpaceId, credentialProvider);
+  const authenticationSelection = (): readonly string[] => {
+    const mode = liveAuthType();
+    if (mode === 'IAM') return [mode];
+    const literal = liveOf(config.apiKey)?.trim();
+    return literal ? [mode, 'literal', literal] : [mode, 'reference', apiKeyRefNow()];
+  };
+  const client = new AgentArtsMemoryClient(
+    liveEndpoint,
+    liveSpaceId,
+    credentialProvider,
+    authenticationSelection,
+  );
   const codec = createDshCodec(actorId.trim() !== '' ? { actorId, assistantId } : undefined);
 
   // The wiring below registers the persistence service and the memory
@@ -447,8 +457,6 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
       extractEnabled: () => readExtraction().extractEnabled,
       extractTypes: () => readExtraction().extractTypes,
     });
-    await ctx.plugin(DshSessionPersistence, journal);
-
     const recallContext = new RecallContext();
     // One search cooldown per plugin instance, shared by the automatic recall
     // lanes and the explicit search tool: a 429 the auto lane saw keeps the
@@ -456,18 +464,18 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     // lives outside the replaceable recall scope so reconfiguration does not
     // silently drop a live backend cooldown.
     const cooldown = new SearchCooldown();
-    let disposeRecall: Dispose | void;
+    const recallScope: { dispose?: Dispose | void } = {};
     let toolsActive = false;
     const configureRecall = (): void => {
-      disposeRecall?.();
-      disposeRecall = undefined;
+      recallScope.dispose?.();
+      recallScope.dispose = undefined;
       toolsActive = false;
       const memoryConfig = readMemoryConfig();
       if (!memoryConfig.enabled) return;
 
       // Own recall, tools, and their guidance as a single replaceable scope.
       // The persistence service and its outstanding writes remain active.
-      disposeRecall = ctx.effect(() => {
+      recallScope.dispose = ctx.effect(() => {
         if (memoryConfig.tools.enabled) {
           applyTools(ctx, client, memoryConfig, recallContext, identities, cooldown);
           toolsActive = true;
@@ -490,10 +498,21 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
         }
       }, `${name}: recall settings`);
     };
-    configureRecall();
-    ctx.on?.('loader/volatile-update', (paths: readonly (readonly string[])[]) => {
-      if (paths.some(([root]) => root === 'memory')) configureRecall();
-    });
+    const persistence = ctx.plugin(DshSessionPersistence, journal);
+    try {
+      await persistence;
+      configureRecall();
+      ctx.on?.('loader/volatile-update', (paths: readonly (readonly string[])[]) => {
+        if (paths.some(([root]) => root === 'memory')) configureRecall();
+      });
+    } catch (error) {
+      try {
+        await recallScope.dispose?.();
+      } finally {
+        await persistence.dispose?.();
+      }
+      throw error;
+    }
   };
 
   const missing = [
@@ -516,23 +535,31 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
       'no restart), or set them in the environment/profile patch:\n  - ' +
       missing.join('\n  - '),
   );
-  let wired = false;
+  let stopped = false;
+  let initializing = false;
+  let lastFailure: string | undefined;
   const logger = createLogger(ctx, name);
-  const watcher = setInterval(() => {
-    if (wired) return;
-    void fullyConfigured()
-      .then((ready) => {
-        if (!ready || wired) return;
-        wired = true;
-        clearInterval(watcher);
-        logger.info('configuration arrived through the settings surface; wiring the plugin');
-        return wire();
-      })
-      .catch((error: unknown) => {
-        logger.warn(
-          `wiring after configuration failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      });
-  }, 1000);
-  ctx.effect(() => () => clearInterval(watcher), `${name}: setup watcher`);
+  const tick = async (): Promise<void> => {
+    if (stopped || initializing) return;
+    initializing = true;
+    try {
+      if (!(await fullyConfigured()) || stopped) return;
+      await wire();
+      stop();
+      logger.info('configuration arrived through the settings surface; the plugin is ready');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (stopped || lastFailure === message) return;
+      lastFailure = message;
+      logger.warn(`wiring after configuration failed: ${message}`);
+    } finally {
+      initializing = false;
+    }
+  };
+  const watcher = setInterval(() => void tick(), 1000);
+  const stop = () => {
+    stopped = true;
+    clearInterval(watcher);
+  };
+  ctx.effect(() => stop, `${name}: setup watcher`);
 }

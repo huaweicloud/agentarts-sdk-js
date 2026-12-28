@@ -176,6 +176,61 @@ test('the setup watcher wires the plugin when the settings arrive', { timeout: 8
   assert.match(log.infos.join(' '), /configuration arrived/);
 });
 
+test('first setup retries a corrected endpoint and disposes a failed persistence registration', async (t) => {
+  const stub = await startStub();
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx();
+  const register = ctx.plugin;
+  const released = vi.fn();
+  let registrations = 0;
+  ctx.plugin = (plugin, journal) => {
+    registrations++;
+    if (registrations === 1) {
+      const failed = Promise.reject(new Error('fixture persistence startup failed'));
+      return Object.assign(failed, { dispose: released });
+    }
+    return register(plugin, journal);
+  };
+  let endpoint: string | undefined;
+  const settings = {
+    spaceId: 'space-1',
+    apiKey: 'initial-key',
+    endpoint: { get: () => endpoint },
+  } as DshConfig;
+
+  let search: ToolDefinition | undefined;
+  vi.useFakeTimers();
+  try {
+    await apply(ctx, settings);
+    endpoint = 'not a URL';
+    await vi.advanceTimersByTimeAsync(2000);
+    assert.equal(registrations, 0);
+    assert.equal(log.tools.length, 0);
+    assert.match(log.warns.at(-1)!, /Invalid URL/);
+
+    endpoint = stub.url;
+    await vi.advanceTimersByTimeAsync(1000);
+    assert.equal(registrations, 1);
+    assert.equal(released.mock.calls.length, 1);
+    assert.equal(log.tools.length, 0);
+
+    await vi.advanceTimersByTimeAsync(3000);
+    assert.equal(registrations, 2, 'one completed registration after recovery');
+    assert.ok(log.journal);
+    assert.equal(log.tools.filter((tool) => tool.name === 'huawei_memory_search').length, 1);
+    search = log.tools.find((tool) => tool.name === 'huawei_memory_search');
+  } finally {
+    vi.useRealTimers();
+    t.onTestFinished(() => {
+      for (const dispose of [...log.effects]) dispose();
+    });
+  }
+  assert.match(log.infos.join(' '), /the plugin is ready/);
+  await search!.execute({ query: 'after setup retry' }, undefined);
+  assert.equal(stub.requests[0]!.authorization, 'Bearer initial-key');
+  assert.equal(stub.requests[0]!.body.query, 'after setup retry');
+});
+
 test('present-but-invalid configuration still fails fast', async () => {
   const { ctx } = makeCtx();
   await assert.rejects(
@@ -246,6 +301,121 @@ test('a credentials service answers the key reference per request', async (t) =>
   stored = 'key-rotated';
   await search.execute({ query: 'q2' }, undefined);
   assert.match(stub.requests[1]!.authorization ?? '', /key-rotated/);
+});
+
+test('settings replace and clear a startup API key on the wire', async (t) => {
+  const [a, b] = await Promise.all([startStub(), startStub()]);
+  t.onTestFinished(async () => {
+    await Promise.all([a.close(), b.close()]);
+  });
+  const resolve = vi.fn(async (ref: string) => ({
+    value: ref === 'stored_key' ? 'reference-key' : '',
+  }));
+  const { ctx, log } = makeCtx({ credentials: { resolve } });
+  let apiKey = 'initial-key';
+  let endpoint = a.url;
+  await apply(ctx, {
+    spaceId: 'space-1',
+    endpoint: { get: () => endpoint },
+    apiKey: { get: () => apiKey },
+    apiKeyEnv: 'stored_key',
+  });
+  const search = log.tools.find((tool) => tool.name === 'huawei_memory_search')!;
+  await search.execute({ query: 'first' }, undefined);
+  apiKey = 'replacement-key';
+  await search.execute({ query: 'second' }, undefined);
+  apiKey = '';
+  await search.execute({ query: 'third' }, undefined);
+  apiKey = 'other-endpoint-key';
+  endpoint = b.url;
+  await search.execute({ query: 'fourth' }, undefined);
+
+  assert.deepEqual(resolve.mock.calls, [['stored_key']]);
+  assert.deepEqual(
+    a.requests.map(({ authorization, body }) => [authorization, body.query]),
+    [
+      ['Bearer initial-key', 'first'],
+      ['Bearer replacement-key', 'second'],
+      ['Bearer reference-key', 'third'],
+    ],
+  );
+  assert.deepEqual(
+    b.requests.map(({ url, authorization, body }) => [url, authorization, body.query]),
+    [['/v1/core/spaces/space-1/memories/search', 'Bearer other-endpoint-key', 'fourth']],
+  );
+});
+
+test('a pending credential from the previous connection cannot send a Session create', async (t) => {
+  const [a, b] = await Promise.all([
+    startStub({ responseFor: (_url, body) => body }),
+    startStub({ responseFor: (_url, body) => body }),
+  ]);
+  t.onTestFinished(async () => {
+    await Promise.all([a.close(), b.close()]);
+  });
+  let finishOld!: (value: { value: string }) => void;
+  const oldKey = new Promise<{ value: string }>((resolve) => {
+    finishOld = resolve;
+  });
+  const resolve = vi.fn((ref: string) =>
+    ref === 'key_a' ? oldKey : Promise.resolve({ value: 'new-reference-key' }),
+  );
+  const { ctx, log } = makeCtx({
+    credentials: { resolve, describe: async () => ({ configured: true }) },
+  });
+  let endpoint = a.url;
+  let reference = 'key_a';
+  await apply(ctx, {
+    spaceId: 'space-1',
+    endpoint: { get: () => endpoint },
+    apiKeyEnv: { get: () => reference },
+  });
+  const journal = log.journal!;
+  const pending = journal.create('old-session', 'dsh/v1', { id: 'old-session' });
+  await vi.waitFor(() => assert.deepEqual(resolve.mock.calls, [['key_a']]));
+  endpoint = b.url;
+  reference = 'key_b';
+  finishOld({ value: 'old-reference-key' });
+  await assert.rejects(pending, { code: 'MEMORY_CONNECTION_CHANGED' });
+  assert.deepEqual(a.requests, []);
+  assert.equal(b.requests.length, 0);
+
+  const writer = await journal.create('new-session', 'dsh/v1', { id: 'new-session' });
+  await writer.close();
+  assert.equal(b.requests.length, 1);
+  assert.equal(b.requests[0]!.authorization, 'Bearer new-reference-key');
+  assert.equal(b.requests[0]!.url, '/v1/core/spaces/space-1/sessions');
+  assert.equal(b.requests[0]!.body.id, 'new-session');
+});
+
+test('a Session read does not retry against either endpoint after the connection changes', async (t) => {
+  const [a, b] = await Promise.all([
+    startStub({ status: 503, headers: { 'Retry-After': '1' } }),
+    startStub(),
+  ]);
+  t.onTestFinished(async () => {
+    await Promise.all([a.close(), b.close()]);
+  });
+  let endpoint = a.url;
+  let ref = 'first-key';
+  const getCredentials = vi.fn(async () => ({ authType: 'API_KEY' as const, apiKey: ref }));
+  const client = new AgentArtsMemoryClient(
+    () => new URL(endpoint),
+    'space-1',
+    { getCredentials },
+    () => [ref],
+  );
+  const pending = client.getSession('retry-session');
+  await vi.waitFor(() => assert.equal(a.requests.length, 1));
+  endpoint = b.url;
+  ref = 'second-key';
+  await assert.rejects(pending, { code: 'MEMORY_CONNECTION_CHANGED' });
+  assert.deepEqual(
+    a.requests.map(({ method, url, authorization }) => [method, url, authorization]),
+    [['GET', '/v1/core/spaces/space-1/sessions/retry-session', 'Bearer first-key']],
+  );
+  assert.equal(b.requests.length, 0);
+  assert.equal(getCredentials.mock.calls.length, 1);
 });
 
 test('an invalid credential-reference name fails fast', async () => {
@@ -716,6 +886,116 @@ test('one static identity owns the session, messages, search and recall', async 
     assert.equal(identity.actor_id, 'A');
     assert.equal(identity.assistant_id, 'AA');
   }
+});
+
+test('an open static writer cannot append or search after its identity changes', async (t) => {
+  const stub = await startStub({
+    responseFor(url, body) {
+      if (url?.endsWith('/sessions')) return body;
+      if (url?.endsWith('/messages')) {
+        return { count: 1, messages: [{ ...body.messages[0], seq: body.prev_seq + 1 }] };
+      }
+    },
+  });
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx();
+  let actor = 'actor-A';
+  await apply(ctx, {
+    endpoint: stub.url,
+    spaceId: 'space-1',
+    apiKey: 'fixture-key',
+    actorId: { get: () => actor },
+    assistantId: 'assistant-A',
+  });
+  const journal = log.journal!;
+  const writer = await journal.create('old-session', 'dsh/v1', { id: 'old-session' });
+  const message = (seq: number, text: string) => ({
+    type: 'user/message',
+    payload: {
+      type: 'user/message',
+      seq,
+      time: 1000,
+      surfaceOp: 'append',
+      data: { id: `u-${seq}`, role: 'user', source: { kind: 'user' }, ...userMessage(text) },
+    },
+  });
+  await writer.append([message(0, 'before changing identity')]);
+  assert.equal(stub.requests[1]!.body.messages[0].actor_id, 'actor-A');
+  assert.equal(stub.requests[1]!.body.messages[0].skip_extract, false);
+  actor = 'actor-B';
+
+  const search = log.tools.find((tool) => tool.name === 'huawei_memory_search')!;
+  await assert.rejects(writer.append([message(1, 'after changing identity')]), {
+    code: 'SESSION_IDENTITY_CONFLICT',
+  });
+  await assert.rejects(
+    search.execute({ query: 'new scope' }, { agent: { session: { id: 'old-session' } } }),
+    { name: 'MemoryError', code: 'conflict' },
+  );
+  assert.equal(
+    stub.requests.length,
+    2,
+    'the conflicted session sends neither messages nor searches',
+  );
+  await assert.rejects(writer.close(), { code: 'SESSION_IDENTITY_CONFLICT' });
+
+  const newWriter = await journal.create('new-session', 'dsh/v1', { id: 'new-session' });
+  await newWriter.append([message(0, 'new session')]);
+  await newWriter.close();
+  assert.equal(stub.requests[3]!.body.messages[0].actor_id, 'actor-B');
+  assert.equal(stub.requests[3]!.body.messages[0].skip_extract, false);
+});
+
+test('in-flight explicit searches and automatic recall drop stale static results without a writer', async (t) => {
+  let releaseResponse!: () => void;
+  const pauseResponse = () =>
+    new Promise<void>((resolve) => {
+      releaseResponse = resolve;
+    });
+  let responseReady = pauseResponse();
+  const stub = await startStub({ beforeResponse: () => responseReady });
+  t.onTestFinished(async () => {
+    releaseResponse();
+    await stub.close();
+  });
+  const { ctx, log } = makeCtx();
+  let actor = 'actor-A';
+  let assistant = 'assistant-A';
+  await apply(ctx, {
+    endpoint: stub.url,
+    spaceId: 'space-1',
+    apiKey: 'fixture-key',
+    actorId: { get: () => actor },
+    assistantId: { get: () => assistant },
+    memory: {
+      recall: { mode: 'auto', minQueryChars: 1, preferenceTokenBudget: 0, timeoutMs: 5000 },
+    },
+  });
+  const agent = { session: { id: 'session-without-writer' } };
+  const search = log.tools.find((tool) => tool.name === 'huawei_memory_search')!;
+  const explicit = search.execute({ query: 'in-flight explicit query' }, { agent });
+  await vi.waitFor(() => assert.equal(stub.requests[0]?.body.actor_id, 'actor-A'));
+  actor = 'actor-B';
+  releaseResponse();
+  await assert.rejects(explicit, { name: 'MemoryError', code: 'conflict' });
+
+  responseReady = pauseResponse();
+  const hook = log.listeners.find((listener) => listener.name === 'agent/pre-step')!.handler;
+  const decision = { kind: 'enter', messages: [userMessage('in-flight automatic recall query')] };
+  const automatic = hook({ step: 1, agent }, async () => decision);
+  await vi.waitFor(() => assert.equal(stub.requests[1]?.body.actor_id, 'actor-B'));
+  assert.equal(stub.requests[1]!.body.assistant_id, 'assistant-A');
+  actor = 'actor-C';
+  assistant = 'assistant-B';
+  releaseResponse();
+  assert.equal(await automatic, decision, 'stale results cannot modify the original decision');
+  assert.deepEqual(
+    stub.requests.map(({ url, authorization }) => [url, authorization]),
+    [
+      ['/v1/core/spaces/space-1/memories/search', 'Bearer fixture-key'],
+      ['/v1/core/spaces/space-1/memories/search', 'Bearer fixture-key'],
+    ],
+  );
 });
 
 test('a provider identity serves the session, search and recall, and refuses when unbound', async (t) => {

@@ -62,7 +62,7 @@ export interface CordisContext {
   get(key: string): any;
   reflect?: { get(key: string): any };
   logger?: Logger;
-  plugin(plugin: unknown, options?: unknown): Promise<unknown>;
+  plugin(plugin: unknown, options?: unknown): PromiseLike<unknown> & { dispose?(): unknown };
 }
 
 /** Cordis context with the injected `tools` service present. */

@@ -45,6 +45,17 @@ export function identityKey(identity: { actorId: string; assistantId?: string })
   return JSON.stringify([identity.actorId, identity.assistantId ?? '']);
 }
 
+function sameIdentity(a: SessionIdentity, b: SessionIdentity): boolean {
+  return a.actorId === b.actorId && (a.assistantId ?? '') === (b.assistantId ?? '');
+}
+
+function changedIdentity(sessionId: string): SessionIdentityError {
+  return new SessionIdentityError(
+    `Session ${sessionId} identity changed while its writer was open`,
+    'SESSION_IDENTITY_CONFLICT',
+  );
+}
+
 /** Stable error codes of {@link SessionIdentityError}. */
 export type SessionIdentityErrorCode =
   'SESSION_IDENTITY_UNBOUND' | 'SESSION_IDENTITY_CONFLICT' | 'SESSION_IDENTITY_UNATTRIBUTED';
@@ -104,8 +115,7 @@ export interface SessionIdentitiesOptions {
  * subsequent resolutions without a plugin restart.
  */
 export type SessionIdentitiesArgument =
-  | SessionIdentitiesOptions
-  | { live: () => SessionIdentitiesOptions };
+  SessionIdentitiesOptions | { live: () => SessionIdentitiesOptions };
 
 /**
  * One plugin instance's platform-identity policy.
@@ -170,10 +180,9 @@ export class SessionIdentities {
 
   /** Verify the current binding even when a writer or a recall cache is warm. */
   async searchIdentity(sessionId: string | undefined): Promise<MemoryIdentity | undefined> {
-    if (this.#settings.mode === 'static') return this.#staticIdentity;
-    if (!sessionId) return undefined;
     try {
-      return await this.resolveWriter(sessionId);
+      if (sessionId) return await this.resolveWriter(sessionId);
+      return this.mode === 'static' ? this.#staticIdentity : undefined;
     } catch {
       return undefined;
     }
@@ -184,16 +193,18 @@ export class SessionIdentities {
    * search paths run again after their awaits (the HTTP query, the session
    * reads) before returning anything to the caller. A binding revoked or
    * changed while a search was in flight must not leak its results into the
-   * session anymore; static mode never changes and always confirms.
+   * session anymore. The static identity can also change through settings.
    */
   async confirmBinding(sessionId: string | undefined, identity: MemoryIdentity): Promise<boolean> {
-    if (this.#settings.mode === 'static') return true;
     const current = await this.searchIdentity(sessionId);
-    return (
-      current !== undefined &&
-      current.actorId === identity.actorId &&
-      (current.assistantId ?? '') === (identity.assistantId ?? '')
-    );
+    return current !== undefined && sameIdentity(current, identity);
+  }
+
+  /** Refuse to append with a static identity that no longer matches the writer. */
+  assertStaticBinding(sessionId: string, writer: SessionIdentity | undefined): void {
+    if (this.mode === 'static' && writer && !sameIdentity(this.#staticIdentity, writer)) {
+      throw changedIdentity(sessionId);
+    }
   }
 
   async resolveWriter(
@@ -202,7 +213,12 @@ export class SessionIdentities {
     visited = new Set<string>(),
   ): Promise<MemoryIdentity> {
     const settings = this.#settings;
-    if (settings.mode === 'static') return this.#staticIdentity;
+    const writer = this.#writers.get(sessionId);
+    if (settings.mode === 'static') {
+      const bound = this.#staticIdentity;
+      if (writer && !sameIdentity(bound, writer)) throw changedIdentity(sessionId);
+      return bound;
+    }
     if (settings.provider === undefined) {
       throw new SessionIdentityError(
         'Provider identity mode requires a memoryIdentity service',
@@ -212,7 +228,6 @@ export class SessionIdentities {
     if (visited.has(sessionId))
       throw new SessionIdentityError('Circular session ancestry', 'SESSION_IDENTITY_UNBOUND');
     visited.add(sessionId);
-    const writer = this.#writers.get(sessionId);
     const parentId = parent?.sessionId ?? (writer && this.#inherited.get(writer));
     let bound: MemoryIdentity | undefined;
     try {
@@ -234,12 +249,7 @@ export class SessionIdentities {
         'SESSION_IDENTITY_UNBOUND',
       );
     }
-    if (writer && (writer.actorId !== bound.actorId || writer.assistantId !== bound.assistantId)) {
-      throw new SessionIdentityError(
-        `Session ${sessionId} identity changed while its writer was open`,
-        'SESSION_IDENTITY_CONFLICT',
-      );
-    }
+    if (writer && !sameIdentity(writer, bound)) throw changedIdentity(sessionId);
     return bound;
   }
 
