@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { AddressInfo } from 'node:net';
 import { AgentArtsRuntimeApp } from 'agentarts-sdk/sdk/runtime';
 import {
@@ -319,6 +320,42 @@ it('stops an active run with the managed-chat-compatible envelope', async () => 
     } },
   });
 });
+
+it.each(['signal reason', 'timer abort', 'different abort'])(
+  'reports the correct stop result when execute rejects with a %s',
+  async (mode) => {
+    let executions = 0;
+    const { base } = await aguiServer(async (_input, { signal, emitText }) => {
+      executions += 1;
+      emitText('working');
+      if (mode === 'timer abort') {
+        await delay(10_000, undefined, { signal });
+        return;
+      }
+      await once(signal, 'abort');
+      if (mode === 'different abort') throw new DOMException('Other operation aborted', 'AbortError');
+      signal.throwIfAborted();
+    });
+    const body = input('thread', 'run-1', 'hello');
+    const response = await post(base, body);
+    const running = frames(response);
+    const stopped = await post(base + '/stop', { threadId: body.threadId, runId: body.runId });
+    const live = (await running).at(-1);
+    const replay = (await frames(await post(base, body))).at(-1);
+
+    expect(executions).toBe(1);
+    expect(stopped.status).toBe(200);
+    const cancelled = mode !== 'different abort';
+    const terminal = cancelled
+      ? { type: EventType.RUN_FINISHED, outcome: { type: 'cancelled' } }
+      : { type: EventType.RUN_ERROR, code: 'EXECUTION_FAILED' };
+    expect.soft(await stopped.json()).toMatchObject({
+      ok: cancelled, data: { result: { success: cancelled } },
+    });
+    expect.soft(live).toMatchObject(terminal);
+    expect(replay).toMatchObject(terminal);
+  },
+);
 
 it('returns 404 for a stop on an unknown run and keeps stop authenticated', async () => {
   const { base } = await aguiServer(() => {});

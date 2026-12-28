@@ -146,6 +146,24 @@ function hasMessagesField(value: unknown): boolean {
   return value !== null && typeof value === 'object' && !Array.isArray(value) && Object.hasOwn(value, 'messages');
 }
 
+async function executeRun(
+  options: AguiAgentOptions,
+  input: RunAgentInput,
+  context: AguiAgentContext,
+): Promise<AguiAgentResult | void> {
+  const { signal } = context;
+  try {
+    return await options.execute(input, context);
+  } catch (error) {
+    // throwIfAborted() throws the reason directly. Node timers wrap it in an AbortError.
+    // Only this run's cancellation should reach the normal cancelled-outcome path.
+    const wrappedAbort =
+      error instanceof Error && error.name === 'AbortError' && error.cause === signal.reason;
+    if (signal.aborted && (error === signal.reason || wrappedAbort)) return;
+    throw error;
+  }
+}
+
 /** The same bounded snapshot the strict replay path has always returned. */
 function replayEvents(threadId: string, run: RunRecord): Event[] {
   return [
@@ -480,7 +498,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
               } else journal.publish(event);
             });
             const skippedExecution = controller.signal.aborted;
-            const result = skippedExecution ? undefined : await options.execute(input, {
+            const result = skippedExecution ? undefined : await executeRun(options, input, {
               principal, signal: controller.signal, get checkpoint() { return checkpoint; }, resume: input.resume ?? [],
               get state() { return session!.state; },
               emit: event => session!.emit(event), emitText: delta => session!.text(delta),
