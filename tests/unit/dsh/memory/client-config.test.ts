@@ -839,6 +839,51 @@ test('a save inside a running readiness watch renews its deadline', async () => 
   dispose();
 });
 
+test('a handoff inside the last poll gap is caught by the final deadline probe', async () => {
+  vi.useFakeTimers();
+  const base = Date.now();
+  let ready = false;
+  let sessions: string[] = [];
+  const manager = {
+    refresh: (): Promise<void> =>
+      new Promise<void>((resolve) => {
+        setTimeout(() => {
+          sessions = ready ? ['b-session'] : [];
+          resolve();
+        }, 50);
+      }),
+  };
+  const statusProbes: number[] = [];
+  vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (!String(url).endsWith('/api/dsh-agentarts-memory/status'))
+      return new Response(null, { status: 404 });
+    statusProbes.push(Date.now() - base);
+    return Response.json({ ok: true, ready });
+  });
+  // The mount-time round runs its full window against an unconfigured
+  // plugin and expires unused.
+  const { emitRemote, dispose } = mountComponent(undefined, undefined, false, {
+    sessions: manager,
+  });
+  await vi.advanceTimersByTimeAsync(11_000);
+  // An independent round starts with the save.
+  emitRemote('settings/document-updated', 'dsh-agentarts-memory', 1);
+  // The old service releases 9.9s after the save: the last in-window probe
+  // (9.75s) still saw pending, and the release falls inside the final poll
+  // gap before the round's 10s deadline.
+  setTimeout(() => {
+    ready = true;
+  }, 9_900);
+  await vi.advanceTimersByTimeAsync(12_000);
+  assert.deepEqual(sessions, ['b-session'], 'the final probe reloads after the gap handoff');
+  assert.ok(
+    statusProbes.some((at) => at >= 20_900 + 100),
+    'one probe ran after the round deadline',
+  );
+  dispose();
+});
+
 test('disposing the client cancels the readiness watch', async () => {
   vi.useFakeTimers();
   let pulls = 0;

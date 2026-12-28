@@ -767,15 +767,33 @@ export function apply(ctx: {
       if (watching) return;
       watching = true;
       void (async () => {
-        while (!disposed && Date.now() < watchDeadline) {
-          const state = await probePersistenceStatus();
+        for (;;) {
+          while (!disposed && Date.now() < watchDeadline) {
+            const state = await probePersistenceStatus();
+            if (disposed) return;
+            if (state === 'ready') {
+              requestRefresh();
+              return;
+            }
+            if (state === 'absent') return;
+            await sleep(READINESS_POLL_MS);
+          }
+          // The last probe ran a full poll interval before the deadline: a
+          // handoff that completed in that gap (still inside the host's
+          // window) would otherwise go unobserved and the list would keep
+          // the interim rows. One final bounded probe closes the gap.
           if (disposed) return;
-          if (state === 'ready') {
+          const final = await probePersistenceStatus();
+          if (disposed) return;
+          if (final === 'ready') {
             requestRefresh();
             return;
           }
-          if (state === 'absent') return;
-          await sleep(READINESS_POLL_MS);
+          if (final === 'absent') return;
+          // The final probe was in flight when a save renewed the window:
+          // keep watching instead of dropping the renewal.
+          if (Date.now() < watchDeadline) continue;
+          return;
         }
       })().finally(() => {
         watching = false;
