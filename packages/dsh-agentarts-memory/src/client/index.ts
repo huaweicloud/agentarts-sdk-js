@@ -756,12 +756,18 @@ export function apply(ctx: {
     // mounted, then reload once. Bounded, merged with any concurrent watch,
     // and cancelled by disposal.
     let watching = false;
+    // The live loop reads this MUTABLE deadline: a save landing inside a
+    // running watch renews it to now + HANDOFF_WAIT_MS, so the save's own
+    // handoff gets a full observation window instead of the tail of the
+    // round that was already running when it arrived.
+    let watchDeadline = 0;
     const watchReadiness = (): void => {
-      if (disposed || watching) return;
+      if (disposed) return;
+      watchDeadline = Date.now() + HANDOFF_WAIT_MS;
+      if (watching) return;
       watching = true;
-      const startedAt = Date.now();
       void (async () => {
-        while (!disposed && Date.now() - startedAt < HANDOFF_WAIT_MS) {
+        while (!disposed && Date.now() < watchDeadline) {
           const state = await probePersistenceStatus();
           if (disposed) return;
           if (state === 'ready') {

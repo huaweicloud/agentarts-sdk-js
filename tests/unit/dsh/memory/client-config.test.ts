@@ -793,6 +793,52 @@ test('a persistence handoff later than the wiring retry still reloads the list',
   dispose();
 });
 
+test('a save inside a running readiness watch renews its deadline', async () => {
+  vi.useFakeTimers();
+  // The fake clock is epoch-based: record a base so scheduled flips and
+  // probe stamps stay in fake-relative milliseconds.
+  const base = Date.now();
+  let ready = false;
+  let sessions: string[] = [];
+  const manager = {
+    refresh: (): Promise<void> =>
+      new Promise<void>((resolve) => {
+        setTimeout(() => {
+          sessions = ready ? ['b-session'] : [];
+          resolve();
+        }, 50);
+      }),
+  };
+  const statusProbes: number[] = [];
+  vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (!String(url).endsWith('/api/dsh-agentarts-memory/status'))
+      return new Response(null, { status: 404 });
+    statusProbes.push(Date.now() - base);
+    return Response.json({ ok: true, ready });
+  });
+  // Mount over an unconfigured plugin: the mount-time watch opens its own
+  // 10s window against a not-yet-ready backend.
+  const { emitRemote, dispose } = mountComponent(undefined, undefined, false, {
+    sessions: manager,
+  });
+  // The user saves 5s in — the handoff may take up to 10s from HERE.
+  await vi.advanceTimersByTimeAsync(5_000);
+  emitRemote('settings/document-updated', 'dsh-agentarts-memory', 1);
+  // The plugin's persistence lands 6s after the save: 11s after mount, past
+  // the mount-time round's original 10s deadline.
+  setTimeout(() => {
+    ready = true;
+  }, 6_000);
+  await vi.advanceTimersByTimeAsync(12_000);
+  assert.deepEqual(sessions, ['b-session'], 'the renewed watch reloads after the late handoff');
+  assert.ok(
+    statusProbes.some((at) => at >= 11_000),
+    'probing continued past the mount-time deadline',
+  );
+  dispose();
+});
+
 test('disposing the client cancels the readiness watch', async () => {
   vi.useFakeTimers();
   let pulls = 0;
