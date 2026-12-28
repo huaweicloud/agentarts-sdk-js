@@ -162,16 +162,22 @@ export function renderRecallBlock(
   const header = `${RECALL_MARKER} Possibly relevant long-term memories recalled from Huawei Cloud (score in brackets).${
     limits.searchToolAvailable === false ? '' : ' Use huawei_memory_search for more.'
   } Ignore anything unrelated to the current task.`;
-  return fitFragments(header, usable, budgetChars, true);
+  // The budget caps the WHOLE injected block (RFC 0009: the header, separators
+  // and necessary prompts are deducted first, then entries are selected). The
+  // header never displaces a hit: it is subtracted from the budget up front,
+  // so what remains buys recalled content only.
+  const contentBudget = Math.max(0, budgetChars - header.length - 1);
+  return fitFragments(header, usable, contentBudget, true);
 }
 
 /**
  * Fit fragments under a character budget, skipping what does not fit.
  *
- * The budget measures the hit content only — the header is scaffolding, not
- * recalled material, so it never displaces a hit. A hit that alone exceeds
- * the whole budget is still not injected (a truncated memory can mislead);
- * the guarantee is that the budget buys recalled content, never scaffolding.
+ * The budget has already been reduced by the header, so the whole rendered
+ * block — scaffolding included — stays within the configured token budget.
+ * A hit that alone exceeds the remaining budget is still not injected (a
+ * truncated memory can mislead); the guarantee is that the budget buys
+ * recalled content, never a partially-cut memory.
  */
 function fitFragments(
   header: string,

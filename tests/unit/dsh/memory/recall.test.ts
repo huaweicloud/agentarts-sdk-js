@@ -77,12 +77,11 @@ test('renderRecallBlock respects the token budget', () => {
   }));
   const budget = { tokenBudget: 100, minScore: 0 };
   const { block, included } = renderRecallBlock(hits, budget);
-  // The budget measures the hit content: the header is scaffolding and may
-  // put the whole block past budgetChars, but never the recalled material.
-  const body = block.split('\n').slice(1).join('\n');
+  // The budget caps the WHOLE block (RFC 0009: header deducted first), so
+  // the rendered text — scaffolding included — stays within budgetChars.
   assert.ok(
-    body.length <= 100 * CHARS_PER_TOKEN,
-    `hit content ${body.length} chars exceeds budget`,
+    block.length <= 100 * CHARS_PER_TOKEN,
+    `whole block ${block.length} chars exceeds budget`,
   );
   const kept = block.split('\n').length - 1;
   assert.ok(kept > 0 && kept < hits.length, `expected truncation, kept ${kept}`);
@@ -96,16 +95,25 @@ test('a minimal budget still recalls a typical short hit — the header never co
     { content: 'a'.repeat(300), score: 0.91 },
     { content: 'a typical short memory fact', score: 0.5 },
   ];
-  // 50 tokens is the configured minimum: 150 chars of hit content. The
-  // header (185 chars) used to consume the whole budget, admitting no hit.
+  // 120 tokens is the configured minimum: 360 chars for the whole block.
+  // The header (185 chars) is deducted first, leaving ~174 chars of content —
+  // enough for the typical short hit, while the 300-char hit stays out. (An
+  // earlier version let the header ride ON TOP of the budget, so a 50-token
+  // minimum injected a 324-char block: 2.2x the configured limit.)
   const { block, included, refs } = renderRecallBlock(hits, {
-    tokenBudget: 50,
+    tokenBudget: 120,
     minScore: 0,
   });
   assert.match(block, /a typical short memory fact/, 'the short hit is recalled');
   assert.doesNotMatch(block, /a{300}/, 'the over-budget hit stays out');
   assert.equal(included.length, 1);
   assert.equal(refs.length, 1);
+  // The reviewer's invariant: the whole block never exceeds tokenBudget×3
+  // characters (the chars-per-token estimate).
+  assert.ok(
+    block.length <= 120 * CHARS_PER_TOKEN,
+    `whole block ${block.length} chars exceeds the budget`,
+  );
 });
 
 test('renderRecallBlock returns positioned refs matching the emitted text (RFC 0001)', () => {
@@ -309,9 +317,12 @@ test('renderPreferenceBlock omits score prefixes and fits the token budget', () 
     id: `p${i}`,
   }));
   const { block, included, refs } = renderPreferenceBlock(many, { tokenBudget: 150 });
-  // The budget measures the preference lines; the header is scaffolding.
-  const body = block.split('\n').slice(1).join('\n');
-  assert.ok(body.length <= 150 * CHARS_PER_TOKEN, `lines ${body.length} chars exceeds budget`);
+  // The budget caps the whole section (header deducted first), so the block
+  // — header included — stays within budgetChars.
+  assert.ok(
+    block.length <= 150 * CHARS_PER_TOKEN,
+    `whole section ${block.length} chars exceeds budget`,
+  );
   assert.match(block.split('\n')[1]!, /- \(user_preference\)/);
   assert.doesNotMatch(block, /\[0\.90\]/);
   assert.ok(included.length > 1 && included.length < many.length, 'expected truncation');

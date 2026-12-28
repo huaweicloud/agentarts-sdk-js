@@ -162,16 +162,18 @@ export function renderPreferenceBlock(
   limits: { tokenBudget: number },
 ): RenderedPreference {
   const selected = selectPreferences(hits);
-  if (!selected.length) return { block: '', included: [], refs: [] };
-  // The budget measures the preference lines only — the header is scaffolding
-  // and never displaces a preference.
+  if (!selected.length) { return { block: '', included: [], refs: [] }; }
+  // The budget caps the whole section (RFC 0009): the header is deducted
+  // first, and what remains buys preference lines — the header never
+  // displaces a preference, and the section never exceeds the budget.
   const budgetChars = Math.max(120, Math.round(limits.tokenBudget * CHARS_PER_TOKEN));
+  const contentBudget = Math.max(0, budgetChars - PREFERENCE_HEADER.length - 1);
   const fragments: PositionedFragment[] = [];
   const included: MemoryHit[] = [];
   let used = 0;
   for (const hit of selected) {
     const text = `- (${hit.strategyType || 'user_preference'}) ${hit.content}`;
-    if (used + text.length + 1 > budgetChars) continue;
+    if (used + text.length + 1 > contentBudget) continue;
     fragments.push({ text, hit });
     included.push(hit);
     used += text.length + 1;

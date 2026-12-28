@@ -118,7 +118,7 @@ test('resolveConfig keeps explicit switches and clamps numbers', () => {
   const config = resolveConfig(
     {
       enabled: false,
-      recall: { mode: 'off', topK: 999, minScore: 9, cacheMs: -1, timeoutMs: 1 },
+      recall: { mode: 'off', topK: 999, minScore: 9, cacheMs: -1, timeoutMs: 1, tokenBudget: 1 },
       tools: { enabled: false },
     },
     {},
@@ -129,6 +129,9 @@ test('resolveConfig keeps explicit switches and clamps numbers', () => {
   assert.equal(config.recall.minScore, 1);
   assert.equal(config.recall.cacheMs, 0);
   assert.equal(config.recall.timeoutMs, 100);
+  // 120 is the floor: the recall header (~185 chars) must fit inside the
+  // budget with room left for at least one short hit.
+  assert.equal(config.recall.tokenBudget, 120);
   assert.equal(config.tools.enabled, false);
 });
 
