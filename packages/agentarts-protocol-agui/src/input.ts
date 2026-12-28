@@ -1,6 +1,9 @@
 import * as schemas from '@ag-ui/core/schemas';
 import type { RunAgentInput } from '@ag-ui/core';
-import { ProtocolHttpError } from '@huaweicloud/agentarts-sdk/sdk/runtime';
+import { ProtocolHttpError, requireIdentifier } from '@huaweicloud/agentarts-sdk/sdk/runtime';
+import { aguiErrorDetail, aguiValidationDetails } from './error-detail.js';
+
+const LEGACY_TEXT_LIMIT = 65536;
 
 type ObjectSchema = { shape: Record<string, unknown> };
 const object = (value: unknown): value is Record<string, unknown> =>
@@ -26,6 +29,31 @@ const sources: Record<string, ObjectSchema> = {
   url: schemas.UrlSourceSchema,
   file: schemas.FileSourceSchema,
 };
+
+/** Identifiers needed to find a stored run without validating a full AG-UI input. */
+export interface AguiReplayTarget {
+  readonly threadId: string;
+  readonly runId: string;
+}
+
+/**
+ * Extract a replay target from a raw request body. `threadId` is the storage
+ * key and stays required, while `messages` is not needed by a lookup. Values
+ * are never used for authentication or scope selection.
+ */
+export function parseReplayTarget(raw: unknown): AguiReplayTarget | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  if (typeof value.runId !== 'string' || typeof value.threadId !== 'string') return undefined;
+  try {
+    return {
+      threadId: requireIdentifier(value.threadId, 'threadId'),
+      runId: requireIdentifier(value.runId, 'runId'),
+    };
+  } catch {
+    return undefined;
+  }
+}
 
 /** Protocol objects are closed; metadata, state, tool parameters and forwardedProps are open. */
 export function textInput(raw: unknown, onWarning: (message: string) => void, rich = false): RunAgentInput {
@@ -111,7 +139,8 @@ export function textInput(raw: unknown, onWarning: (message: string) => void, ri
     }
   }
   const parsed = schemas.RunAgentInputSchema.safeParse(clean);
-  if (!parsed.success) throw new ProtocolHttpError(400, 'INVALID_INPUT', 'Invalid AG-UI input');
+  if (!parsed.success)
+    throw new ProtocolHttpError(400, 'INVALID_INPUT', 'Invalid AG-UI input', {}, aguiValidationDetails(parsed.error.issues));
   const input = parsed.data;
   if (input.protocolVersion !== undefined) {
     const version = /^(\d+)\.(\d+)$/.exec(input.protocolVersion);
@@ -151,8 +180,17 @@ export function textInput(raw: unknown, onWarning: (message: string) => void, ri
         .join('');
     }
     const text = value ?? '';
-    if (typeof text !== 'string' || text.length > 65536)
-      throw new ProtocolHttpError(400, 'INVALID_INPUT', 'Text content limit exceeded');
+    if (typeof text !== 'string')
+      throw new ProtocolHttpError(400, 'INVALID_INPUT', 'Text content limit exceeded', {}, [
+        aguiErrorDetail(['messages', index, 'content'], 'invalid_type', 'Expected string'),
+      ]);
+    if (text.length > LEGACY_TEXT_LIMIT)
+      throw new ProtocolHttpError(400, 'INVALID_INPUT', 'Text content limit exceeded', {}, [
+        aguiErrorDetail(['messages', index, 'content'], 'too_big', 'Text content limit exceeded', {
+          limit: LEGACY_TEXT_LIMIT,
+          actual: text.length,
+        }),
+      ]);
     return { ...message, content: text } as typeof message;
   });
   return input;

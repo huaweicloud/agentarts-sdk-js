@@ -1,5 +1,54 @@
 # @huaweicloud/agentarts-sdk
 
+## 0.0.19
+
+### Patch Changes
+
+- e133203: Add bounded, value-free `detail` entries to AG-UI HTTP validation errors (`INVALID_INPUT`, resume failures and legacy text-length limits) while keeping the existing `error` code and HTTP status unchanged. `ProtocolHttpError` accepts an optional sanitized detail array; failures that are not `ProtocolHttpError` remain `INTERNAL_ERROR` without a message or stack.
+- errormessage
+- Updated dependencies
+  - @huaweicloud/huaweicloud-sdk-agentidentity@0.0.11
+
+## 0.0.18
+
+### Patch Changes
+
+- agui run id
+- Updated dependencies
+  - @huaweicloud/huaweicloud-sdk-agentidentity@0.0.10
+
+## 0.0.17
+
+### Patch Changes
+
+- 27b6c3d: Add the AgentArts AG-UI history extension at `GET {path}/history`, returning paginated AG-UI messages with the same authentication and identity/session isolation as runs. `createAguiAgent` keeps a separate per-thread transcript of completed runs, bounded by `maxHistoryMessages` and `maxHistoryBytes`, and accepts an optional `readHistory` provider for host-authoritative history. Protocol requests now expose their full request target so handlers can read query parameters.
+- agui history api
+- Updated dependencies
+  - @huaweicloud/huaweicloud-sdk-agentidentity@0.0.9
+
+## 0.0.16
+
+### Patch Changes
+
+- Align the SDK release with `@huaweicloud/agentarts-protocol-agui@0.0.16`, which adds terminal token usage, public execution errors, and durable replay.
+
+## 0.0.15
+
+### Patch Changes
+
+- e99d4d6: Support unsigned Playground plugin archives and configurable per-host limits for skills, plugins, MCP servers and allowed tools. Expose the same request parser for other transports. Preserve dynamic MCP and plugin tool names in Managed Chat stream events and history.
+
+## 0.0.14
+
+### Patch Changes
+
+- ac9e8a5: 新增知识库客户端，支持语义检索、分页筛选文档切片和查询切片详情，支持 SDK 与 V11 控制面签名。
+- 4152c7f: 新增运行时上下文的项目/工作区/渠道标识提取：`AgentArtsRuntimeContext` 增加
+  `getProjectId()` / `getWorkspaceId()` / `getChannelId()`（含对应 set 与 clear），
+  `AgentArtsRuntimeApp` 会从 `x-hw-agentarts-project-id`、`x-hw-agentarts-workspace-id`、
+  `x-hw-agentarts-channel-id` 三个网关请求头提取并写入上下文。
+- c3eb2b7: RuntimeClient 和 runtime CLI 新增 A2A 1.0 Agent Card 发现、JSON-RPC、HTTP+JSON 任务与消息调用，以及 AG-UI 1.0 事件流。
+
 ## 0.0.13
 
 ### Patch Changes

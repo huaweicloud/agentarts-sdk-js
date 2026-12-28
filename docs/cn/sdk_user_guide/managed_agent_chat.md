@@ -73,6 +73,7 @@ const events = await client.invokeChatPlayground(runtimeName, sessionId, {
     credential_provider_name: 'model_api_key_provider',
   },
   skills: [{ obs: { name: 'code-review', obs_url: signedSkillUrl } }],
+  plugins: [{ name: 'code-linter', obs_url: 'https://bucket.obs.cn-north-4.myhuaweicloud.com/plugins/code-linter.zip' }],
   tools: {
     browser: { name: 'review-browser', endpoint: 'https://browser.example.com' },
   },
@@ -80,6 +81,8 @@ const events = await client.invokeChatPlayground(runtimeName, sessionId, {
 let playgroundQuestion;
 for await (const { event, data } of events) {
   if (event === 'chat.delta') process.stdout.write(data.content);
+  // 仅在上游提供可展示的推理事件时触发，单独展示，避免混入最终回答。
+  if (event === 'chat.reasoning') console.log('推理', data.content);
   if (event === 'chat.ask_user_question') playgroundQuestion = data;
   if (event === 'chat.error') throw new Error(data.error ?? '调试失败');
 }
@@ -90,9 +93,12 @@ if (playgroundQuestion) console.log(playgroundQuestion.questions);
 | 配置 | 请求格式 |
 | --- | --- |
 | 模型 | `model_config` 是一个对象，必填 `name`、`base_url`。凭据通过 `credential_provider_name` 引用。使用模型代理时可指定 `use_model_proxy: true` 和 `credential_provider_type: 'api_key'`。 |
-| 技能 | `skills` 最多 50 项，每项的 `obs` 必填 `obs_url`、`name`，可选 `description`。下载地址过期后需重新获取。 |
-| MCP 网关 | `tools.mcp_config` 最多 50 项，每项必填 `id`、`name`、`endpoint`。可附带出站身份、认证方式和 `protocol_configuration` 对象。 |
+| 插件 | `plugins` 可省略，默认允许 0 至 10 项。每项必填 `obs_url`（8 至 16383 个字符的 HTTPS 对象直链，不能携带签名参数或访问凭据）和 `name`（真实包名，1 至 128 个字符）。可选 `id`（来源标识，1 至 128 个字符）、`description`（最多 4096 个字符）。兼容可选的 `type` 字符串。 |
+| 技能 | `skills` 默认最多 50 项，每项的 `obs` 必填 `obs_url`、`name`，可选 `description`。下载地址过期后需重新获取。 |
+| MCP 网关 | `tools.mcp_config` 默认最多 50 项，每项必填 `id`、`name`、`endpoint`。可附带出站身份、认证方式和 `protocol_configuration` 对象。 |
 | 浏览器与代码解释器 | `tools.browser`、`tools.code_interpreter` 均可选，各自必填 `name`、`endpoint`，可选 `credential_provider_name`。 |
+
+`allowed_tools` 默认最多 100 项。上述数量上限可由宿主通过 `playgroundLimits` 分别调整，仍需满足网关的请求限制。
 
 迁移旧请求时，请将模型数组 `model` 替换为 `model_config`，将技能 ID 和版本替换为 OBS 技能来源，将 `tools.mcp` 替换为完整的 `tools.mcp_config` 条目，并移除 `project_dir`、`memory`。已签名的下载地址应作为临时凭据保管。
 

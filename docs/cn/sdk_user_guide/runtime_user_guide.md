@@ -4,6 +4,8 @@
 
 AgentArts Runtime SDK 提供了将 Agent 封装为 HTTP/WebSocket 服务的能力。通过 `AgentArtsRuntimeApp` 类，您可以快速构建一个符合华为云 AgentArts 控制面标准的 Agent 服务。
 
+调用已部署服务请参见 [A2A 和 AG-UI 客户端](runtime_protocols.md#调用已部署的运行时) 和 [Managed Agent 对话](managed_agent_chat.md)。
+
 ### 核心组件
 
 | 组件 | 说明 |

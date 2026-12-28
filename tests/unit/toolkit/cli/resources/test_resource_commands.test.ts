@@ -139,6 +139,13 @@ describe('SDK -> Operations -> CLI coverage', () => {
         .mockResolvedValue(
           definition.method === 'createSwrSecret' ? ['registry', 'user', 'secret'] : { ok: true },
         );
+      if (definition.method === 'invokeAgui') {
+        mocks.client.invokeAgui.mockResolvedValue(
+          (async function* () {
+            yield { type: 'RUN_FINISHED', threadId: 'thread', runId: 'run' };
+          })(),
+        );
+      }
       if (['invokeChat', 'invokeChatPlayground', 'showChatHistory'].includes(definition.method)) {
         mocks.client[definition.method].mockResolvedValue(
           (async function* () {

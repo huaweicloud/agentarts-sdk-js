@@ -1,5 +1,54 @@
 # @huaweicloud/agentarts-protocol-a2a
 
+## 0.0.19
+
+### Patch Changes
+
+- errormessage
+- Updated dependencies [e133203]
+- Updated dependencies
+  - @huaweicloud/agentarts-sdk@0.0.19
+
+## 0.0.18
+
+### Patch Changes
+
+- agui run id
+- Updated dependencies
+  - @huaweicloud/agentarts-sdk@0.0.18
+
+## 0.0.17
+
+### Patch Changes
+
+- agui history api
+- Updated dependencies [27b6c3d]
+- Updated dependencies
+  - @huaweicloud/agentarts-sdk@0.0.17
+
+## 0.0.16
+
+### Patch Changes
+
+- Updated dependencies
+  - @huaweicloud/agentarts-sdk@0.0.16
+
+## 0.0.15
+
+### Patch Changes
+
+- Updated dependencies [e99d4d6]
+  - @huaweicloud/agentarts-sdk@0.0.15
+
+## 0.0.14
+
+### Patch Changes
+
+- Updated dependencies [ac9e8a5]
+- Updated dependencies [4152c7f]
+- Updated dependencies [c3eb2b7]
+  - @huaweicloud/agentarts-sdk@0.0.14
+
 ## 0.0.13
 
 ### Patch Changes

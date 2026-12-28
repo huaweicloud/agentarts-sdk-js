@@ -11,7 +11,7 @@ CLI 只处理参数、交互确认、文件输入输出和展示；Operations �
 | --- | --- | --- | --- |
 | memory | MemoryClient（19 个业务方法） | operations/memory | 空间 5 个既有命令 + 14 个数据面命令；status 为详情展示 |
 | gateway | GatewayClient（10 个业务方法） | operations/gateway | 既有 10 个命令全部接入 Operations |
-| runtime | RuntimeClient 及 LocalRuntimeClient | operations/runtime | 支持资源管理、云端会话与调用、顶层部署和本地 ping，Managed Agent 对话提供发送消息、中断和查询历史三个命令 |
+| runtime | RuntimeClient 及 LocalRuntimeClient | operations/runtime | 支持资源管理、云端会话与调用、顶层部署和本地 ping，支持 Managed Agent 对话、A2A 和 AG-UI |
 | identity | IdentityClient（18 个业务方法） | operations/identity | 新增 18 个命令 |
 | browser | Browser（38 个业务操作） | operations/browser | 新增资源、Profile、会话及自动化命令 |
 | code-interpreter | CodeInterpreter（17 个业务方法） | operations/code-interpreter | 新增资源、会话、代码执行及文件操作命令 |
@@ -184,6 +184,9 @@ pnpm cli code-interpreter execute-code my-tool SESSION_ID --code 'print(1 + 1)'
 | gateway.updateGatewayTarget | `agentarts gateway update-target` |
 | gateway.deleteGatewayTarget | `agentarts gateway delete-target` |
 | runtime.invokeAgent | `agentarts runtime invoke` |
+| runtime.getA2aAgentCard | `agentarts runtime get-a2a-agent-card` |
+| runtime.invokeA2a | `agentarts runtime invoke-a2a` |
+| runtime.invokeAgui | `agentarts runtime invoke-agui` |
 | runtime.invokeChat | `agentarts runtime invoke-chat` |
 | runtime.invokeChatPlayground | `agentarts runtime invoke-chat-playground` |
 | runtime.invokeChatInterrupt | `agentarts runtime invoke-chat-interrupt` |
@@ -195,6 +198,8 @@ pnpm cli code-interpreter execute-code my-tool SESSION_ID --code 'print(1 + 1)'
 | runtime.stopSession | `agentarts runtime stop-session` |
 
 LocalRuntimeClient.invokeAgent 由顶层 invoke --mode local 对应。运行时部署相关复合逻辑继续经过原 operations/runtime。
+
+[A2A 和 AG-UI](../sdk_user_guide/runtime_protocols.md#调用已部署的运行时) 命令共用 `--runtime-name`、`--session-id`、`--data-endpoint` 和 `--options`。用 `get-a2a-agent-card` 发现服务，`invoke-a2a --request '{"method":"GetTask","params":{"id":"task-1"}}'` 查询任务，或 `invoke-agui --input '{"threadId":"thread-1","runId":"run-1","messages":[],"tools":[],"context":[]}'` 发起运行。可用 `--options '{"endpoint":"blue","binding":"HTTP+JSON"}'` 指定 A2A 绑定和 Endpoint。CLI 在流结束后输出 JSON 事件数组，AG-UI 的 `RUN_ERROR` 会将退出码设为 1。需要逐条处理事件时使用 SDK。
 
 Managed Agent 对话命令共用 `--runtime-name`、`--session-id`，数据面地址可由 `--data-endpoint` 或 `AGENTARTS_RUNTIME_DATA_ENDPOINT` 指定。发送消息时传 `--body '{"query":"你好"}'`，中断时可传 `--body '{"intent":"pause"}'`，查询历史时可传 `--options '{"pageIdx":2}'`。对话和历史命令在流结束后按接收顺序输出 JSON 事件数组。
 

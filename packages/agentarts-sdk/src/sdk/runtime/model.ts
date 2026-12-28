@@ -8,6 +8,9 @@
 export const SESSION_HEADER = 'x-hw-agentarts-session-id';
 export const ACCESS_TOKEN_HEADER = 'X-HW-AgentGateway-Workload-Access-Token';
 export const USER_ID_HEADER = 'X-HW-AgentGateway-User-Id';
+export const PROJECT_ID_HEADER = 'x-hw-agentarts-project-id';
+export const WORKSPACE_ID_HEADER = 'x-hw-agentarts-workspace-id';
+export const CHANNEL_ID_HEADER = 'x-hw-agentarts-channel-id';
 
 export const CUSTOM_HEADER_PREFIX = 'X-Hw-AgentArts-Runtime-Custom-';
 

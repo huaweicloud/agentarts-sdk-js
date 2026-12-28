@@ -1,5 +1,59 @@
 # @huaweicloud/agentarts-protocol-agui
 
+## 0.0.19
+
+### Patch Changes
+
+- e133203: Add bounded, value-free `detail` entries to AG-UI HTTP validation errors (`INVALID_INPUT`, resume failures and legacy text-length limits) while keeping the existing `error` code and HTTP status unchanged. `ProtocolHttpError` accepts an optional sanitized detail array; failures that are not `ProtocolHttpError` remain `INTERNAL_ERROR` without a message or stack.
+- errormessage
+- Updated dependencies [e133203]
+- Updated dependencies
+  - @huaweicloud/agentarts-sdk@0.0.19
+
+## 0.0.18
+
+### Patch Changes
+
+- a625332: Add opt-in AG-UI run lifecycle controls to `createAguiAgent`. `threadId` is now required for `replayByRunId` lookups. `detachOnDisconnect` keeps a run executing after its SSE connection closes, `attachRunning` lets a reconnect for the same thread and run replay retained events and continue streaming without executing again, and `POST {path}/stop` explicitly cancels an active run with the `agui.stop_result` envelope. Also raises the live event window and reports `HISTORY_LOST` when an attaching client falls behind.
+- agui run id
+- Updated dependencies
+  - @huaweicloud/agentarts-sdk@0.0.18
+
+## 0.0.17
+
+### Patch Changes
+
+- 27b6c3d: Add the AgentArts AG-UI history extension at `GET {path}/history`, returning paginated AG-UI messages with the same authentication and identity/session isolation as runs. `createAguiAgent` keeps a separate per-thread transcript of completed runs, bounded by `maxHistoryMessages` and `maxHistoryBytes`, and accepts an optional `readHistory` provider for host-authoritative history. Protocol requests now expose their full request target so handlers can read query parameters.
+- 7264468: Add opt-in `replayByRunId` support to `createAguiAgent` so a retained run can be replayed as the existing snapshot stream by `runId` without resending the original input. Lookup stays inside the authenticated identity/platform-session scope, never executes the agent, returns `404 RUN_NOT_FOUND` for missing or evicted runs and `409` for running or ambiguous runs, and preserves strict validation when the option is disabled.
+- agui history api
+- Updated dependencies [27b6c3d]
+- Updated dependencies
+  - @huaweicloud/agentarts-sdk@0.0.17
+
+## 0.0.16
+
+### Patch Changes
+
+- 0f87383: Support optional AG-UI terminal token usage and explicit public execution errors, including durable replay.
+- Updated dependencies
+  - @huaweicloud/agentarts-sdk@0.0.16
+
+## 0.0.15
+
+### Patch Changes
+
+- Updated dependencies [e99d4d6]
+  - @huaweicloud/agentarts-sdk@0.0.15
+
+## 0.0.14
+
+### Patch Changes
+
+- Updated dependencies [ac9e8a5]
+- Updated dependencies [4152c7f]
+- Updated dependencies [c3eb2b7]
+  - @huaweicloud/agentarts-sdk@0.0.14
+
 ## 0.0.13
 
 ### Patch Changes

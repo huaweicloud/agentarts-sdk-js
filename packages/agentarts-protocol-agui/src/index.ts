@@ -2,10 +2,16 @@ import { createHash } from 'node:crypto';
 import { EventType, type Event } from '@ag-ui/core';
 import { textInput } from './input.js';
 import { EventEncoder } from '@ag-ui/encoder';
+export { AguiExecutionError } from './terminal.js';
+export type { TokenUsage } from '@ag-ui/core';
 export { createAguiAgent } from './agent.js';
 export { EventType } from '@ag-ui/core';
 export type { Event, RunAgentInput, Message, Tool, Interrupt, RunFinishedOutcome } from '@ag-ui/core';
 export type { AguiAgentOptions, AguiAgentContext, AguiAgentResult } from './agent.js';
+export {
+  aguiHistoryDefaultPageSize, aguiHistoryMaxPageSize, aguiHistoryMaxPages,
+  type AguiHistoryContext, type AguiHistoryPage, type AguiHistoryProvider, type AguiHistoryRequest, type AguiHistoryResult,
+} from './history.js';
 import {
   protocolFailure,
   protocolOrigins,

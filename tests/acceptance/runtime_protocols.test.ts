@@ -452,6 +452,32 @@ it('AGUI accepts an assistant history entry with omitted optional text', async (
   );
 });
 
+it('AGUI text profile reports oversized content location without echoing it', async () => {
+  const execute = vi.fn(() => 'hello');
+  const { post } = await setup(execute);
+  const secret = 'SECRET-TOKEN-123';
+  const content = secret + 'x'.repeat(65536);
+  const response = await post('/ag-ui', {
+    ...input(),
+    messages: [{ id: 'u', role: 'user', content }],
+  });
+  expect(response.status).toBe(400);
+  const body = await response.json();
+  expect(body).toMatchObject({
+    error: 'INVALID_INPUT',
+    message: 'Text content limit exceeded',
+    detail: [{
+      path: ['messages', 0, 'content'],
+      code: 'too_big',
+      message: 'Text content limit exceeded',
+      limit: 65536,
+      actual: content.length,
+    }],
+  });
+  expect(JSON.stringify(body)).not.toContain(secret);
+  expect(execute).not.toHaveBeenCalled();
+});
+
 it.each(['1.10', 'future-version'])(
   'AGUI remains compatible with peer version %s',
   async (protocolVersion) => {

@@ -642,7 +642,7 @@ it('cleans the stream and restores capacity when response header initialization 
   const url = await start(app);
   const response = await fetch(url + '/invocations', { method: 'POST', body: '{}' });
   expect(response.status).toBe(500);
-  await response.text();
+  expect(await response.json()).toEqual({ error: 'INTERNAL_ERROR' });
   expect(cleaned).toBe(1);
   expect(app.getCurrentPingStatus()).toBe(PingStatus.HEALTHY);
   app.entrypoint(() => ({ ok: true }));

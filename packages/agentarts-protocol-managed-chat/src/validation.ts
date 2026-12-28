@@ -1,6 +1,7 @@
 import { posix } from 'node:path';
 import { z } from 'zod';
 import { ProtocolHttpError } from '@huaweicloud/agentarts-sdk/sdk/runtime';
+import { isPlaygroundPluginUrl } from '@huaweicloud/agentarts-sdk/sdk/service';
 import type {
   ManagedAgentChatRequest,
   ManagedAgentInterruptIntent,
@@ -82,16 +83,23 @@ const modelConfig = z.discriminatedUnion('use_model_proxy', [
 ]);
 // Reject obsolete overrides explicitly instead of silently starting a different debug turn.
 const removedField = z.never().optional();
+const archiveUrl = z.string().min(8).max(16383).regex(httpsUrl);
+const archive = z.object({
+  obs_url: archiveUrl,
+  name: shortId,
+  description: z.string().max(4096).optional(),
+});
 const skillConfig = z.object({
-  obs: z.object({
-    obs_url: z.string().min(8).max(16383).regex(httpsUrl),
-    name: shortId,
-    description: z.string().max(4096).optional(),
-  }),
+  obs: archive,
   skill_id: removedField,
   skill_name: removedField,
   description: removedField,
   version: removedField,
+});
+const pluginConfig = archive.extend({
+  obs_url: archiveUrl.refine(isPlaygroundPluginUrl),
+  id: shortId.optional(),
+  type: shortId.optional(),
 });
 const mcpConfig = z.object({
   id: configId,
@@ -113,24 +121,44 @@ const toolConfig = z.object({
   endpoint: toolEndpoint,
   credential_provider_name: credentialProviderName.optional(),
 });
-const playground = z.object({
-  query: longText.min(1),
-  system_prompt: z.string().max(32768).optional(),
-  allowed_tools: z.array(shortId).max(100).optional(),
-  skills: z.array(skillConfig).max(50).optional(),
-  model_config: modelConfig.optional(),
-  tools: z
-    .object({
-      mcp_config: z.array(mcpConfig).max(50).optional(),
-      browser: toolConfig.optional(),
-      code_interpreter: toolConfig.optional(),
-      mcp: removedField,
-    })
-    .optional(),
-  project_dir: removedField,
-  model: removedField,
-  memory: removedField,
+const countLimit = z.int().nonnegative();
+const playgroundLimits = z.strictObject({
+  maxSkills: countLimit.default(50),
+  maxPlugins: countLimit.default(10),
+  maxMcpServers: countLimit.default(50),
+  maxAllowedTools: countLimit.default(100),
 });
+
+export type PlaygroundLimits = z.input<typeof playgroundLimits>;
+
+/** Compile a per-host parser once, independent of other deployments and the request body. */
+export function createPlaygroundRequestParser(limits: PlaygroundLimits = {}) {
+  const { maxSkills, maxPlugins, maxMcpServers, maxAllowedTools } = playgroundLimits.parse(limits);
+  const schema = z.object({
+    query: longText.min(1),
+    system_prompt: z.string().max(32768).optional(),
+    allowed_tools: z.array(shortId).max(maxAllowedTools).optional(),
+    skills: z.array(skillConfig).max(maxSkills).optional(),
+    plugins: z.array(pluginConfig).max(maxPlugins).optional(),
+    model_config: modelConfig.optional(),
+    tools: z
+      .object({
+        mcp_config: z.array(mcpConfig).max(maxMcpServers).optional(),
+        browser: toolConfig.optional(),
+        code_interpreter: toolConfig.optional(),
+        mcp: removedField,
+      })
+      .optional(),
+    project_dir: removedField,
+    model: removedField,
+    memory: removedField,
+  });
+  return (value: unknown): ManagedAgentPlaygroundRequest =>
+    parseStartRequest(schema, value, 'playground request');
+}
+
+export const parsePlaygroundRequest = createPlaygroundRequestParser();
+
 const resume = z.discriminatedUnion('status', [
   z.object({
     request_id: nonemptyFrameId,
@@ -156,10 +184,6 @@ function parseStartRequest<T>(schema: z.ZodType<T>, value: unknown, label: strin
     throw new ProtocolHttpError(400, 'invalid_request', 'Cannot mix start and answer fields');
   }
   return checked(schema, value, label, 400);
-}
-
-export function parsePlaygroundRequest(value: unknown): ManagedAgentPlaygroundRequest {
-  return parseStartRequest(playground, value, 'playground request');
 }
 
 export function parseChatRequest(value: unknown): ManagedAgentChatRequest {
@@ -202,15 +226,12 @@ const question = z.object({
     .max(4)
     .optional(),
 });
-const toolName = z.enum([
-  'read_file',
-  'write_file',
-  'edit_file',
-  'bash',
-  'list_files',
-  'glob',
-  'grep',
-]);
+// MCP and plugin tools are named at runtime. This validates event identifiers, not execution rights.
+const toolName = z
+  .string()
+  .min(1)
+  .max(256)
+  .regex(/^[^\s\p{Cc}]+$/u);
 // ToolCallArguments explicitly includes a generic JSON object alongside the built-in shapes.
 const toolArgs = z.record(z.string(), z.json());
 const toolCall = z.object({

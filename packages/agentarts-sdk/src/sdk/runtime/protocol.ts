@@ -11,20 +11,65 @@ import {
 import type { Response } from './app.js';
 import type { Logger } from '../utils/logging.js';
 
+/** One bounded, explicit, value-free field path for a public protocol error. */
+export interface ProtocolErrorDetail {
+  readonly path: readonly (string | number)[];
+  readonly code: string;
+  readonly message: string;
+  readonly limit?: number;
+  readonly actual?: number;
+}
+
+const MAX_PROTOCOL_DETAIL_ITEMS = 8;
+const MAX_PROTOCOL_DETAIL_PATH = 8;
+const MAX_PROTOCOL_DETAIL_SEGMENT = 64;
+const MAX_PROTOCOL_DETAIL_MESSAGE = 200;
+
+/** Keep only reviewed public fields; never copy caller-controlled objects wholesale. */
+function sanitizeProtocolErrorDetail(detail: unknown): readonly ProtocolErrorDetail[] | undefined {
+  if (!Array.isArray(detail)) return undefined;
+  const result: ProtocolErrorDetail[] = [];
+  for (const item of detail.slice(0, MAX_PROTOCOL_DETAIL_ITEMS)) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue;
+    const value = item as Record<string, unknown>;
+    if (typeof value.code !== 'string' || typeof value.message !== 'string' || !Array.isArray(value.path)) {
+      continue;
+    }
+    const path: Array<string | number> = [];
+    for (const segment of value.path.slice(0, MAX_PROTOCOL_DETAIL_PATH)) {
+      if (typeof segment === 'number') path.push(segment);
+      else if (typeof segment === 'string') path.push(segment.slice(0, MAX_PROTOCOL_DETAIL_SEGMENT));
+    }
+    result.push({
+      path,
+      code: value.code.slice(0, 64),
+      message: value.message.slice(0, MAX_PROTOCOL_DETAIL_MESSAGE),
+      ...(typeof value.limit === 'number' && Number.isFinite(value.limit) ? { limit: value.limit } : {}),
+      ...(typeof value.actual === 'number' && Number.isFinite(value.actual) ? { actual: value.actual } : {}),
+    });
+  }
+  return result.length ? result : undefined;
+}
+
 export class ProtocolHttpError extends Error {
+  readonly detail?: readonly ProtocolErrorDetail[];
   constructor(
     readonly status: number,
     readonly code: string,
     message: string,
     readonly headers: Record<string, string> = {},
+    detail?: readonly ProtocolErrorDetail[],
   ) {
     super(message);
     this.name = 'ProtocolHttpError';
+    this.detail = sanitizeProtocolErrorDetail(detail);
   }
 }
 export interface ProtocolRequest {
   readonly method: string;
   readonly path: string;
+  /** Full request target, including any query string, when the transport provides it. */
+  readonly url?: string;
   readonly headers: Readonly<IncomingHttpHeaders>;
   readonly signal: AbortSignal;
   json(maxBytes?: number, timeoutMs?: number, allowEmpty?: boolean): Promise<unknown>;
@@ -218,6 +263,7 @@ export function makeProtocolRequest(
   return {
     method: req.method ?? 'GET',
     path,
+    url: req.url ?? path,
     headers: Object.freeze({ ...req.headers }),
     signal,
     json(maxBytes = 1024 * 1024, timeoutMs = 10000, allowEmpty = false) {

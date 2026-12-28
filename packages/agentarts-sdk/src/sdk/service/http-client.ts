@@ -27,6 +27,11 @@ const logger = getLogger('sdk.service.http_client');
 
 const STREAM_CONTENT_TYPES = ['text/event-stream', 'application/x-ndjson'];
 
+/** Compare the media type independently of case, parameters and the raw response headers. */
+export function responseMediaType(contentType: string | null | undefined): string {
+  return contentType?.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+}
+
 /** Exception for API errors. */
 export class APIException extends Error {
   readonly statusCode: number;
@@ -431,10 +436,9 @@ export class BaseHTTPClient {
         dispatcher: this._getDispatcher(),
       } as any);
 
-      const contentType = response.headers.get('content-type') ?? '';
+      const contentType = responseMediaType(response.headers.get('content-type'));
       const isStream =
-        workingOptions.stream === true ||
-        STREAM_CONTENT_TYPES.some((streamType) => contentType.includes(streamType));
+        workingOptions.stream === true || STREAM_CONTENT_TYPES.includes(contentType);
 
       const responseHeaders: Record<string, string> = {};
       response.headers.forEach((value, key) => {

@@ -238,6 +238,48 @@ it.each(['a2a', 'agui'])(
   },
 );
 
+it('bounds protocol error details and never exposes unreviewed fields', async () => {
+  const { app, url } = await setup();
+  app.use({
+    routes: [{ path: '/error-detail', methods: ['POST'] }],
+    async handle() {
+      throw new ProtocolHttpError(
+        400,
+        'INVALID_INPUT',
+        'Invalid input',
+        {},
+        Array.from({ length: 10 }, (_, index) => ({
+          path: ['messages', index, 'S'.repeat(100)],
+          code: 'invalid_type',
+          message: 'M'.repeat(300),
+          input: 'SECRET-TOKEN-123',
+        })) as never,
+      );
+    },
+  });
+  app.use({
+    routes: [{ path: '/internal-error', methods: ['POST'] }],
+    async handle() {
+      throw new Error('PRIVATE-INTERNAL-MESSAGE');
+    },
+  });
+  const detailResponse = await post(url, '/error-detail', {});
+  expect(detailResponse.status).toBe(400);
+  const detailBody = await detailResponse.json() as any;
+  expect(detailBody).toMatchObject({ error: 'INVALID_INPUT', message: 'Invalid input' });
+  expect(detailBody.detail).toHaveLength(8);
+  expect(detailBody.detail[0]).toEqual({
+    path: ['messages', 0, 'S'.repeat(64)],
+    code: 'invalid_type',
+    message: 'M'.repeat(200),
+  });
+  expect(JSON.stringify(detailBody)).not.toContain('SECRET-TOKEN-123');
+
+  const internalResponse = await post(url, '/internal-error', {});
+  expect(internalResponse.status).toBe(500);
+  expect(await internalResponse.json()).toEqual({ error: 'INTERNAL_ERROR' });
+});
+
 it('rejects foreign tenant overrides, remote files, callbacks and unsupported AG-UI tools', async () => {
   const { url } = await setup();
   const base = sdk.SendMessageRequest.toJSON(message());

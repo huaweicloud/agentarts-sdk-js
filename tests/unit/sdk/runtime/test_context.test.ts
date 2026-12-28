@@ -79,4 +79,28 @@ describe('TestContext', () => {
     AgentArtsRuntimeContext.setSessionId(null);
     expect(AgentArtsRuntimeContext.getSessionId()).toBeNull();
   });
+
+  it('project id context', () => {
+    expect(AgentArtsRuntimeContext.getProjectId()).toBeNull();
+    AgentArtsRuntimeContext.setProjectId('project-123');
+    expect(AgentArtsRuntimeContext.getProjectId()).toBe('project-123');
+    AgentArtsRuntimeContext.setProjectId(null);
+    expect(AgentArtsRuntimeContext.getProjectId()).toBeNull();
+  });
+
+  it('workspace id context', () => {
+    expect(AgentArtsRuntimeContext.getWorkspaceId()).toBeNull();
+    AgentArtsRuntimeContext.setWorkspaceId('workspace-123');
+    expect(AgentArtsRuntimeContext.getWorkspaceId()).toBe('workspace-123');
+    AgentArtsRuntimeContext.setWorkspaceId(null);
+    expect(AgentArtsRuntimeContext.getWorkspaceId()).toBeNull();
+  });
+
+  it('channel id context', () => {
+    expect(AgentArtsRuntimeContext.getChannelId()).toBeNull();
+    AgentArtsRuntimeContext.setChannelId('channel-123');
+    expect(AgentArtsRuntimeContext.getChannelId()).toBe('channel-123');
+    AgentArtsRuntimeContext.setChannelId(null);
+    expect(AgentArtsRuntimeContext.getChannelId()).toBeNull();
+  });
 });

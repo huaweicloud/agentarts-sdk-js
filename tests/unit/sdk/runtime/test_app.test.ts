@@ -270,6 +270,28 @@ describe('TestBuildContext', () => {
 
     AgentArtsRuntimeContext.clear();
   });
+
+  it('build request context extracts project, workspace and channel headers', () => {
+    const app = new AgentArtsRuntimeApp();
+
+    const mockRequest = {
+      headers: {
+        'x-hw-agentarts-project-id': 'project-123',
+        'x-hw-agentarts-workspace-id': 'workspace-456',
+        'x-hw-agentgateway-user-id': 'user-789',
+        'x-hw-agentarts-channel-id': 'channel-000',
+      } as Record<string, string>,
+    };
+
+    app._buildRequestContext(mockRequest);
+
+    expect(AgentArtsRuntimeContext.getProjectId()).toBe('project-123');
+    expect(AgentArtsRuntimeContext.getWorkspaceId()).toBe('workspace-456');
+    expect(AgentArtsRuntimeContext.getUserId()).toBe('user-789');
+    expect(AgentArtsRuntimeContext.getChannelId()).toBe('channel-000');
+
+    AgentArtsRuntimeContext.clear();
+  });
 });
 
 describe('TestTaskContext', () => {
@@ -504,6 +526,64 @@ describe('TestHandleInvocation', () => {
     expect(response.statusCode).toBe(500);
     expect(jsonBody(response)['error']).toBe('ValueError');
   });
+
+  it('streaming invocation frames read the request-scoped project context', async () => {
+    const app = new AgentArtsRuntimeApp();
+
+    app.entrypoint(async function* () {
+      yield `project=${AgentArtsRuntimeContext.getProjectId()}`;
+      yield `workspace=${AgentArtsRuntimeContext.getWorkspaceId()}`;
+      yield `channel=${AgentArtsRuntimeContext.getChannelId()}`;
+      yield `user=${AgentArtsRuntimeContext.getUserId()}`;
+    });
+
+    const response = (await app._handleInvocation(makeRequest({ input: 'x' }, {
+      'x-hw-agentarts-project-id': 'project-B',
+      'x-hw-agentarts-workspace-id': 'workspace-B',
+      'x-hw-agentarts-channel-id': 'channel-B',
+      'x-hw-agentgateway-user-id': 'user-B',
+    }))) as any;
+
+    const frames: string[] = [];
+    expect(typeof response.contentStream?.[Symbol.asyncIterator]).toBe('function');
+    for await (const frame of response.contentStream) {
+      frames.push(String(frame));
+    }
+    const all = frames.join('');
+    expect(all).toContain('project-B');
+    expect(all).toContain('workspace-B');
+    expect(all).toContain('channel-B');
+    expect(all).toContain('user-B');
+  });
+
+  it('keeps the request context during cancellation cleanup yields', async () => {
+    const app = new AgentArtsRuntimeApp();
+    const seen: Array<string | null> = [];
+
+    app.entrypoint(async function* () {
+      try {
+        yield 'start';
+      } finally {
+        seen.push(AgentArtsRuntimeContext.getProjectId());
+        yield 'cleanup-1';
+        seen.push(AgentArtsRuntimeContext.getProjectId());
+        yield 'cleanup-2';
+      }
+    });
+
+    const response = (await app._handleInvocation(makeRequest({ input: 'x' }, {
+      'x-hw-agentarts-project-id': 'project-E',
+    }))) as any;
+
+    const stream = (response.contentStream as AsyncIterable<string>)[Symbol.asyncIterator]();
+    await stream.next();
+    await stream.return!();
+
+    // The finally block keeps yielding during cancellation cleanup; every one of
+    // those frames must still read the request-scoped value, and the slot clears.
+    expect(seen).toEqual(['project-E', 'project-E']);
+    expect(app.getCurrentPingStatus()).toBe(PingStatus.HEALTHY);
+  });
 });
 
 describe('TestHandlePing', () => {
@@ -621,11 +701,29 @@ describe('TestHandlePing', () => {
 
     expect(response.statusCode).toBe(200);
     expect(receivedSessionId).toBe('session-abc');
-    expect(AgentArtsRuntimeContext.getWorkloadAccessToken()).toBe('workload-token');
-    expect(AgentArtsRuntimeContext.getSessionId()).toBe('session-abc');
-    expect(AgentArtsRuntimeContext.getUserId()).toBe('user-xyz');
+    // The ping runs in its own request store and clears it afterwards, so nothing
+    // leaks into the process-level fallback store once the ping completes.
+    expect(AgentArtsRuntimeContext.getWorkloadAccessToken()).toBeNull();
+    expect(AgentArtsRuntimeContext.getSessionId()).toBeNull();
+    expect(AgentArtsRuntimeContext.getUserId()).toBeNull();
 
     AgentArtsRuntimeContext.clear();
+  });
+
+  it('ping does not leak headers into a subsequent headerless ping', async () => {
+    const app = new AgentArtsRuntimeApp();
+
+    const seen: Array<string | null> = [];
+    app.ping(() => {
+      seen.push(AgentArtsRuntimeContext.getProjectId());
+      return PingStatus.HEALTHY;
+    });
+
+    await app._handlePing({ headers: { 'x-hw-agentarts-project-id': 'project-A' } });
+    await app._handlePing({ headers: {} });
+
+    expect(seen[0]).toBe('project-A');
+    expect(seen[1]).toBeNull();
   });
 });
 
