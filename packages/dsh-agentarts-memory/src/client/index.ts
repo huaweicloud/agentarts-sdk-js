@@ -635,7 +635,19 @@ function MemoryRowConfig(props: SettingsProps): unknown {
   );
 }
 
-export const inject = ['slots', 'configForms', 'locale'];
+interface ClientSessions {
+  refresh?: () => Promise<void>;
+  list?: { getSnapshot?: () => { phase?: string } };
+}
+
+interface ClientRemote {
+  $on?: (event: string, listener: (...args: any[]) => void) => () => void;
+}
+
+export const inject = ['slots', 'configForms', 'locale', 'sessions', 'remote'];
+
+/** How long a config save waits for delayed persistence wiring before refreshing again. */
+const WIRING_RETRY_MS = 1200;
 
 export function apply(ctx: {
   slots: {
@@ -652,9 +664,62 @@ export function apply(ctx: {
       dictionaries: Record<string, Record<CopyKey, string>>,
     ) => () => void;
   };
+  sessions?: ClientSessions;
+  remote?: ClientRemote;
   effect: (install: () => () => void) => unknown;
 }): void {
   ctx.effect(() => ctx.locale.register(LOCALE, { en, zh }));
+
+  // Installing or saving this plugin can replace the Host's sessionPersistence
+  // service (JSONL <-> AgentArts), and saving a new Space/identity changes the
+  // visible session set. The open Workspaces list keeps the previous backend's
+  // rows until the client re-requests session.list, so refresh it when the
+  // host announces a plugin change, this plugin's settings change, or this
+  // plugin's client half arrives after the initial list was already loaded.
+  ctx.effect(() => {
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    const refresh = (): void => {
+      const sessions = ctx.sessions;
+      if (typeof sessions?.refresh !== 'function') return;
+      try {
+        void Promise.resolve(sessions.refresh.call(sessions)).catch(() => {});
+      } catch {
+        // A failed refresh leaves the current list; the next change retries.
+      }
+    };
+    const schedule = (delayMs: number): void => {
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        refresh();
+      }, delayMs);
+      timers.add(timer);
+    };
+    // At boot the initial list pull is still pending and fetches whatever
+    // persistence is mounted by the time it runs; only a list that already
+    // settled can hold another backend's rows.
+    if (ctx.sessions?.list?.getSnapshot?.().phase === 'ready') schedule(0);
+    const disposers: Array<() => void> = [];
+    const remote = ctx.remote;
+    if (typeof remote?.$on === 'function') {
+      disposers.push(
+        remote.$on('plugin-manager/changed', () => {
+          schedule(0);
+        }),
+        remote.$on('settings/document-updated', (namespace: string) => {
+          if (namespace !== ROW_ID) return;
+          schedule(0);
+          // The host wires persistence asynchronously after the saved config
+          // commits; refresh again once that handoff has settled.
+          schedule(WIRING_RETRY_MS);
+        }),
+      );
+    }
+    return () => {
+      for (const timer of timers) clearTimeout(timer);
+      timers.clear();
+      for (const dispose of disposers) dispose();
+    };
+  });
   // The bundle slot provides the view, while both contributions use the same live form.
   const form = ctx.configForms.get(ROW_ID);
   const mirror = ctx.configForms.describe?.();

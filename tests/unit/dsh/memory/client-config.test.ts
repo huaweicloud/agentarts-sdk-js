@@ -10,7 +10,10 @@ import { resolve } from 'node:path';
 // the browser walks: registration shape, slot injection, rendering paths,
 // and the hot save mutation (every field commits without a restart).
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 const root = resolve(import.meta.dirname, '../../../../packages/dsh-agentarts-memory');
 
@@ -124,13 +127,21 @@ function mountComponent(
   snapshot: Snapshot = { status: 'ready', value: {}, revision: 1, writable: true },
   mutate: Form['mutate'] = async () => true,
   savedKey = false,
+  options: { listPhase?: string } = {},
 ) {
   const { registration, require, setRerender, resetHooks } = loadRegistration();
   const clientExports = registration.factory(require) as Exports;
   const registered: Array<{ opts: Slot; comp: Component }> = [];
   const dictionaries: Record<string, Record<string, Record<string, string>>> = {};
+  const listeners = new Map<string, (...args: any[]) => void>();
+  const cleanups: Array<() => void> = [];
+  const refresh = vi.fn(async () => {});
   clientExports.apply({
-    effect: (install: () => () => void) => install(),
+    effect: (install: () => () => void) => {
+      const cleanup = install();
+      if (typeof cleanup === 'function') cleanups.push(cleanup);
+      return cleanup;
+    },
     locale: {
       register: (namespace: string, copy: Record<string, Record<string, string>>) => {
         dictionaries[namespace] = copy;
@@ -153,6 +164,18 @@ function mountComponent(
       get: (namespace: string): Form => {
         assert.equal(namespace, 'dsh-agentarts-memory');
         return { getSnapshot: () => snapshot, subscribe: () => () => {}, mutate };
+      },
+    },
+    sessions: {
+      refresh,
+      list: { getSnapshot: () => ({ phase: options.listPhase ?? 'pending' }) },
+    },
+    remote: {
+      $on: (event: string, listener: (...args: any[]) => void) => {
+        listeners.set(event, listener);
+        return () => {
+          if (listeners.get(event) === listener) listeners.delete(event);
+        };
       },
     },
     slots: {
@@ -178,6 +201,13 @@ function mountComponent(
     bundleSlot: bundle.opts,
     setRerender,
     resetHooks,
+    refresh,
+    emitRemote: (event: string, ...args: unknown[]) => {
+      listeners.get(event)?.(...args);
+    },
+    dispose: () => {
+      for (const cleanup of cleanups.reverse()) cleanup();
+    },
   };
 }
 
@@ -185,7 +215,7 @@ test('the built registration targets this package and both config slots', () => 
   const { registration, require } = loadRegistration();
   assert.equal(registration.id, '@huaweicloud/dsh-agentarts-memory');
   const clientExports = registration.factory(require) as Exports;
-  assert.deepEqual([...clientExports.inject], ['slots', 'configForms', 'locale']);
+  assert.deepEqual([...clientExports.inject], ['slots', 'configForms', 'locale', 'sessions', 'remote']);
   assert.equal(clientExports.ROW_ID, 'dsh-agentarts-memory');
   assert.equal(
     clientExports.ROW_CONFIG_KEY,
@@ -571,6 +601,51 @@ test('failed checks keep the draft, never mutate and never display raw errors', 
   assert.doesNotMatch(JSON.stringify(tree), /private-detail/);
   assert.match(JSON.stringify(tree), /无法连接 DSH/);
   assert.equal(mutate.mock.calls.length, 0);
+});
+
+test('a hot-loaded client refreshes a session list that already settled', async () => {
+  vi.useFakeTimers();
+  const { refresh, dispose } = mountComponent(undefined, undefined, false, { listPhase: 'ready' });
+  await vi.advanceTimersByTimeAsync(0);
+  assert.equal(refresh.mock.calls.length, 1, 'ready list is reloaded once');
+  await vi.advanceTimersByTimeAsync(5_000);
+  assert.equal(refresh.mock.calls.length, 1, 'no further refresh without a change event');
+  dispose();
+});
+
+test('plugin changes and this plugin settings save reload the session list', async () => {
+  vi.useFakeTimers();
+  const { refresh, emitRemote, dispose } = mountComponent();
+  assert.equal(refresh.mock.calls.length, 0, 'pending initial list fetches the current backend');
+
+  emitRemote('settings/document-updated', 'other-plugin', 1);
+  await vi.advanceTimersByTimeAsync(0);
+  assert.equal(refresh.mock.calls.length, 0, 'another namespace does not reload sessions');
+
+  emitRemote('settings/document-updated', 'dsh-agentarts-memory', 2);
+  await vi.advanceTimersByTimeAsync(0);
+  assert.equal(refresh.mock.calls.length, 1, 'config save refreshes immediately');
+  await vi.advanceTimersByTimeAsync(1_200);
+  assert.equal(refresh.mock.calls.length, 2, 'delayed retry covers asynchronous persistence wiring');
+
+  emitRemote('plugin-manager/changed', { reason: 'install' });
+  await vi.advanceTimersByTimeAsync(0);
+  assert.equal(refresh.mock.calls.length, 3, 'install/enable announces the replacement backend');
+
+  dispose();
+  emitRemote('plugin-manager/changed', { reason: 'remove' });
+  await vi.advanceTimersByTimeAsync(0);
+  assert.equal(refresh.mock.calls.length, 3, 'disposed client stops listening');
+});
+
+test('a failed host session-list refresh is contained', async () => {
+  vi.useFakeTimers();
+  const { refresh, emitRemote, dispose } = mountComponent();
+  refresh.mockRejectedValueOnce(new Error('offline'));
+  emitRemote('plugin-manager/changed', { reason: 'install' });
+  await vi.advanceTimersByTimeAsync(0);
+  assert.equal(refresh.mock.calls.length, 1);
+  dispose();
 });
 
 test('the registration rebuilds reproducibly', () => {
