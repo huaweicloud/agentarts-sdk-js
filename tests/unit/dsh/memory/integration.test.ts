@@ -40,7 +40,13 @@ function makeCtx(services: Record<string, unknown> = {}) {
     fiberDisposables: [] as Array<() => void>,
   };
   let scope: Array<() => void> | undefined;
-  let configChanged: ((paths: string[][]) => void) | undefined;
+  // Every loader/volatile-update listener stays live until disposed; cordis
+  // emits the event to all of them, so a single stored handler would shadow
+  // earlier registrations (the plugin now registers two).
+  const volatileHandlers: Array<(paths: string[][]) => void> = [];
+  const fireVolatile = (paths: string[][]): void => {
+    for (const handler of [...volatileHandlers]) handler(paths);
+  };
   function register<T>(items: T[], item: T): () => void {
     items.push(item);
     const dispose = () => {
@@ -56,9 +62,10 @@ function makeCtx(services: Record<string, unknown> = {}) {
     },
     on(name: string, handler: any) {
       if (name === 'loader/volatile-update') {
-        configChanged = handler;
+        volatileHandlers.push(handler);
         return () => {
-          configChanged = undefined;
+          const index = volatileHandlers.indexOf(handler);
+          if (index >= 0) volatileHandlers.splice(index, 1);
         };
       }
       // Real Cordis registers ctx.on through ctx.effect: during another
@@ -108,7 +115,7 @@ function makeCtx(services: Record<string, unknown> = {}) {
   return {
     ctx: ctx as unknown as import('../../../../packages/dsh-agentarts-memory/src/types.js').ToolContext,
     log,
-    configChanged: (paths: string[][]) => configChanged?.(paths),
+    configChanged: fireVolatile,
   };
 }
 
@@ -2989,4 +2996,110 @@ test('a stalled credential resolution frees the recall probe after the local bud
   const recovered = await hook({ step: 1, agent: {} }, next);
   assert.equal(stub.requests.length, 2, 'the freed scope queried again');
   assert.match(recovered.messages[0].content[0].text, /TypeScript/);
+});
+// ---------------------------------------------------------------------------
+// PR #59 review, finding 3: the settings page's extraction overrides must be
+// resolved from the SAME source the runtime reads (launch-environment snapshot
+// first, process environment second), not from the process environment alone.
+// ---------------------------------------------------------------------------
+
+test('a launch-environment extraction override drives the runtime and seeds the settings view', async (t) => {
+  const stub = await startStub({
+    responseFor: (url, body) =>
+      url?.endsWith('/messages')
+        ? {
+            count: body.messages.length,
+            messages: (body.messages as unknown[]).map((m, i) => ({ ...(m as object), seq: body.prev_seq + i + 1 })),
+          }
+        : body,
+  });
+  t.onTestFinished(stub.close);
+  // The launch environment carries the override; the process environment does not.
+  const { ctx, log, configChanged } = makeCtx({
+    launchEnvironment: {
+      get: (n: string) =>
+        n === 'DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED' ? { value: 'true' } : undefined,
+    },
+  });
+  const settings = Config({
+    endpoint: stub.url,
+    spaceId: 'space-1',
+    apiKey: 'fixture-key',
+    extract: { enabled: false },
+  }) as DshConfig;
+  // Schemastery hands volatile fields to apply() as live references; mirror
+  // that with an object whose .get() the plugin can also commit into.
+  let current: unknown = {};
+  (settings as Record<string, unknown>).extractionEnvironment = {
+    get: () => ({}),
+    [Symbol.for('cosmokit.volatile.write')]: (value: unknown) => {
+      current = value;
+    },
+  };
+  await apply(ctx, settings);
+  assert.ok(log.journal, 'the plugin is wired');
+
+  // The runtime applies the launch override over the config row: rows written
+  // now participate in extraction even though extract.enabled=false in config.
+  assert.equal(log.journal!.extractFor('user/message'), true);
+
+  // The settings view is seeded from the launch environment, so the page shows
+  // the override as source-labeled and locked instead of "off".
+  assert.deepEqual(current, { enabled: true });
+
+  // A later volatile-only save (some other field) would have the loader commit
+  // the schema's import-time default into the ref; the plugin's
+  // loader/volatile-update listener re-seeds the launch-derived value.
+  current = {}; // simulate the loader clobber
+  // makeCtx routes loader/volatile-update through its configChanged channel.
+  configChanged([['extractionEnvironment']]);
+  assert.deepEqual(current, { enabled: true }, 'the reseed restores the launch value');
+
+  // The written row carries the override: skip_extract=false.
+  const writer = await log.journal!.create('extract-session', 'dsh/v1', { id: 'extract-session' });
+  await writer.append([
+    {
+      type: 'user/message',
+      payload: {
+        type: 'user/message',
+        seq: 0,
+        time: 1000,
+        surfaceOp: 'append',
+        data: { id: 'u-0', role: 'user', source: { kind: 'user' }, ...userMessage('overridden') },
+      },
+    },
+  ]);
+  await writer.close();
+  assert.equal(
+    stub.requests.find((request) => request.url?.endsWith('/messages'))!.body.messages[0]
+      .skip_extract,
+    false,
+    'the launch override let the row participate in extraction',
+  );
+});
+
+test('a process-environment extraction override without launch coverage still seeds the settings view', async (t) => {
+  const stub = await startStub();
+  t.onTestFinished(stub.close);
+  vi.stubEnv('DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED', 'false');
+  vi.stubEnv('DSH_AGENTARTS_MEMORY_EXTRACT_TYPES', 'user/message');
+  const { ctx, log } = makeCtx();
+  let current: unknown = 'unset';
+  const settings = Config({
+    endpoint: stub.url,
+    spaceId: 'space-1',
+    apiKey: 'fixture-key',
+  }) as DshConfig;
+  (settings as Record<string, unknown>).extractionEnvironment = {
+    get: () => ({}),
+    [Symbol.for('cosmokit.volatile.write')]: (value: unknown) => {
+      current = value;
+    },
+  };
+  await apply(ctx, settings);
+  assert.ok(log.journal, 'the plugin is wired');
+  // envOf falls back to process.env when the launch snapshot has no entry.
+  assert.deepEqual(current, { enabled: false, types: ['user/message'] });
+  assert.equal(log.journal!.extractFor('user/message'), false);
+  assert.equal(log.journal!.extractFor('assistant/message'), false);
 });

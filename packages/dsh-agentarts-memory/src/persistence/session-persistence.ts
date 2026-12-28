@@ -299,8 +299,11 @@ class DshSessionHandle implements SessionHandle {
   writer?: any;
   deferredSeed: boolean;
   /**
-   * The connection the Session was created under. A deferred seed and its
-   * failure cleanup belong to that backend: both are pinned to it, so a
+   * The connection the Session was created under, carried out of the creation
+   * itself (the writer queue's `connection`), NOT re-read here: the handle is
+   * constructed after the create response returns, and the live connection
+   * may already have moved to another Space. A deferred seed and its failure
+   * cleanup belong to the creation backend: both are pinned to it, so a
    * settings switch cannot write the seed to — or delete the same ID from —
    * a different Space or endpoint. TypeScript-private only: the runtime
    * property must survive host-side prototype surgery on handles.
@@ -327,7 +330,7 @@ class DshSessionHandle implements SessionHandle {
     this.access = writer ? 'write' : 'read';
     this.writer = writer;
     this.deferredSeed = deferredSeed;
-    this.seedConnection = deferredSeed ? journal.captureConnection() : undefined;
+    this.seedConnection = deferredSeed ? (writer?.connection as PinnedConnection | undefined) : undefined;
     this.lastCount = head.next_seq;
   }
 

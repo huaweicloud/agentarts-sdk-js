@@ -128,6 +128,11 @@ export interface CreateOptions {
   signal?: AbortSignal;
   /** Pre-resolved writer identity (fork path); otherwise resolved per policy. */
   identity?: SessionIdentity;
+  /**
+   * The connection captured where the logical operation began (the fork entry
+   * points). Absent captures a fresh snapshot before this method's first await.
+   */
+  connection?: PinnedConnection;
 }
 
 /** The seed of a new session: inherited history, fork prefix and metadata. */
@@ -273,9 +278,15 @@ export class SessionJournal {
     format: string,
     header: Record<string, unknown>,
     seed: CreateSeed = {},
-    { signal, identity: given }: CreateOptions = {},
+    { signal, identity: given, connection: givenConnection }: CreateOptions = {},
   ): Promise<AppendQueue> {
     signal?.throwIfAborted();
+    // Pin before the first await — the parent head, the history pages, the
+    // Session create, the seed writes and the cleanup all belong to the
+    // connection that was live when the caller started the operation. A
+    // mid-flight settings switch then refuses every remaining step instead of
+    // reading the parent from one backend and writing the child to another.
+    const connection = givenConnection ?? this.#store.captureConnection?.();
     const parentId =
       seed.parent_session_id ??
       (header.origin === 'subagent' && typeof header.parentSession === 'string'
@@ -291,7 +302,7 @@ export class SessionJournal {
     if (seed.parent_session_id !== undefined) {
       let source: SessionHead;
       try {
-        source = await this.head(seed.parent_session_id, signal);
+        source = await this.head(seed.parent_session_id, signal, { connection });
       } catch (error) {
         if ((error as SessionStoreError)?.kind !== 'not_found') throw error;
         throw missingForkPrefix();
@@ -308,6 +319,7 @@ export class SessionJournal {
         seed.parent_end_seq,
         signal,
         source,
+        connection,
       );
       records = [...prefix.map(eventInput), ...records];
     }
@@ -321,11 +333,10 @@ export class SessionJournal {
     // Validate every seed record before creating a Session or committing a prefix.
     const batches = [...this.batches(records, identity)];
     signal?.throwIfAborted();
-    // Pin the whole creation — the Session create, the seed writes, the
-    // verification reads and any failure cleanup — to the connection live
-    // now: a settings switch mid-create must refuse the remainder, never
-    // send the cleanup DELETE of this ID to a different backend.
-    const connection = this.#store.captureConnection?.();
+    // The whole creation — the Session create, the seed writes, the
+    // verification reads and any failure cleanup — runs on the connection
+    // pinned above: a settings switch mid-create must refuse the remainder,
+    // never send the cleanup DELETE of this ID to a different backend.
     const session = await this.#store.createSession(
       {
         id,
@@ -345,7 +356,7 @@ export class SessionJournal {
       }
       this.identities.assertOwnership(head, identity, id);
     }
-    const queue = new AppendQueue(this, id, head, identity);
+    const queue = new AppendQueue(this, id, head, identity, connection);
     try {
       // The pending-seed marker survives ambiguous network failures during creation.
       if (batches.length) await queue.appendAll(batches, queue.next, signal, connection);
@@ -710,6 +721,7 @@ export class SessionJournal {
   async *iterEvents(
     id: string,
     options: IterEventsOptions = {},
+    connection?: PinnedConnection,
   ): AsyncGenerator<DecodedJournalEvent> {
     const {
       type,
@@ -719,7 +731,7 @@ export class SessionJournal {
       signal,
       snapshot,
     } = options;
-    const session = snapshot ?? (await this.head(id, signal));
+    const session = snapshot ?? (await this.head(id, signal, { connection }));
     if (session.id !== id) throw new Error('Session snapshot belongs to a different session');
     harnessMetadata(session);
     const end = end_seq ?? session.next_seq;
@@ -736,7 +748,7 @@ export class SessionJournal {
     let offset = start;
     while (offset < end) {
       const size = Math.min(MESSAGE_LIMIT, limit, end - offset);
-      const page = await this.listMessages(id, offset, size, signal);
+      const page = await this.listMessages(id, offset, size, signal, false, connection);
       if (page.total < end || !page.items.length || page.items.length > size) {
         throw new Error('Missing AgentArts message page');
       }
@@ -766,6 +778,7 @@ export class SessionJournal {
     length?: number,
     signal?: AbortSignal,
     snapshot?: SessionHead,
+    connection?: PinnedConnection,
   ): Promise<DecodedJournalEvent[]> {
     if (length === 0 || (snapshot && offset >= snapshot.next_seq)) return [];
     const end =
@@ -773,13 +786,17 @@ export class SessionJournal {
         ? undefined
         : Math.min(snapshot.next_seq, length === undefined ? snapshot.next_seq : offset + length);
     const rows: DecodedJournalEvent[] = [];
-    for await (const event of this.iterEvents(id, {
-      start_seq: offset,
-      end_seq: end,
-      limit: Math.min(1000, length ?? 1000),
-      signal,
-      snapshot,
-    })) {
+    for await (const event of this.iterEvents(
+      id,
+      {
+        start_seq: offset,
+        end_seq: end,
+        limit: Math.min(1000, length ?? 1000),
+        signal,
+        snapshot,
+      },
+      connection,
+    )) {
       rows.push(event);
       if (length !== undefined && rows.length === length) break;
     }
@@ -907,11 +924,16 @@ export class SessionJournal {
     meta?: Record<string, unknown>,
   ): Promise<{ session: SessionHead; identity?: SessionIdentity }> {
     if (!target || id === target) throw new Error('AgentArts fork requires a distinct target ID');
-    const source = await this.head(id);
+    // Pin before the first parent read: the source head, the history pages,
+    // the child create and the final verification must all observe one
+    // backend. Capturing after the reads would let a switch mid-pagination
+    // write the parent's history (read from A) into a child on B.
+    const connection = this.#store.captureConnection?.();
+    const source = await this.head(id, undefined, { connection });
     const format = harnessMetadata(source);
     const identity = await this.#resolveWriterIdentity(target, id);
     if (identity) this.identities?.assertOwnership(source, identity, id);
-    const records = await this.records(id, 0, undefined, undefined, source);
+    const records = await this.records(id, 0, undefined, undefined, source, connection);
     const header =
       (meta?.harness as { header?: Record<string, unknown> } | undefined)?.header ??
       ({ ...format.header, id: target } as Record<string, unknown>);
@@ -924,10 +946,10 @@ export class SessionJournal {
         inherited_event_count: format.inherited_event_count,
         records: records.map(eventInput),
       },
-      { identity },
+      { identity, connection },
     );
     await writer.close();
-    return { session: await this.head(target, undefined, { identity }), identity };
+    return { session: await this.head(target, undefined, { identity, connection }), identity };
   }
 }
 
@@ -960,6 +982,14 @@ class AppendQueue {
    * own (static or identity-free) stamping.
    */
   identity?: SessionIdentity;
+  /**
+   * The connection the Session was created under, captured before the first
+   * request of the creation and carried out to the handle: a deferred seed
+   * and its failure cleanup belong to that backend, not to whatever
+   * connection is live when the handle is constructed. Opened (not created)
+   * writers leave this undefined and pin per operation.
+   */
+  connection?: PinnedConnection;
   failure?: unknown;
   closed = false;
   closing?: Promise<void>;
@@ -970,11 +1000,13 @@ class AppendQueue {
     id: string,
     session: SessionHead,
     identity?: SessionIdentity,
+    connection?: PinnedConnection,
   ) {
     this.#journal = journal;
     this.id = id;
     this.session = session;
     this.identity = identity;
+    this.connection = connection;
     this.next = session.next_seq;
     this.#line = session.next_seq;
     // Register the fixed identity for the search paths; close() releases it.
@@ -991,6 +1023,13 @@ class AppendQueue {
   ): Promise<{ events: DecodedJournalEvent[] }> {
     if (this.closed) throw new Error('Append queue closed');
     if (this.#failed || this.#overflow) return Promise.reject(this.failure ?? this.#overflow);
+    // Snapshot the connection with the event itself — before any batching
+    // window, credential await or retry, and BEFORE reserving queue capacity —
+    // so the records can only ever be delivered to the backend that was live
+    // when the caller accepted them, and a failed capture (an invalid live
+    // endpoint) leaves the pending-record and pending-byte budgets untouched:
+    // the same handle must stay usable after the address is corrected.
+    const connection = this.#journal.captureConnection();
     if (records.length + this.#pendingRecords > MAX_PENDING_RECORDS) return this.#refuseOverflow();
     const json = JSON.stringify(records);
     const bytes = Buffer.byteLength(json);
@@ -998,10 +1037,6 @@ class AppendQueue {
     const captured = JSON.parse(json) as DshEvent[];
     this.#pendingRecords += captured.length;
     this.#pendingBytes += bytes;
-    // Snapshot the connection with the event itself — before any batching
-    // window, credential await or retry — so the records can only ever be
-    // delivered to the backend that was live when the caller accepted them.
-    const connection = this.#journal.captureConnection();
     return this.#enqueue({
       records: captured,
       allowExtraction,

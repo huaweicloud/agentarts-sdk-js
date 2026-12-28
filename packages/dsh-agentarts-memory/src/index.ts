@@ -92,6 +92,13 @@ export interface DshConfig extends Omit<
   identity?: {
     mode?: IdentityMode | Live<IdentityMode>;
   };
+  /**
+   * The settings page's mirror of the host's extraction overrides. A volatile
+   * reference: `apply` commits the launch-environment-derived value into it
+   * and re-commits it after every volatile-only save (see
+   * {@link commitExtractionEnvironment}).
+   */
+  extractionEnvironment?: Live<{ enabled?: boolean; types?: string[] }>;
   extract?: {
     enabled?: Live<boolean>;
     types?: unknown;
@@ -152,6 +159,54 @@ function extractionEnvironmentForSettings() {
   } catch {
     return {};
   }
+}
+
+/**
+ * The cosmokit volatile-reference write channel. The loader's volatile-only
+ * commit updates the running fiber's references through this symbol; the
+ * plugin uses it to seed the settings page's `extractionEnvironment` with the
+ * same launch-environment + process-environment resolution the runtime reads,
+ * without importing `@deepseek-ai/cosmokit` (not a declared dependency of the
+ * packed artifact). The symbol is a global-registry key, identical across
+ * every copy of the library.
+ */
+const VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write');
+
+type WritableVolatileRef = { get(): unknown; [VOLATILE_WRITE]: (value: unknown) => void };
+
+/** Whether a config field is a volatile reference the plugin can commit into. */
+function isVolatileRef(value: unknown): value is WritableVolatileRef {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    typeof (value as { get?: unknown }).get === 'function' &&
+    VOLATILE_WRITE in value
+  );
+}
+
+/** Deep-freeze plain data so a committed snapshot matches cosmokit's own output shape. */
+function frozenSnapshot(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return Object.freeze(value.map(frozenSnapshot));
+  return Object.freeze(
+    Object.fromEntries(Object.entries(value).map(([key, item]) => [key, frozenSnapshot(item)])),
+  );
+}
+
+/**
+ * Commit the host-launch-derived extraction overrides into the settings
+ * field's volatile reference. The schema default cannot do this: it is
+ * evaluated at module import, before the `launchEnvironment` service exists,
+ * and the loader's volatile commit would otherwise clobber the ref with that
+ * import-time default on every unrelated settings save. The
+ * `loader/volatile-update` listener re-commits after each such save, keeping
+ * the settings page's view pinned to the same source the runtime reads.
+ */
+function commitExtractionEnvironment(
+  field: unknown,
+  value: { enabled?: boolean; types?: string[] },
+): void {
+  if (isVolatileRef(field)) field[VOLATILE_WRITE](frozenSnapshot(value));
 }
 
 /**
@@ -344,6 +399,32 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
       config,
     );
   const { spaceId, actorId, assistantId } = readMemoryConfig();
+
+  // The settings page must show the extraction overrides the RUNTIME will
+  // actually apply — resolved from the same launch-environment snapshot, not
+  // from the process environment the schema default could see at import
+  // time. Commit that resolution into the settings field's volatile
+  // reference; a launch-environment value the page previously missed (the
+  // switch showing "off" while rows still wrote skip_extract=false) becomes
+  // visible, source-labeled and locked, matching the README contract.
+  // `loader/volatile-update` re-commits it after every settings save: the
+  // loader's own volatile commit replaces the ref's value with the schema's
+  // import-time default whenever the raw config carries no explicit
+  // extractionEnvironment, and this listener restores the launch-derived
+  // value before the settings describe folds the response for the client.
+  const readExtractionForSettings = (): { enabled?: boolean; types?: string[] } => {
+    try {
+      return extractionEnvironment(launchEnvironmentSnapshot);
+    } catch {
+      return {};
+    }
+  };
+  commitExtractionEnvironment(config.extractionEnvironment, readExtractionForSettings());
+  const reseedExtractionEnvironment = (paths: readonly (readonly string[])[]): void => {
+    if (paths.some((path) => path[0] === 'extractionEnvironment'))
+      commitExtractionEnvironment(config.extractionEnvironment, readExtractionForSettings());
+  };
+  ctx.on?.('loader/volatile-update', reseedExtractionEnvironment);
 
   // The API key is a credential *reference* (credentialRef parity): the value
   // never enters configuration files, and resolution is per request — a key
