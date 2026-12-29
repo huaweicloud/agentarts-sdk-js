@@ -3,7 +3,7 @@
 
   container: agentarts-settings / inline-size;
   display: grid;
-  gap: 24px;
+  gap: 16px;
   inline-size: 100%;
   max-inline-size: 42rem;
   min-inline-size: 0;
@@ -25,11 +25,15 @@
   font-weight: 500;
 }
 
-.pair,
-.singleField,
-.advancedGrid {
+.storage {
+  display: grid;
+  gap: 8px;
+}
+
+.columns {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  align-items: start;
   gap: 12px 16px;
 }
 
@@ -41,21 +45,22 @@
 }
 
 @container agentarts-settings (inline-size >= 36rem) {
-  .pair,
-  .singleField {
+  .columns {
     grid-template-columns: minmax(0, 3fr) minmax(0, 4fr);
   }
 
-  .pair > .field {
-    grid-row: span 3;
-    grid-template-rows: subgrid;
-    row-gap: 4px;
+  .storage > .field,
+  .field[data-field='identity.mode'] > .select,
+  .field[data-field='identity.mode'] > .control {
+    inline-size: calc((100% - 16px) * 3 / 7);
   }
-}
 
-@container agentarts-settings (inline-size >= 30rem) {
-  .advancedGrid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .field[data-field='apiKeyEnv'] {
+    grid-column: 2;
+  }
+
+  .field[data-field='identity.mode'] {
+    grid-column: 1 / -1;
   }
 }
 
@@ -102,7 +107,7 @@
   pointer-events: none;
 }
 
-.select:has(.control:disabled) > svg {
+.select > .control:disabled + svg {
   color: var(--dsw-alias-label-secondary);
 }
 
@@ -125,7 +130,7 @@
 .control:focus-visible,
 .keyInput:has(.keyValue:focus-visible),
 .disclosure:focus-visible,
-.checkbox:focus-visible {
+.hintLink:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 2px;
 }
@@ -186,6 +191,13 @@
   overflow-wrap: anywhere;
 }
 
+.hintLink {
+  color: var(--dsw-alias-link);
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .notice {
   padding: 8px 12px;
   border-radius: var(--dsw-radius-md);
@@ -211,6 +223,7 @@
 
 .advanced {
   min-inline-size: 0;
+  margin-block-start: 6px;
   border-block: 0.5px solid var(--dsw-alias-border-l2);
 }
 
@@ -263,7 +276,7 @@ details[open] > .disclosure > svg {
 }
 
 .policyGroups > .section + .section,
-.credentials {
+.identity {
   border-block-start: 0.5px solid var(--dsw-alias-border-l2);
 }
 
@@ -271,19 +284,8 @@ details[open] > .disclosure > svg {
   padding-block-start: 16px;
 }
 
-.advancedGrid {
-  padding-block: 4px;
-}
-
-.field[data-field='apiKeyEnv'],
-.field[data-field='identity.mode'] {
-  grid-column: 1 / -1;
-}
-
-@container agentarts-settings (inline-size >= 30rem) {
-  .field[data-field='identity.mode'] {
-    max-inline-size: 18rem;
-  }
+.identity > .columns {
+  padding-block: 4px 0;
 }
 
 .toggle {
@@ -297,26 +299,19 @@ details[open] > .disclosure > svg {
   flex: none;
 }
 
-.includeTools,
+.toggle:has(> button:enabled) {
+  cursor: pointer;
+}
+
+.toggleCopy {
+  display: grid;
+  min-inline-size: 0;
+}
+
 .currentRule {
   display: grid;
   justify-items: start;
   gap: 4px;
-}
-
-.includeTools label {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-block-size: 28px;
-}
-
-.checkbox {
-  inline-size: 16px;
-  block-size: 16px;
-  margin: 0;
-  flex: none;
-  accent-color: var(--dsw-alias-state-business-primary);
 }
 
 .actions {
@@ -337,6 +332,10 @@ details[open] > .disclosure > svg {
 }
 
 @media (pointer: coarse) {
+  .toggle {
+    min-block-size: 44px;
+  }
+
   .control,
   .keyValue {
     font-size: 16px;
@@ -347,8 +346,7 @@ details[open] > .disclosure > svg {
     --agentarts-control-height: 44px;
   }
 
-  .settings .keyToggle,
-  .includeTools label {
+  .settings .keyToggle {
     min-block-size: 36px;
   }
 }

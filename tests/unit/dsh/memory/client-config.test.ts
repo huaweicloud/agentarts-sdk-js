@@ -287,17 +287,29 @@ test('the bundle page renders all fields using the injected form', () => {
   ]) {
     assert.ok(text.includes(key), `field label ${key}`);
   }
-  for (const label of ['记忆提取', '同时从工具调用中提取记忆', '记忆召回', '何时使用记忆']) {
+  for (const label of ['记忆提取', '允许从工具调用中提取记忆', '记忆召回', '何时使用记忆', '会话身份']) {
     assert.ok(text.includes(label), `advanced settings section ${label}`);
   }
+  const connectionRows = page.children.filter((el) => ['spaceId', 'endpoint'].includes(
+    String((el as Element | null)?.props?.['data-field']),
+  )) as Element[];
+  assert.deepEqual(connectionRows.map((el) => el.props?.['data-field']), ['spaceId', 'endpoint']);
+  const authentication = deepFind(page, (el) => el.props?.role === 'group' && el.props?.['aria-label'] === '认证');
+  assert.deepEqual(
+    (authentication?.children as Element[] | undefined)?.map((el) => el.props?.['data-field']),
+    ['authType', 'apiKey', 'apiKeyEnv'],
+  );
+  assert.doesNotMatch(text, /记忆库连接|凭证与会话身份/);
   assert.equal(
     deepFind(page, (el) => el.type === 'input' && el.props?.type === 'number'),
     undefined,
   );
   assert.equal(
-    deepFind(page, (el) => el.type === 'input' && el.props?.type === 'checkbox')?.props?.checked,
-    false,
+    deepFind(page, (el) => el.type === 'input' && el.props?.type === 'checkbox'),
+    undefined,
   );
+  const toolsSwitch = deepFind(page, (el) => el.type === 'switch' && el.props?.label === '允许从工具调用中提取记忆');
+  assert.equal(toolsSwitch?.props?.checked, false);
   assert.ok(deepFind(page, (el) => el.type === 'select' && el.props?.name === 'recallChoice'));
   assert.doesNotMatch(text, /需通过配置文件修改/);
   assert.doesNotMatch(text, /应用并重启/);
@@ -546,7 +558,7 @@ test('Desktop shows one localized restart notice when reopening settings with ch
   const page = renderBundle('en');
   const notice = deepFind(page, el => el.props?.['data-restart-pending'] === '');
   assert.match(JSON.stringify(notice), /AgentArts is still in use. Fully quit and reopen DSH Desktop/);
-  const label = deepFind(page, el => el.type === 'label' && el.children[0] === 'Storage');
+  const label = deepFind(page, el => el.type === 'label' && el.children[0] === 'Session storage method');
   assert.ok(label);
   assert.doesNotMatch(JSON.stringify(page), /Storage after restart|Currently using/);
 });
@@ -565,6 +577,37 @@ test('IAM explains its launch requirements and omits API-key inputs', () => {
       undefined,
     );
   }
+});
+
+test('dynamic session identity explains its dependency and links to the GitHub project', () => {
+  const { renderBundle, resetHooks, setRerender } = mountComponent();
+  let page = renderBundle();
+  setRerender(() => {
+    resetHooks();
+    page = renderBundle();
+  });
+  const field = (name: string) => deepFind(page, (el) => el.props?.name === name);
+  const reference = () => deepFind(page, (el) => el.type === 'a');
+  const changeIdentity = (value: string) => {
+    (field('identity.mode')?.props?.onChange as (event: { currentTarget: { value: string } }) => void)({
+      currentTarget: { value },
+    });
+  };
+
+  assert.ok(field('actorId'));
+  assert.equal(reference(), undefined);
+  changeIdentity('provider');
+  assert.equal(field('actorId'), undefined);
+  assert.ok(field('assistantId'));
+  const hintId = field('identity.mode')?.props?.['aria-describedby'];
+  assert.ok(hintId);
+  const hint = deepFind(page, (el) => el.props?.id === hintId);
+  assert.match(JSON.stringify(hint), /依赖 memoryIdentity 服务，请参考/);
+  assert.equal(reference()?.props?.href, 'https://github.com/huaweicloud/agentarts-sdk-js');
+  assert.match(JSON.stringify(field('identity.mode')), /动态解析/);
+  changeIdentity('static');
+  assert.ok(field('actorId'));
+  assert.equal(reference(), undefined);
 });
 
 test('buildOps emits one ordered set per touched field, nested paths included', () => {
@@ -659,7 +702,7 @@ test('existing YAML and environment rules project faithfully and an unrelated ed
   ]);
 });
 
-test('checking tool extraction writes both tool events together with the dialogue events', async () => {
+test('enabling the tool extraction switch writes both tool events together with the dialogue events', async () => {
   vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
   vi.stubGlobal('fetch', async () => Response.json({ ok: true }));
   const writes: unknown[] = [];
@@ -676,11 +719,10 @@ test('checking tool extraction writes both tool events together with the dialogu
     page = renderBundle();
   });
 
-  const checkbox = deepFind(page, (el) => el.type === 'input' && el.props?.type === 'checkbox');
-  assert.ok(checkbox);
-  (checkbox.props!.onChange as (event: { currentTarget: { checked: boolean } }) => void)({
-    currentTarget: { checked: true },
-  });
+  const toolsSwitch = deepFind(page, (el) => el.type === 'switch' && el.props?.label === '允许从工具调用中提取记忆');
+  assert.ok(toolsSwitch);
+  assert.ok(deepFind(page, (el) => el.type === 'label' && el.children.includes(toolsSwitch)));
+  (toolsSwitch.props!.onChange as (checked: boolean) => void)(true);
   await (page.props!.onSubmit as (event: { preventDefault(): void }) => Promise<void>)({
     preventDefault() {},
   });
@@ -1037,8 +1079,8 @@ test.each(['agentarts', undefined])('a policy save skips validation and storage 
     desktopSessionStorage: storage,
     desktopStorageStatus: { current: 'agentarts', restartRequired: false },
   });
-  const checkbox = page.field(el => el.type === 'input' && el.props?.type === 'checkbox');
-  (checkbox.onChange as (event: { currentTarget: { checked: boolean } }) => void)({ currentTarget: { checked: true } });
+  const toolsSwitch = page.field(el => el.type === 'switch' && el.props?.label === '允许从工具调用中提取记忆');
+  (toolsSwitch.onChange as (checked: boolean) => void)(true);
   await page.submit();
   assert.equal(page.send.mock.calls.length, 0);
   assert.deepEqual(page.mutate.mock.calls[0]![0], [

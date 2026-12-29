@@ -30,10 +30,11 @@ export const ROW_CONFIG_KEY = `${PACKAGE_NAME}#${ROW_ID}`;
 export const BUNDLE_CONFIG_KEY = PACKAGE_NAME;
 
 const LOCALE = 'agentarts.memory.settings';
+const PROJECT_URL = 'https://github.com/huaweicloud/agentarts-sdk-js';
 
 export interface FieldSpec {
   readonly key: string;
-  readonly group: 'connection' | 'authentication' | 'credentials';
+  readonly group: 'connection' | 'authentication' | 'identity';
   readonly label: CopyKey;
   readonly hint?: CopyKey;
   readonly placeholder?: string;
@@ -60,27 +61,27 @@ export const FIELDS: readonly FieldSpec[] = [
   { key: 'apiKey', group: 'authentication', label: 'apiKey', hint: 'apiKeyHint' },
   {
     key: 'apiKeyEnv',
-    group: 'credentials',
+    group: 'authentication',
     label: 'apiKeyEnv',
     hint: 'apiKeyEnvHint',
     placeholder: 'HUAWEICLOUD_SDK_MEMORY_API_KEY',
   },
   {
     key: 'identity.mode',
-    group: 'credentials',
+    group: 'identity',
     label: 'identityMode',
     options: { static: 'staticIdentity', provider: 'providerIdentity' },
   },
   {
     key: 'actorId',
-    group: 'credentials',
+    group: 'identity',
     label: 'actorId',
     hint: 'actorIdHint',
     placeholder: 'dsh-user',
   },
   {
     key: 'assistantId',
-    group: 'credentials',
+    group: 'identity',
     label: 'assistantId',
     hint: 'assistantIdHint',
     placeholder: 'dsh',
@@ -456,9 +457,23 @@ function MemoryRowConfig(props: SettingsProps): unknown {
           : spec.key === 'identity.mode' && provider
             ? 'providerHint'
             : spec.hint;
-    const hint = hintKey
-      ? h('p', { id: hintId, className: css.hint }, t(hintKey))
-      : null;
+    let hint: unknown = null;
+    if (hintKey === 'providerHint') {
+      const [beforeLink, afterLink] = t(hintKey).split('{link}');
+      hint = h(
+        'p',
+        { id: hintId, className: css.hint },
+        beforeLink,
+        h(
+          'a',
+          { className: css.hintLink, href: PROJECT_URL, target: '_blank', rel: 'noopener noreferrer' },
+          t('providerReference'),
+        ),
+        afterLink,
+      );
+    } else if (hintKey) {
+      hint = h('p', { id: hintId, className: css.hint }, t(hintKey));
+    }
     const fieldValue = isKey
       ? (draft.apiKey ?? '')
       : (current(spec.key) ?? Object.keys(spec.options ?? {})[0] ?? '');
@@ -561,6 +576,32 @@ function MemoryRowConfig(props: SettingsProps): unknown {
       IconChevronDownOutlineRegular ? h(IconChevronDownOutlineRegular, { size: 16 }) : null,
     );
 
+  const toggle = (
+    label: CopyKey,
+    hint: CopyKey | undefined,
+    hintId: string,
+    checked: boolean,
+    locked: boolean,
+    onChange: (checked: boolean) => void,
+  ): unknown =>
+    h(
+      'label',
+      { className: css.toggle },
+      h(
+        'span',
+        { className: css.toggleCopy },
+        h('span', { className: css.label }, t(label)),
+        hint ? h('span', { className: css.hint, id: hintId }, t(hint)) : null,
+      ),
+      h(Switch, {
+        label: t(label),
+        describedBy: hint ? hintId : undefined,
+        checked,
+        disabled: disabled || locked,
+        onChange,
+      }),
+    );
+
   const envEnabled = storedAt(value, 'extractionEnvironment.enabled');
   const envTypes = storedAt(value, 'extractionEnvironment.types');
   const extracting = (envEnabled ?? current('extract.enabled')) !== false;
@@ -583,24 +624,13 @@ function MemoryRowConfig(props: SettingsProps): unknown {
     'section',
     { className: css.section, 'aria-labelledby': `${id}-extraction` },
     h('h4', { className: css.heading, id: `${id}-extraction` }, t('extraction')),
-    h(
-      'div',
-      { className: css.toggle },
-      h(
-        'div',
-        null,
-        h('span', { className: css.label }, t('extractEnabled')),
-        extractHint
-          ? h('p', { className: css.hint, id: `${id}-extract-hint` }, t(extractHint))
-          : null,
-      ),
-      h(Switch, {
-        label: t('extractEnabled'),
-        describedBy: extractHint ? `${id}-extract-hint` : undefined,
-        checked: extracting,
-        disabled: disabled || typeof envEnabled === 'boolean',
-        onChange: (checked: boolean) => edit('extract.enabled', checked),
-      }),
+    toggle(
+      'extractEnabled',
+      extractHint,
+      `${id}-extract-hint`,
+      extracting,
+      typeof envEnabled === 'boolean',
+      (checked) => edit('extract.enabled', checked),
     ),
     customExtraction
       ? h(
@@ -630,31 +660,13 @@ function MemoryRowConfig(props: SettingsProps): unknown {
             : null,
         )
       : extracting
-        ? h(
-            'div',
-            { className: css.includeTools },
-            h(
-              'label',
-              null,
-              h('input', {
-                className: css.checkbox,
-                type: 'checkbox',
-                checked: includeTools,
-                disabled: disabled || Array.isArray(envTypes),
-                'aria-describedby': `${id}-tools-hint`,
-                onChange: (event: { currentTarget: { checked: boolean } }) =>
-                  edit(
-                    'extract.types',
-                    event.currentTarget.checked ? EXTRACT_EVENT_TYPES : DIALOGUE_EXTRACT_TYPES,
-                  ),
-              }),
-              t('includeToolExtraction'),
-            ),
-            h(
-              'p',
-              { className: css.hint, id: `${id}-tools-hint` },
-              t(Array.isArray(envTypes) ? 'extractTypesEnvironment' : 'toolExtractionHint'),
-            ),
+        ? toggle(
+            'includeToolExtraction',
+            Array.isArray(envTypes) ? 'extractTypesEnvironment' : 'toolExtractionHint',
+            `${id}-tools-hint`,
+            includeTools,
+            Array.isArray(envTypes),
+            (checked) => edit('extract.types', checked ? EXTRACT_EVENT_TYPES : DIALOGUE_EXTRACT_TYPES),
           )
         : null,
   );
@@ -691,20 +703,6 @@ function MemoryRowConfig(props: SettingsProps): unknown {
     ),
   );
 
-  const group = (name: 'connection' | 'authentication', fields: readonly FieldSpec[]): unknown =>
-    h(
-      'section',
-      { className: css.section, 'data-section': name, 'aria-labelledby': `${id}-${name}` },
-      h('h4', { className: css.heading, id: `${id}-${name}` }, t(name)),
-      h(
-        'div',
-        { className: fields.length > 1 ? css.pair : css.singleField },
-        ...fields.map((field) =>
-          renderField(name === 'authentication' && iam ? { ...field, hint: 'iamHint' } : field),
-        ),
-      ),
-    );
-
   // The feedback line: one sanitized localized sentence. A `cleanupFailed`
   // failure carries the host-verified probe id (already format-checked), which
   // support can look up without exposing any server-side detail.
@@ -725,29 +723,24 @@ function MemoryRowConfig(props: SettingsProps): unknown {
     !state.writable ? h('p', { className: css.notice, role: 'status' }, t('readOnly')) : null,
     desktop
       ? h(
-          'section',
-          { className: css.section, 'aria-labelledby': `${id}-storage-title` },
-          h('h4', { className: css.heading, id: `${id}-storage-title` }, t('storage')),
+          'div',
+          { className: css.storage },
           h(
             'div',
-            { className: css.singleField },
-            h(
-              'div',
-              { className: css.field },
-              h('label', { className: css.label, htmlFor: `${id}-storage` }, t('desktopStorage')),
-              select(
-                {
-                  id: `${id}-storage`,
-                  name: DESKTOP_STORAGE_FIELD,
-                  'aria-describedby': desktop.restartRequired ? `${id}-storage-restart` : undefined,
-                  disabled,
-                  value: nextStorage,
-                  onChange: (event: { currentTarget: { value: string } }) =>
-                    edit(DESKTOP_STORAGE_FIELD, event.currentTarget.value),
-                },
-                h('option', { value: 'agentarts' }, t('cloudStorage')),
-                h('option', { value: 'local' }, t('localStorage')),
-              ),
+            { className: css.field },
+            h('label', { className: css.label, htmlFor: `${id}-storage` }, t('desktopStorage')),
+            select(
+              {
+                id: `${id}-storage`,
+                name: DESKTOP_STORAGE_FIELD,
+                'aria-describedby': desktop.restartRequired ? `${id}-storage-restart` : undefined,
+                disabled,
+                value: nextStorage,
+                onChange: (event: { currentTarget: { value: string } }) =>
+                  edit(DESKTOP_STORAGE_FIELD, event.currentTarget.value),
+              },
+              h('option', { value: 'agentarts' }, t('cloudStorage')),
+              h('option', { value: 'local' }, t('localStorage')),
             ),
           ),
           desktop.restartRequired
@@ -777,17 +770,17 @@ function MemoryRowConfig(props: SettingsProps): unknown {
       ? h('p', { className: css.hint, role: 'status' },
           t(savedHintKey()))
       : null,
-    group(
-      'connection',
-      FIELDS.filter((f) => f.group === 'connection'),
-    ),
-    group(
-      'authentication',
-      FIELDS.filter((f) => f.group === 'authentication' && (!iam || f.key !== 'apiKey')),
+    ...FIELDS.filter((field) => field.group === 'connection').map(renderField),
+    h(
+      'div',
+      { className: css.columns, role: 'group', 'aria-label': t('authentication') },
+      ...FIELDS.filter(
+        (field) => field.group === 'authentication' && (!iam || field.key === 'authType'),
+      ).map((field) => renderField(iam ? { ...field, hint: 'iamHint' } : field)),
     ),
     h(
       'details',
-      { className: css.advanced },
+      { className: css.advanced, open: true },
       disclosure('advanced', 'advancedHint'),
       h(
         'div',
@@ -796,16 +789,13 @@ function MemoryRowConfig(props: SettingsProps): unknown {
         recallSection,
         h(
           'details',
-          { className: css.credentials },
-          disclosure('credentials'),
+          { className: css.identity, open: true },
+          disclosure('sessionIdentity'),
           h(
             'div',
-            { className: css.advancedGrid },
+            { className: css.columns },
             ...FIELDS.filter(
-              (field) =>
-                field.group === 'credentials' &&
-                (!iam || field.key !== 'apiKeyEnv') &&
-                (!provider || field.key !== 'actorId'),
+              (field) => field.group === 'identity' && (!provider || field.key !== 'actorId'),
             ).map(renderField),
           ),
         ),

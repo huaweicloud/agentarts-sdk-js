@@ -2,6 +2,6 @@
   "meta": {
     "title": "AgentArts memory",
     "description": "Save DSH sessions to a Huawei Cloud AgentArts memory space for cross-session search and recall.",
-    "detail": "README.md"
+    "detail": "locale/no-overview.md"
   }
 }
