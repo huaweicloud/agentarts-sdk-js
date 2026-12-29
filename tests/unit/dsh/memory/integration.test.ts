@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, test, vi } from 'vitest';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -3314,32 +3315,44 @@ test('an unrelated stored reference keeps Desktop local with nothing pending', a
   // A credentials document exists but holds only an unrelated key: the
   // default reference is still unconfigured, so no restart banner either.
   // The anchor resolves a stub credentials-local so the probe genuinely runs
-  // against the document rather than degrading to "no parser".
+  // against the document rather than degrading to "no parser". The stub
+  // records every parse call to a sidecar log and the generated file is
+  // syntax-checked first: a stub that silently fails to load would otherwise
+  // collapse into the probe's "not configured" answer and pass for the wrong
+  // reason. String.raw keeps the `\n` separator a real escape in the written
+  // file instead of splicing a newline into the generated source.
   const directory = mkdtempSync(join(tmpdir(), 'dsh-credentials-home-'));
   t.onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
   const credentialsLocal = join(directory, 'node_modules', '@deepseek-ai', 'dsh-credentials-local');
   mkdirSync(credentialsLocal, { recursive: true });
-  writeFileSync(
-    join(credentialsLocal, 'index.js'),
-    `
+  const stubPath = join(credentialsLocal, 'index.js');
+  writeFileSync(stubPath, String.raw`
     const nodePath = require('node:path')
+    const nodeFs = require('node:fs')
     exports.resolveSpec = (config) => ({
       filename: nodePath.resolve(config.dshHome ?? require('node:os').homedir(), '.credentials.yaml'),
       watch: true, debounceMs: 100,
     })
-    exports.parseCredentialsDocument = (text) => {
+    exports.parseCredentialsDocument = (text, filename) => {
       const refs = new Map()
       let inRefs = false
       for (const line of text.split('\n')) {
-        if (line === 'version: 1' || line === 'refs:') { inRefs = inRefs || line === 'refs:' ; continue }
+        if (line === 'version: 1') continue
+        if (line === 'refs:') { inRefs = true; continue }
         if (!inRefs || line.trim() === '') continue
         const match = /^  ([A-Za-z_][A-Za-z0-9_]*): (.*)$/.exec(line)
         if (match) refs.set(match[1], match[2])
       }
+      try {
+        nodeFs.appendFileSync(__dirname + '/parse-calls.log',
+          JSON.stringify({ filename, keys: [...refs.keys()] }) + '\n')
+      } catch {}
       return { refs, records: new Map(), ignoredKeys: [] }
     }
-  `,
-  );
+  `);
+  // The parser must genuinely load: prove the generated file parses before
+  // the plugin's probe swallows any load failure into "not configured".
+  execFileSync(process.execPath, ['--check', stubPath]);
   writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: 'anchor' }));
   writeFileSync(
     join(directory, '.credentials.yaml'),
@@ -3365,4 +3378,9 @@ test('an unrelated stored reference keeps Desktop local with nothing pending', a
   };
   await apply(ctx, settings);
   assert.deepEqual(captured.current, { current: 'local', restartRequired: false });
+  // The probe really ran the parser against the real document and read its
+  // (unrelated) contents — not a load failure dressed up as "unconfigured".
+  const calls = readFileSync(join(credentialsLocal, 'parse-calls.log'), 'utf8');
+  assert.match(calls, new RegExp(`"filename":"${directory.replaceAll('\\', '\\\\')}/.credentials.yaml"`));
+  assert.match(calls, /UNRELATED_KEY/);
 });

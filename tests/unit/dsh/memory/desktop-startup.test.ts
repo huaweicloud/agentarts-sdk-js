@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -73,6 +74,9 @@ async function bootHarness(
       return { refs, records: new Map(), ignoredKeys: [] }
     }
   `);
+  // Same guard as the integration harness: a generated stub that fails to
+  // parse would collapse into the probe's catch and quietly fake "local".
+  execFileSync(process.execPath, ['--check', join(credentialsLocal, 'index.js')]);
   const patches = rows.map(r => (r as { id?: string }).id === undefined
     ? { id: 'dsh-agentarts-memory', config: r } : r);
   if (credentialsDocument !== undefined) {
