@@ -9,7 +9,7 @@
 import Schema from '@deepseek-ai/schemastery';
 
 import { registerConnectionCheck, REF_NAME } from './check-connection.js';
-import { configuredDesktopStorage, desktopStartupConnection, desktopStartupStorage } from './desktop-startup.js';
+import { desktopStartupConnection, desktopStartupStorage, resolveDesktopStorage } from './desktop-startup.js';
 import { createLogger } from './memory/log.js';
 import {
   type DeploymentConfig,
@@ -472,14 +472,29 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     ? desktopStartupConnection(ctx, savedConnection())
     : undefined;
   const runtimeConnection = () => startupConnection ?? savedConnection();
+  // Anchors for the shared storage judgment: the boot selector and the
+  // settings-page restart banner resolve the credentials document through the
+  // same host parser, reached from the running profile's install anchor.
+  const desktopProfile = serviceOf(ctx, 'profileContext') as
+    { installAnchor?: string; home?: string } | undefined;
+  const desktopStorageAnchors: { installAnchor?: string; home?: string } = {
+    ...(typeof desktopProfile?.installAnchor === 'string' && desktopProfile.installAnchor
+      ? { installAnchor: desktopProfile.installAnchor } : {}),
+    ...(typeof desktopProfile?.home === 'string' && desktopProfile.home
+      ? { home: desktopProfile.home } : {}),
+  };
   const publishDesktopStorage = (): void => {
     if (!desktopStorage) return;
     const saved = savedConnection();
-    const desired = configuredDesktopStorage({
+    // The same judgment the boot selector made, so the restart banner reports
+    // a change only when the next boot would really pick differently: an old
+    // profile whose key sits in the credentials store behind the default
+    // reference is already cloud, not "restart to apply".
+    const desired = resolveDesktopStorage({
       ...saved,
       apiKeyEnv: liveOf(config.apiKeyEnv),
       [DESKTOP_STORAGE_FIELD]: liveOf(config.desktopSessionStorage),
-    }, envOf);
+    }, envOf, desktopStorageAnchors);
     const changed = startupConnection !== undefined &&
       (Object.keys(saved) as Array<keyof typeof saved>).some(key => saved[key] !== startupConnection[key]);
     commitSettingsMirror(config.desktopStorageStatus, {
