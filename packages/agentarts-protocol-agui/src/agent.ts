@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEncoder } from '@ag-ui/encoder';
 import { EventType } from '@ag-ui/core';
-import type { Event, RunAgentInput, RunFinishedOutcome, Interrupt, ToolMessage, TokenUsage, RunErrorEvent, Message } from '@ag-ui/core';
+import type { Event, RunAgentInput, RunFinishedOutcome, Interrupt, ToolMessage, TokenUsage, RunErrorEvent } from '@ag-ui/core';
 import { InterruptSchema } from '@ag-ui/core/schemas';
 import {
   ExecutionError, JsonResponse, MemoryProtocolStorage, ProtocolEventJournal, ProtocolHttpError, Response, StreamingResponse,
@@ -14,8 +14,8 @@ import { aguiErrorDetail } from './error-detail.js';
 import { executionFailure, terminalUsage } from './terminal.js';
 import { AguiSession } from './session.js';
 import {
-  mergeHistoryMessages, paginateHistory, parseHistoryPageIndex, parseHistoryPageSize, resolveHistoryPage,
-  trimHistoryMessages, validateHistoryMessages, type AguiHistoryContext, type AguiHistoryPage, type AguiHistoryProvider,
+  mergeHistoryEvents, historyRunCount, limitHistoryRuns, paginateHistory, parseHistoryPageIndex, parseHistoryPageSize, resolveHistoryPage,
+  trimHistoryEvents, validateHistoryEvents, type AguiHistoryContext, type AguiHistoryPage, type AguiHistoryProvider,
   type AguiHistoryRequest,
 } from './history.js';
 
@@ -43,16 +43,17 @@ export interface AguiAgentOptions extends ProtocolSessionOptions {
   /**
    * Server-authoritative history source for the AgentArts extension
    * `GET {path}/history`. When omitted, the agent keeps its own per-thread
-   * transcript of completed runs in `historyStorage` (or `storage`).
+   * event log of completed and interrupted runs in `historyStorage` (or
+   * `storage`). Providers return AG-UI events.
    */
   readHistory?: AguiHistoryProvider;
   /** Alias for `readHistory`. */
   history?: AguiHistoryProvider;
-  /** Storage for the built-in transcript; defaults to `storage`. */
+  /** Storage for the built-in event log; defaults to `storage`. */
   historyStorage?: ProtocolStorage;
-  /** Maximum messages kept in the built-in transcript; 0 keeps every message. Defaults to 1000. */
+  /** Maximum history entries (AG-UI events) kept in the built-in history; 0 keeps every entry. Defaults to 1000. */
   maxHistoryMessages?: number;
-  /** Maximum encoded size of the built-in transcript; 0 keeps every message. Defaults to 2 MiB. */
+  /** Maximum encoded size of the built-in history; 0 keeps every entry. Defaults to 2 MiB. */
   maxHistoryBytes?: number;
   /**
    * Allow read-only replay of a retained run by `runId` without matching the
@@ -91,7 +92,7 @@ interface RunRecord {
   state: unknown;
 }
 interface ThreadRecord { owner?: string; checkpoint?: unknown; interrupts: Interrupt[]; runs: RunRecord[] }
-interface HistoryRecord { messages: Message[] }
+interface HistoryRecord { events: Event[] }
 interface LiveRun {
   threadId: string;
   runId: string;
@@ -164,6 +165,36 @@ async function executeRun(
   }
 }
 
+/** Public 409 envelope for an active thread. The identifiers support POST {path}/stop. */
+export function activeRunConflict(threadId: string, runId: string, headers: Record<string, string>): JsonResponse {
+  return new JsonResponse({
+    statusCode: 409,
+    content: { error: 'RUN_ALREADY_ACTIVE', threadId, runId },
+    headers: { ...headers, 'cache-control': 'no-store' },
+  });
+}
+
+class ActiveRunConflict extends Error {
+  constructor(readonly threadId: string, readonly runId: string) { super('RUN_ALREADY_ACTIVE'); }
+}
+
+/** History contains the run input messages so AG-UI reducers can rebuild the conversation. */
+function historyInput(input: RunAgentInput): RunAgentInput {
+  return protocolSnapshot({
+    threadId: input.threadId,
+    runId: input.runId,
+    messages: input.messages,
+    tools: [],
+    context: [],
+  }, 4 * 1024 * 1024);
+}
+
+/** Only the recorded history copy gets the input; the live stream remains unchanged. */
+function withHistoryInput(events: readonly Event[], input: RunAgentInput | undefined): Event[] {
+  if (!input) return [...events];
+  return events.map(event => event.type === EventType.RUN_STARTED ? { ...event, input } : event);
+}
+
 /** The same bounded snapshot the strict replay path has always returned. */
 function replayEvents(threadId: string, run: RunRecord): Event[] {
   return [
@@ -219,7 +250,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
   async function readStoredHistory(principal: ExecutionPrincipal, session: string | undefined,
     query: AguiHistoryRequest): Promise<AguiHistoryPage> {
     const record = await historyStorage.get<HistoryRecord>(historyScopeFor(principal, session), query.threadId);
-    return paginateHistory(validateHistoryMessages(record?.messages ?? []), query);
+    return paginateHistory(validateHistoryEvents(record?.events ?? []), query);
   }
   async function findRun(scope: string, target: AguiReplayTarget): Promise<{ run?: RunRecord; thread?: ThreadRecord }> {
     const thread = await storage.get<ThreadRecord>(scope, target.threadId);
@@ -259,19 +290,36 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
       // Replay deliberately accepts input that is not a complete AG-UI request.
     }
   }
-  // The built-in transcript is separate from run retention, so deleting old
+  // The built-in event log is separate from run retention, so deleting old
   // runs for size never truncates the conversation. It is also best-effort:
   // failing to update history must not change the outcome of a completed run.
+  // Storage enforces its own node/size budget on the whole record. Re-sent
+  // conversations repeat inside every recorded RUN_STARTED.input, so the
+  // retention limits alone cannot keep the record writable: when a write is
+  // rejected, retry with fewer retained runs — never dropping the newest run
+  // and its terminal event — so history keeps recording instead of freezing.
   async function saveHistory(logger: ProtocolHost['logger'], principal: ExecutionPrincipal, session: string | undefined,
-    threadId: string, messages: readonly Message[]): Promise<void> {
-    if (readHistory || !messages.length) return;
-    try {
-      await historyStorage.update<HistoryRecord>(historyScopeFor(principal, session), threadId, previous => ({
-        messages: trimHistoryMessages(mergeHistoryMessages(previous?.messages ?? [], messages), historyLimits),
-      }));
-    } catch {
-      logger.warn('AG-UI history could not be persisted');
+    threadId: string, events: readonly Event[], input?: RunAgentInput): Promise<void> {
+    if (readHistory || !events.length) return;
+    const recorded = withHistoryInput(events, input);
+    let keep: number | undefined;
+    let mergedRuns = 0;
+    for (;;) {
+      try {
+        await historyStorage.update<HistoryRecord>(historyScopeFor(principal, session), threadId, previous => {
+          const merged = trimHistoryEvents(mergeHistoryEvents(previous?.events ?? [], recorded), historyLimits);
+          mergedRuns = historyRunCount(merged);
+          return { events: keep === undefined ? merged : limitHistoryRuns(merged, keep) };
+        });
+        return;
+      } catch (error) {
+        if (!overBudget(error)) break;
+        if (keep === undefined) keep = Math.max(1, mergedRuns - 1);
+        else if (keep <= 1) break;
+        else keep--;
+      }
     }
+    logger.warn('AG-UI history could not be persisted');
   }
   return {
     routes: [
@@ -399,7 +447,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
         const active = live.get(local);
         if (active) {
           if (!attachRunning || active.runId !== input.runId)
-            throw new ProtocolHttpError(409, 'RUN_ALREADY_ACTIVE', 'Thread already has an active run');
+            return activeRunConflict(key, active.runId, cors);
           if (active.fingerprint !== fingerprint)
             throw new ProtocolHttpError(409, 'RUN_CONFLICT', 'Run id already used with different input');
           return attachResponse(active, cors, request.signal);
@@ -453,7 +501,13 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
         claims.add(claim);
         try {
           await writeThread(storage, scope, key, record => {
-            if ((record?.owner && instances.has(record.owner) && !instances.get(record.owner)!.has(local)) || live.has(local)) throw new ProtocolHttpError(409, 'RUN_ALREADY_ACTIVE', 'Thread already active');
+            if ((record?.owner && instances.has(record.owner) && !instances.get(record.owner)!.has(local)) || live.has(local)) {
+              const activeRunId = live.get(local)?.runId
+                ?? record?.runs.filter(run => run.status === 'running').at(-1)?.id
+                ?? record?.runs.at(-1)?.id;
+              if (activeRunId !== undefined) throw new ActiveRunConflict(key, activeRunId);
+              throw new ProtocolHttpError(409, 'RUN_ALREADY_ACTIVE', 'Thread already active');
+            }
             if (record?.runs.some(run => run.id === input.runId)) throw new ProtocolHttpError(409, 'RUN_ALREADY_EXISTS', 'Run id already claimed');
             for (const pending of record?.interrupts ?? []) {
               const answer = supplied.get(pending.id);
@@ -471,7 +525,11 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
               id: input.runId, fingerprint, status: 'running', messages: input.messages, state: input.state ?? record?.runs.at(-1)?.state ?? {},
             }] });
           });
-        } catch (error) { claims.delete(claim); releaseClaim(); lease.release(); throw error; }
+        } catch (error) {
+          claims.delete(claim); releaseClaim(); lease.release();
+          if (error instanceof ActiveRunConflict) return activeRunConflict(error.threadId, error.runId, cors);
+          throw error;
+        }
         for (const failed of instances.values()) failed.delete(local);
         if (input.state === undefined) input.state = claimedPrior?.runs.at(-1)?.state ?? {};
         input.resume = [...supplied.values()].filter(entry => claimedPrior?.interrupts.some(interrupt => interrupt.id === entry.interruptId));
@@ -489,10 +547,17 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
           let final: RunRecord;
           let terminal: Event | undefined;
           let outputBytes = 0;
+          const runEvents: Event[] = [];
+          let historyRunInput: RunAgentInput | undefined;
+          if (!readHistory) {
+            try { historyRunInput = historyInput(input); }
+            catch { host.logger.warn('AG-UI history input could not be captured'); }
+          }
           try {
             session = new AguiSession(input, event => {
               outputBytes += Buffer.byteLength(JSON.stringify(event));
               if (outputBytes > maxOutputBytes) throw new Error('Run output limit');
+              runEvents.push(event);
               if (event.type === 'RUN_FINISHED' || event.type === 'RUN_ERROR') {
                 terminal = protocolSnapshot(event, eventWindowBytes);
               } else journal.publish(event);
@@ -539,7 +604,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
               if (!record || record.owner !== instance) throw new Error('Lost thread ownership');
               return compact({ ...record, owner: undefined, checkpoint, interrupts: skippedExecution ? record.interrupts : outcome.type === 'interrupt' ? outcome.interrupts : [], runs: record.runs.map(run => run.id === input.runId ? final : run) });
             });
-            await saveHistory(host.logger, principal, sessionScope, input.threadId, final.messages);
+            await saveHistory(host.logger, principal, sessionScope, input.threadId, runEvents, historyRunInput);
             journal.publish(terminal!);
           } catch (error) {
             instances.get(instance)?.add(local);
@@ -568,7 +633,11 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
                 host.logger.warn('AG-UI failure could not be persisted');
               }
             }
-            if (session) await saveHistory(host.logger, principal, sessionScope, input.threadId, session.messages);
+            if (session && runEvents.some(event => event.type === EventType.RUN_STARTED)) {
+              if (!runEvents.some(event => event.type === EventType.RUN_FINISHED || event.type === EventType.RUN_ERROR))
+                runEvents.push(protocolSnapshot(failure, eventWindowBytes));
+              await saveHistory(host.logger, principal, sessionScope, input.threadId, runEvents, historyRunInput);
+            }
             journal.publish(failure);
           } finally {
             session?.dispose(); clearTimeout(timeout); request.signal.removeEventListener('abort', cancel);

@@ -1,5 +1,21 @@
 # @huaweicloud/agentarts-sdk
 
+## 0.0.21
+
+### Patch Changes
+
+- agui
+- Updated dependencies
+  - @huaweicloud/huaweicloud-sdk-agentidentity@0.0.13
+
+## 0.0.20
+
+### Patch Changes
+
+- ag-ui history api refactor
+- Updated dependencies
+  - @huaweicloud/huaweicloud-sdk-agentidentity@0.0.12
+
 ## 0.0.19
 
 ### Patch Changes

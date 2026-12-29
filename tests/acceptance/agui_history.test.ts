@@ -5,11 +5,15 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import {
-  AgentArtsRuntimeApp, FileProtocolStorage,
+  AgentArtsRuntimeApp,
+  FileProtocolStorage,
   type ProtocolStorage,
 } from 'agentarts-sdk/sdk/runtime';
 import {
-  EventType, createAguiAgent, type AguiAgentOptions, type Message,
+  EventType,
+  createAguiAgent,
+  type AguiAgentOptions,
+  type Event,
 } from '../../packages/agentarts-protocol-agui/src/index.js';
 
 const cleanup: Array<() => Promise<unknown>> = [];
@@ -83,10 +87,12 @@ function history(
   });
 }
 
+type HistoryEvent = { type: string; [key: string]: any };
+
 async function historyBody(response: globalThis.Response) {
   expect(response.status).toBe(200);
   return (await response.json()) as {
-    messages: Array<{ id: string; role: string; content?: unknown; toolCalls?: unknown[]; toolCallId?: string }>;
+    messages: HistoryEvent[];
     pageIdx: number;
     pageSize: number;
     totalPages: number;
@@ -95,32 +101,142 @@ async function historyBody(response: globalThis.Response) {
 
 const user = (id: string, content: string) => ({ id, role: 'user', content });
 
-it('replays the server transcript for a new client, including only the newest message per run', async () => {
+const runIds = (body: { messages: HistoryEvent[] }) =>
+  body.messages.filter((event) => event.type === EventType.RUN_STARTED).map((event) => event.runId);
+
+const contentDeltas = (body: { messages: HistoryEvent[] }) =>
+  body.messages
+    .filter((event) => event.type === EventType.TEXT_MESSAGE_CONTENT)
+    .map((event) => event.delta);
+
+it('returns one AG-UI event stream per completed run', async () => {
   const { base } = await aguiServer((input, context) => {
     const last = input.messages.at(-1);
-    const content = last && 'content' in last && typeof last.content === 'string' ? last.content : '';
+    const content =
+      last && 'content' in last && typeof last.content === 'string' ? last.content : '';
     context.emitText(`echo:${content}`);
   });
 
-  await events(await postRun(base, 'run-1', [user('u1', 'first')]));
-  // A client may send only the newest user message. Earlier turns still come
-  // from the server transcript rather than from this request.
-  await events(await postRun(base, 'run-2', [user('u2', 'second')]));
+  const firstRun = await events(await postRun(base, 'run-1', [user('u1', 'first')]));
+  const secondRun = await events(await postRun(base, 'run-2', [user('u2', 'second')]));
+  expect(firstRun[0]).toMatchObject({ type: EventType.RUN_STARTED, runId: 'run-1' });
+  expect(firstRun[0]).not.toHaveProperty('input');
+  expect(secondRun[0]).not.toHaveProperty('input');
 
   const response = await history(base, { threadId: 'thread' });
   expect(response.headers.get('content-type')).toContain('application/json');
   const body = await historyBody(response);
   expect(body).toMatchObject({ pageIdx: 1, pageSize: 50, totalPages: 1 });
-  expect(body.messages.map(({ role, content }) => [role, content])).toEqual([
-    ['user', 'first'],
-    ['assistant', 'echo:first'],
-    ['user', 'second'],
-    ['assistant', 'echo:second'],
+  expect(body.messages.map((event) => event.type)).toEqual([
+    EventType.RUN_STARTED,
+    EventType.TEXT_MESSAGE_START,
+    EventType.TEXT_MESSAGE_CONTENT,
+    EventType.TEXT_MESSAGE_END,
+    EventType.RUN_FINISHED,
+    EventType.RUN_STARTED,
+    EventType.TEXT_MESSAGE_START,
+    EventType.TEXT_MESSAGE_CONTENT,
+    EventType.TEXT_MESSAGE_END,
+    EventType.RUN_FINISHED,
   ]);
-  for (const message of body.messages) expect(typeof message.id).toBe('string');
+  expect(
+    body.messages
+      .filter((event) => event.type === EventType.RUN_STARTED)
+      .map((event) => event.input),
+  ).toMatchObject([
+    { threadId: 'thread', runId: 'run-1', messages: [user('u1', 'first')] },
+    { threadId: 'thread', runId: 'run-2', messages: [user('u2', 'second')] },
+  ]);
+  expect(contentDeltas(body)).toEqual(['echo:first', 'echo:second']);
+  expect(runIds(body)).toEqual(['run-1', 'run-2']);
 });
 
-it('keeps history beyond run retention and pages it from oldest to newest', async () => {
+it('records the input of a failed run in history', async () => {
+  const { base } = await aguiServer(() => {
+    throw new Error('boom');
+  });
+  await events(await postRun(base, 'run-failed', [user('u1', 'prompt')]));
+
+  const body = await historyBody(await history(base, { threadId: 'thread' }));
+  expect(
+    body.messages.find((event) => event.type === EventType.RUN_STARTED),
+  ).toMatchObject({
+    type: EventType.RUN_STARTED,
+    runId: 'run-failed',
+    input: {
+      threadId: 'thread',
+      runId: 'run-failed',
+      messages: [user('u1', 'prompt')],
+    },
+  });
+  expect(body.messages.at(-1)).toMatchObject({ type: EventType.RUN_ERROR });
+});
+
+it('snapshots the run input before the executor runs', async () => {
+  const { base } = await aguiServer((input, context) => {
+    input.messages.push(user('injected', 'injected') as never);
+    context.emitText('answer');
+  });
+  await events(await postRun(base, 'run-1', [user('u1', 'original')]));
+
+  const body = await historyBody(await history(base, { threadId: 'thread' }));
+  expect(
+    body.messages.find((event) => event.type === EventType.RUN_STARTED),
+  ).toMatchObject({
+    input: {
+      threadId: 'thread',
+      runId: 'run-1',
+      messages: [user('u1', 'original')],
+    },
+  });
+});
+
+it('keeps recording new runs when a client resends the full conversation', async () => {
+  const { base } = await aguiServer((input, context) => {
+    const last = input.messages.at(-1);
+    const content =
+      last && 'content' in last && typeof last.content === 'string' ? last.content : '';
+    context.emitText(`echo:${content}`);
+  });
+
+  // Each round resends the whole conversation, so every recorded
+  // RUN_STARTED.input repeats earlier messages. The accumulated record must
+  // hit the storage complexity budget instead of the retention limits, and the
+  // writer has to shed the oldest runs while still recording the newest one.
+  const rounds = 120;
+  const conversation: Array<Record<string, unknown>> = [];
+  for (let index = 1; index <= rounds; index += 1) {
+    conversation.push(user(`u${index}`, `question ${index}`));
+    const stream = await events(await postRun(base, `run-${index}`, conversation));
+    expect(stream.at(-1)).toMatchObject({
+      type: EventType.RUN_FINISHED,
+      runId: `run-${index}`,
+    });
+    conversation.push({ id: `a${index}`, role: 'assistant', content: `echo:question ${index}` });
+  }
+
+  const body = await historyBody(
+    await history(base, { threadId: 'thread', pageIdx: '1', pageSize: '1000' }),
+  );
+  const starts = body.messages.filter((event) => event.type === EventType.RUN_STARTED);
+  expect(starts.length).toBeGreaterThan(0);
+  expect(starts.length).toBeLessThan(rounds);
+  expect(starts.at(-1)).toMatchObject({
+    runId: `run-${rounds}`,
+    input: {
+      threadId: 'thread',
+      runId: `run-${rounds}`,
+      messages: expect.arrayContaining([user(`u${rounds}`, `question ${rounds}`)]),
+    },
+  });
+  expect(body.messages.at(-1)).toMatchObject({
+    type: EventType.RUN_FINISHED,
+    runId: `run-${rounds}`,
+  });
+  expect(contentDeltas(body)).toContain(`echo:question ${rounds}`);
+});
+
+it('keeps event history beyond run retention and pages it from oldest to newest', async () => {
   const { base } = await aguiServer((_input, context) => {
     context.emitText('answer');
   });
@@ -128,28 +244,26 @@ it('keeps history beyond run retention and pages it from oldest to newest', asyn
     await events(await postRun(base, `run-${index}`, [user(`u${index}`, `question ${index}`)]));
   }
 
-  const first = await historyBody(await history(base, { threadId: 'thread', pageIdx: '1', pageSize: '4' }));
+  const first = await historyBody(
+    await history(base, { threadId: 'thread', pageIdx: '1', pageSize: '10' }),
+  );
   expect(first.totalPages).toBe(5);
-  expect(first.messages.map(({ role, content }) => [role, content])).toEqual([
-    ['user', 'question 1'],
-    ['assistant', 'answer'],
-    ['user', 'question 2'],
-    ['assistant', 'answer'],
-  ]);
+  expect(runIds(first)).toEqual(['run-1', 'run-2']);
 
-  const last = await historyBody(await history(base, { threadId: 'thread', pageIdx: '5', pageSize: '4' }));
-  expect(last.messages.map(({ role, content }) => [role, content])).toEqual([
-    ['user', 'question 9'],
-    ['assistant', 'answer'],
-    ['user', 'question 10'],
-    ['assistant', 'answer'],
-  ]);
+  const last = await historyBody(
+    await history(base, { threadId: 'thread', pageIdx: '5', pageSize: '10' }),
+  );
+  expect(runIds(last)).toEqual(['run-9', 'run-10']);
 
-  const beyond = await historyBody(await history(base, { threadId: 'thread', pageIdx: '6', pageSize: '4' }));
-  expect(beyond).toMatchObject({ pageIdx: 6, pageSize: 4, totalPages: 5, messages: [] });
+  const beyond = await historyBody(
+    await history(base, { threadId: 'thread', pageIdx: '6', pageSize: '10' }),
+  );
+  expect(beyond).toMatchObject({ pageIdx: 6, pageSize: 10, totalPages: 5, messages: [] });
 
-  const all = await historyBody(await history(base, { threadId: 'thread', pageIdx: '1', pageSize: '100' }));
-  expect(all.messages).toHaveLength(20);
+  const all = await historyBody(
+    await history(base, { threadId: 'thread', pageIdx: '1', pageSize: '100' }),
+  );
+  expect(all.messages).toHaveLength(50);
 });
 
 it('returns one empty page before any run and enforces history request validation', async () => {
@@ -162,7 +276,10 @@ it('returns one empty page before any run and enforces history request validatio
   expect(await unauthenticated.json()).toMatchObject({ error: 'UNAUTHENTICATED' });
 
   expect(await historyBody(await history(base, { threadId: 'thread' }))).toMatchObject({
-    messages: [], pageIdx: 1, pageSize: 50, totalPages: 1,
+    messages: [],
+    pageIdx: 1,
+    pageSize: 50,
+    totalPages: 1,
   });
 
   for (const query of [
@@ -177,8 +294,12 @@ it('returns one empty page before any run and enforces history request validatio
     expect(response.status).toBe(400);
   }
   expect((await history(base, { threadId: 'thread', pageIdx: '0' })).status).toBe(400);
-  expect(await (await history(base, { threadId: 'thread', pageIdx: '0' })).json()).toMatchObject({ error: 'INVALID_PAGE' });
-  expect(await (await history(base, { threadId: 'thread', pageSize: '0' })).json()).toMatchObject({ error: 'INVALID_PAGE_SIZE' });
+  expect(await (await history(base, { threadId: 'thread', pageIdx: '0' })).json()).toMatchObject({
+    error: 'INVALID_PAGE',
+  });
+  expect(await (await history(base, { threadId: 'thread', pageSize: '0' })).json()).toMatchObject({
+    error: 'INVALID_PAGE_SIZE',
+  });
 
   const duplicate = await fetch(`${base}/history?threadId=thread&pageIdx=1&pageIdx=2`, {
     headers: { authorization: 'Bearer alice' },
@@ -205,7 +326,9 @@ it('isolates history by verified principal, thread and platform session', async 
   const { base } = await aguiServer(
     (input, context) => {
       const last = input.messages.at(-1);
-      context.emitText(last && 'content' in last && typeof last.content === 'string' ? last.content : '');
+      context.emitText(
+        last && 'content' in last && typeof last.content === 'string' ? last.content : '',
+      );
     },
     {
       extraAllowedHeaders: ['x-test-session'],
@@ -214,39 +337,75 @@ it('isolates history by verified principal, thread and platform session', async 
     },
   );
 
-  await events(await postRun(base, 'alice-run', [user('a1', 'alice secret')], {
-    headers: { 'x-test-session': 'session-a' },
-  }));
-  await events(await postRun(base, 'bob-run', [user('b1', 'bob secret')], {
-    headers: { authorization: 'Bearer bob', 'x-test-session': 'session-a' },
-  }));
+  await events(
+    await postRun(base, 'alice-run', [user('a1', 'alice secret')], {
+      headers: { 'x-test-session': 'session-a' },
+    }),
+  );
+  await events(
+    await postRun(base, 'bob-run', [user('b1', 'bob secret')], {
+      headers: { authorization: 'Bearer bob', 'x-test-session': 'session-a' },
+    }),
+  );
 
-  const alice = await historyBody(await history(base, { threadId: 'thread' }, {
-    headers: { 'x-test-session': 'session-a' },
-  }));
-  expect(alice.messages.map(({ content }) => content)).toEqual(['alice secret', 'alice secret']);
+  const alice = await historyBody(
+    await history(
+      base,
+      { threadId: 'thread' },
+      {
+        headers: { 'x-test-session': 'session-a' },
+      },
+    ),
+  );
+  expect(contentDeltas(alice)).toEqual(['alice secret']);
 
-  const bob = await historyBody(await history(base, { threadId: 'thread' }, {
-    headers: { authorization: 'Bearer bob', 'x-test-session': 'session-a' },
-  }));
-  expect(bob.messages.map(({ content }) => content)).toEqual(['bob secret', 'bob secret']);
+  const bob = await historyBody(
+    await history(
+      base,
+      { threadId: 'thread' },
+      {
+        headers: { authorization: 'Bearer bob', 'x-test-session': 'session-a' },
+      },
+    ),
+  );
+  expect(contentDeltas(bob)).toEqual(['bob secret']);
 
-  const otherSession = await historyBody(await history(base, { threadId: 'thread' }, {
-    headers: { 'x-test-session': 'session-b' },
-  }));
+  const otherSession = await historyBody(
+    await history(
+      base,
+      { threadId: 'thread' },
+      {
+        headers: { 'x-test-session': 'session-b' },
+      },
+    ),
+  );
   expect(otherSession.messages).toEqual([]);
 
-  const otherThread = await historyBody(await history(base, { threadId: 'other' }, {
-    headers: { 'x-test-session': 'session-a' },
-  }));
+  const otherThread = await historyBody(
+    await history(
+      base,
+      { threadId: 'other' },
+      {
+        headers: { 'x-test-session': 'session-a' },
+      },
+    ),
+  );
   expect(otherThread.messages).toEqual([]);
 });
 
 it('includes server tool calls, tool results and reasoning in history', async () => {
   const { base } = await aguiServer((_input, context) => {
     context.emit({ type: EventType.REASONING_START, messageId: 'reasoning-1' });
-    context.emit({ type: EventType.REASONING_MESSAGE_START, role: 'reasoning', messageId: 'reasoning-1' });
-    context.emit({ type: EventType.REASONING_MESSAGE_CONTENT, messageId: 'reasoning-1', delta: 'thinking' });
+    context.emit({
+      type: EventType.REASONING_MESSAGE_START,
+      role: 'reasoning',
+      messageId: 'reasoning-1',
+    });
+    context.emit({
+      type: EventType.REASONING_MESSAGE_CONTENT,
+      messageId: 'reasoning-1',
+      delta: 'thinking',
+    });
     context.emit({ type: EventType.REASONING_MESSAGE_END, messageId: 'reasoning-1' });
     context.emit({ type: EventType.REASONING_END, messageId: 'reasoning-1' });
     const id = context.callTool('lookup', { query: 'x' });
@@ -254,37 +413,51 @@ it('includes server tool calls, tool results and reasoning in history', async ()
     context.emitText('final answer');
   });
 
-  await events(await postRun(base, 'run-1', [user('u1', 'question')], {
-    tools: [{ name: 'lookup', description: 'Look something up', parameters: {} }],
-  }));
+  await events(
+    await postRun(base, 'run-1', [user('u1', 'question')], {
+      tools: [{ name: 'lookup', description: 'Look something up', parameters: {} }],
+    }),
+  );
   const body = await historyBody(await history(base, { threadId: 'thread' }));
-  expect(body.messages).toEqual(expect.arrayContaining([
-    expect.objectContaining({ role: 'reasoning', content: 'thinking' }),
-    expect.objectContaining({ role: 'assistant', toolCalls: [expect.objectContaining({
-      function: expect.objectContaining({ name: 'lookup' }),
-    })] }),
-    expect.objectContaining({ role: 'tool', content: 'tool answer' }),
-    expect.objectContaining({ role: 'assistant', content: 'final answer' }),
-  ]));
+  expect(body.messages).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ type: EventType.REASONING_MESSAGE_CONTENT, delta: 'thinking' }),
+      expect.objectContaining({ type: EventType.TOOL_CALL_START, toolCallName: 'lookup' }),
+      expect.objectContaining({ type: EventType.TOOL_CALL_RESULT, content: 'tool answer' }),
+      expect.objectContaining({ type: EventType.TEXT_MESSAGE_CONTENT, delta: 'final answer' }),
+    ]),
+  );
 });
 
-it('uses a server-authoritative history provider and paginates a complete list', async () => {
+it('uses a server-authoritative event history provider and paginates a complete list', async () => {
   const seen: Array<{ query: unknown; context: unknown }> = [];
-  const messages: Message[] = Array.from({ length: 5 }, (_, index) => (
-    index % 2 === 0
-      ? { id: `m${index}`, role: 'user', content: `message ${index}` }
-      : { id: `m${index}`, role: 'assistant', content: `message ${index}` }
-  ));
+  const historyEvents: Event[] = [
+    { type: EventType.RUN_STARTED, threadId: 'thread', runId: 'provider-run' },
+    { type: EventType.TEXT_MESSAGE_START, messageId: 'provider-message', role: 'assistant' },
+    { type: EventType.TEXT_MESSAGE_CONTENT, messageId: 'provider-message', delta: 'provider' },
+    { type: EventType.TEXT_MESSAGE_END, messageId: 'provider-message' },
+    {
+      type: EventType.RUN_FINISHED,
+      threadId: 'thread',
+      runId: 'provider-run',
+      outcome: { type: 'success' },
+    },
+  ];
   const { base } = await aguiServer(() => {}, {
     readHistory(query, context) {
       seen.push({ query, context });
-      return messages;
+      return historyEvents;
     },
   });
 
-  const body = await historyBody(await history(base, { threadId: 'thread', pageIdx: '2', pageSize: '2' }));
+  const body = await historyBody(
+    await history(base, { threadId: 'thread', pageIdx: '2', pageSize: '2' }),
+  );
   expect(body).toMatchObject({ pageIdx: 2, pageSize: 2, totalPages: 3 });
-  expect(body.messages.map(({ id }) => id)).toEqual(['m2', 'm3']);
+  expect(body.messages.map((event) => event.type)).toEqual([
+    EventType.TEXT_MESSAGE_CONTENT,
+    EventType.TEXT_MESSAGE_END,
+  ]);
   expect(seen).toHaveLength(1);
   expect(seen[0]!.query).toEqual({ threadId: 'thread', pageIdx: 2, pageSize: 2 });
   expect(seen[0]!.context).toMatchObject({ principal: { tenantId: 'tenant', subject: 'alice' } });
@@ -292,7 +465,7 @@ it('uses a server-authoritative history provider and paginates a complete list',
 
 it('rejects invalid provider history without exposing provider details', async () => {
   const { base } = await aguiServer(() => {}, {
-    readHistory: () => ({ messages: [{ id: 'missing-role' }], totalPages: 1 }) as never,
+    readHistory: () => ({ messages: [{ type: 'RUN_STARTED' }], totalPages: 1 }) as never,
   });
   const response = await history(base, { threadId: 'thread' });
   expect(response.status).toBe(500);
@@ -301,15 +474,16 @@ it('rejects invalid provider history without exposing provider details', async (
 
 it('allows browser preflight for history only with GET', async () => {
   const { base } = await aguiServer(() => {}, { allowedOrigins: ['https://app.example'] });
-  const preflight = (path: string, method: string) => fetch(base + path, {
-    method: 'OPTIONS',
-    headers: {
-      origin: 'https://app.example',
-      'access-control-request-method': method,
-      'access-control-request-headers': 'authorization, content-type',
-    },
-    signal: AbortSignal.timeout(5000),
-  });
+  const preflight = (path: string, method: string) =>
+    fetch(base + path, {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'https://app.example',
+        'access-control-request-method': method,
+        'access-control-request-headers': 'authorization, content-type',
+      },
+      signal: AbortSignal.timeout(5000),
+    });
 
   const allowed = await preflight('/history', 'GET');
   expect(allowed.status).toBe(204);
@@ -320,64 +494,114 @@ it('allows browser preflight for history only with GET', async () => {
   expect((await preflight('', 'GET')).status).toBe(403);
 });
 
-it('trims the oldest turns when the transcript outgrows its retention budget', async () => {
-  const { base } = await aguiServer((_input, context) => {
-    context.emitText('answer');
-  }, { maxHistoryMessages: 3 });
+it('trims the oldest complete runs when the event transcript outgrows its budget', async () => {
+  const { base } = await aguiServer(
+    (_input, context) => {
+      context.emitText('answer');
+    },
+    { maxHistoryMessages: 10 },
+  );
 
   for (let index = 1; index <= 4; index += 1) {
     await events(await postRun(base, `run-${index}`, [user(`u${index}`, `question ${index}`)]));
   }
 
   const body = await historyBody(await history(base, { threadId: 'thread' }));
-  // The trimmed transcript starts at a user turn, so no reply is orphaned.
-  expect(body.messages.map(({ content }) => content)).toEqual([
-    'question 4',
-    'answer',
-  ]);
+  expect(body.messages).toHaveLength(10);
+  expect(runIds(body)).toEqual(['run-3', 'run-4']);
 });
 
-it('keeps every message when the retention budget is disabled', async () => {
-  const { base } = await aguiServer((_input, context) => {
-    context.emitText('answer');
-  }, { maxHistoryMessages: 0, maxHistoryBytes: 0 });
+it('keeps every event when the retention budget is disabled', async () => {
+  const { base } = await aguiServer(
+    (_input, context) => {
+      context.emitText('answer');
+    },
+    { maxHistoryMessages: 0, maxHistoryBytes: 0 },
+  );
 
   for (let index = 1; index <= 4; index += 1) {
     await events(await postRun(base, `run-${index}`, [user(`u${index}`, `question ${index}`)]));
   }
 
   const body = await historyBody(await history(base, { threadId: 'thread' }));
-  expect(body.messages).toHaveLength(8);
+  expect(body.messages).toHaveLength(20);
 });
 
 it('rejects an unbounded retention budget', async () => {
-  expect(() => createAguiAgent({
-    authenticate,
-    execute: () => {},
-    maxHistoryMessages: -1,
-  })).toThrow(RangeError);
-  expect(() => createAguiAgent({
-    authenticate,
-    execute: () => {},
-    maxHistoryBytes: Number.MAX_SAFE_INTEGER + 1,
-  })).toThrow(RangeError);
+  expect(() =>
+    createAguiAgent({
+      authenticate,
+      execute: () => {},
+      maxHistoryMessages: -1,
+    }),
+  ).toThrow(RangeError);
+  expect(() =>
+    createAguiAgent({
+      authenticate,
+      execute: () => {},
+      maxHistoryBytes: Number.MAX_SAFE_INTEGER + 1,
+    }),
+  ).toThrow(RangeError);
 });
 
-it('persists the built-in transcript across storage reopen', async () => {
+it('persists the built-in event log across storage reopen', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'agui-history-'));
   cleanup.push(() => rm(directory, { recursive: true, force: true }));
   const storage = (): ProtocolStorage => new FileProtocolStorage(directory);
 
-  const first = await aguiServer((_input, context) => {
-    context.emitText('persisted');
-  }, { storage: storage() });
+  const first = await aguiServer(
+    (_input, context) => {
+      context.emitText('persisted');
+    },
+    { storage: storage() },
+  );
   await events(await postRun(first.base, 'run-1', [user('u1', 'hello')]));
   await first.close();
 
   const second = await aguiServer(() => {}, { storage: storage() });
   const body = await historyBody(await history(second.base, { threadId: 'thread' }));
-  expect(body.messages.map(({ role, content }) => [role, content])).toEqual([
-    ['user', 'hello'],
-    ['assistant', 'persisted'],
+  expect(body.messages.map((event) => event.type)).toEqual([
+    EventType.RUN_STARTED,
+    EventType.TEXT_MESSAGE_START,
+    EventType.TEXT_MESSAGE_CONTENT,
+    EventType.TEXT_MESSAGE_END,
+    EventType.RUN_FINISHED,
   ]);
+  expect(contentDeltas(body)).toEqual(['persisted']);
+  expect(runIds(body)).toEqual(['run-1']);
+});
+
+it('persists the terminal interrupt event and its prompt in history', async () => {
+  const { base } = await aguiServer((_input, context) => {
+    context.emitText('Which option?');
+    return context.interrupt([
+      {
+        id: 'ask',
+        reason: 'ask_user_interrupt',
+        message: 'Which option?',
+        metadata: { questions: [{ question: 'Which option?' }] },
+      },
+    ]);
+  });
+
+  await events(await postRun(base, 'run-interrupt', [user('u1', 'choose')]));
+  const body = await historyBody(await history(base, { threadId: 'thread' }));
+  expect(contentDeltas(body)).toEqual(['Which option?']);
+  expect(
+    body.messages.find((event) => event.type === EventType.RUN_STARTED),
+  ).toMatchObject({ input: { messages: [user('u1', 'choose')] } });
+  expect(body.messages.at(-1)).toMatchObject({
+    type: EventType.RUN_FINISHED,
+    outcome: {
+      type: 'interrupt',
+      interrupts: [
+        {
+          id: 'ask',
+          reason: 'ask_user_interrupt',
+          message: 'Which option?',
+          metadata: { questions: [{ question: 'Which option?' }] },
+        },
+      ],
+    },
+  });
 });

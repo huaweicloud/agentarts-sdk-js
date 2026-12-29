@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { EventType, type Event } from '@ag-ui/core';
 import { textInput } from './input.js';
+import { activeRunConflict } from './agent.js';
 import { EventEncoder } from '@ag-ui/encoder';
 export { AguiExecutionError } from './terminal.js';
 export type { TokenUsage } from '@ag-ui/core';
@@ -17,7 +18,6 @@ import {
   protocolOrigins,
   authenticateProtocolSession, protocolAllowedHeaders, type ProtocolSessionOptions,
   protocolCors,
-  ProtocolHttpError,
   Response,
   StreamingResponse,
   requireIdentifier,
@@ -67,7 +67,7 @@ export function createAguiAdapter(options: AguiAdapterOptions): RuntimeProtocol 
           if (protocolFailure(error).status !== 404) throw error;
         }
         if (active)
-          throw new ProtocolHttpError(409, 'RUN_ALREADY_ACTIVE', 'An active run cannot be resumed');
+          return activeRunConflict(input.threadId, input.runId, cors);
         // Strip optional undefined defaults produced by schema validation. No wire
         // identity/headers are ever copied into the execution principal.
         const handle = host.executions.start(

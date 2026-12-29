@@ -16,7 +16,7 @@
 | 扩展事件 | 扩展 URI 协商、required 校验和激活；业务解释扩展语义 | reasoning、activity、step、subagent、CUSTOM、RAW；包括官方 chunk 转换 |
 | Card / 推送 | 认证扩展 Card、签名/验签工具；Webhook 配置 CRUD/分页与投递 | 由应用回调产生业务结果与中断 |
 | 持久化 | 身份隔离的任务、幂等索引、checkpoint、推送配置 | 身份隔离的线程、近期 run 快照、状态、checkpoint、待处理 interrupts、独立线程历史 |
-| 扩展路由 | — | AgentArts `GET {path}/history`、`POST {path}/stop`（非 AG-UI 标准；历史分页返回 AG-UI 消息） |
+| 扩展路由 | — | AgentArts `GET {path}/history`、`POST {path}/stop`（非 AG-UI 标准；历史分页返回 AG-UI 事件） |
 | 调试回放 | — | `replayByRunId` 按 `threadId`+`runId` 取回已保留 run 的快照，默认关闭 |
 
 基于 `@a2a-js/sdk@1.3.0` 和 `@ag-ui/core/client/encoder@1.0.5`。这是具体版本的实现及本地互操作验收，不代表通过官方完整 TCK 或支持后续所有协议版本。A2A 不提供 0.3 兼容绑定。
@@ -130,22 +130,24 @@ AG-UI 执行器接收未经文本扁平化的完整校验输入，`context.emit(
 
 ### AG-UI 历史读取（AgentArts 扩展）
 
-`createAguiAgent` 另外注册 `GET {path}/history`（默认 `GET /ag-ui/history`）。这不属于 AG-UI 1.0 标准，返回的 `messages` 与实时 `MESSAGES_SNAPSHOT` 使用同一 `Message` 结构，便于客户端复用渲染逻辑。
+`createAguiAgent` 另外注册 `GET {path}/history`（默认 `GET /ag-ui/history`）。这不属于 AG-UI 1.0 标准，返回的 `messages` 中每一项都是与实时流相同结构的 AG-UI 事件对象（`RUN_STARTED`、`REASONING_*`、`TEXT_MESSAGE_*`、`TOOL_CALL_*`、`CUSTOM`、`RUN_FINISHED` 等），而不是归约后的 `Message`。客户端可以用处理实时流的同一套 AG-UI reducer 回放历史。为兼容历史响应结构，事件仍放在 `messages` 字段中。
+
+内置历史在记录的 `RUN_STARTED` 中附带一个仅含 `threadId`、`runId` 和该 run 输入 `messages` 的 `input` 投影（`tools`/`context` 为空，不包含 `state`、`resume`、`forwardedProps`），使 AG-UI reducer 能按消息 id 合并用户消息；实时流中的 `RUN_STARTED` 不变。该投影计入历史体积预算，客户端每轮重发完整会话会更快触发裁剪。
 
 ```http
 GET /ag-ui/history?threadId=<id>&pageIdx=1&pageSize=20
 Authorization: Bearer <token>
 ```
 
-响应为 `{ messages, pageIdx, pageSize, totalPages }`。`threadId` 必填；`pageIdx` 从 1 开始，默认 1、最大 10000；`pageSize` 默认 50、范围 1 至 1000。`totalPages` 为 1 至 10000，空会话返回一个空页。每页按时间从旧到新排列，客户端按页序读取即可还原对话。
+响应为 `{ messages, pageIdx, pageSize, totalPages }`。`threadId` 必填；`pageIdx` 从 1 开始，默认 1、最大 10000；`pageSize` 默认 50、范围 1 至 1000，按历史条目（即事件）计数。`totalPages` 为 1 至 10000，空会话返回一个空页。每页按时间从旧到新排列；页边界可能落在一次 run 的事件中间，客户端应按页序读取并拼接后再回放。
 
 接口复用运行入口的认证与会话解析；历史按已验证身份、平台会话和 `threadId` 隔离，查询参数不能改变身份。只读接口不参与 run 或 resume 状态机，也不提供活跃 run 的网络重连；活跃 run 接入见下文的生命周期选项。
 
-未提供 `readHistory`（别名 `history`）时，协议层把已完成 run 的服务端校验结果记录在该线程的独立存储 scope 中，不受“仅保留最近 8 个 run”限制；默认复用 `storage`，可用 `historyStorage` 单独限制配额。历史写入是尽力而为，失败不会改变 run 结果。历史记录计入所选存储的条数上限，线程较多时应为历史单独配置存储，避免挤占 run 的保留空间。
+未提供 `readHistory`（别名 `history`）时，协议层把每次已完成、失败或中断 run 的服务端校验事件流记录在该线程的独立存储 scope 中，不受“仅保留最近 8 个 run”限制；记录包含终止事件 `RUN_FINISHED` / `RUN_ERROR` 以及完整的 interrupt outcome。默认复用 `storage`，可用 `historyStorage` 单独限制配额。历史写入是尽力而为，失败不会改变 run 结果。历史记录计入所选存储的条数上限，线程较多时应为历史单独配置存储，避免挤占 run 的保留空间。
 
-一个线程历史是一条存储记录。`maxHistoryMessages`（默认 1000）与 `maxHistoryBytes`（默认 2 MiB）超出时丢弃最旧的轮次，设为 0 表示不限制；这样超长对话仍然可读 newest 部分，而不是整个接口失效。
+一个线程历史是一条存储记录。`maxHistoryMessages`（默认 1000，表示历史事件条数）与 `maxHistoryBytes`（默认 2 MiB）超出时按完整 run 从最旧开始丢弃，并始终保留最新的 run 及其终止事件，设为 0 表示不限制；这样超长对话仍然可读 newest 部分，且不会破坏 run 事件配对。存储层还会对整条记录施加自身的节点与字节预算；写入被拒绝时按完整 run 从最旧开始继续丢弃（最少保留最新一轮），保证历史持续记录新 run 而不是停止更新。
 
-也可以由宿主提供 `readHistory(query, { principal, signal, session })`，返回一页 `{ messages, totalPages }` 或该线程完整的有序消息数组，由协议层校验并按需分页；单页消息数不得超过请求的 `pageSize`，无效消息会被拒绝。`principal` 是已验证的租户与主体，`session` 是不可逆的作用域摘要而非平台会话 ID；需要原始平台会话 ID 的宿主可从运行时上下文读取（`AgentArtsRuntimeContext.getSessionId()`）。数据源可以是宿主的会话持久化记录，避免依赖客户端本次回传的 `input.messages`。
+也可以由宿主提供 `readHistory(query, { principal, signal, session })`，返回一页 `{ messages, totalPages }` 或该线程完整的有序事件数组，由协议层校验并按需分页；单页事件数不得超过请求的 `pageSize`，无效事件会被拒绝。`principal` 是已验证的租户与主体，`session` 是不可逆的作用域摘要而非平台会话 ID；需要原始平台会话 ID 的宿主可从运行时上下文读取（`AgentArtsRuntimeContext.getSessionId()`）。数据源可以是宿主的会话持久化记录，避免依赖客户端本次回传的 `input.messages`。若历史需要显示用户消息，provider 返回的 `RUN_STARTED` 也应包含相应的 `input.messages`（或等效的消息事件）。
 
 ### 按 runId 回放（AgentArts 扩展）
 
@@ -174,6 +176,8 @@ Authorization: Bearer <token>
 - `attachRunning`：允许 `threadId` 和 `runId` 相同的请求接入当前活跃 run，而不是返回 `409 RUN_ALREADY_ACTIVE`。完整 AG-UI 输入仍校验规范化指纹；同时开启 `replayByRunId` 时允许用 `{ threadId, runId }` 定位并放宽指纹比较。接入只订阅已有事件流，不再次调用 `execute`。
 
 接入流从已保留的第 1 个事件开始补发并继续接收直到终态。事件保留窗口默认最多 8192 条、字节上限取 `maxOutputBytes` 与 512 KiB 的较大值；超出时以 `RUN_ERROR` / `HISTORY_LOST` 明确告知，不会静默丢失。`executionTimeoutMs` 仍是硬超时。`live` 状态在进程内维护，多副本部署需要会话粘性或共享活跃状态。
+
+无法接入活跃 run 时，`409 RUN_ALREADY_ACTIVE` 响应同时返回该活跃 run 的标识：`{"error":"RUN_ALREADY_ACTIVE","threadId":"t-1","runId":"r-1"}`。调用方可据此调用 `POST {path}/stop` 显式取消。即使开启 `attachRunning`，使用不同 `runId` 的新请求仍返回该响应。旧文本适配器对活跃的 `threadId`+`runId` 请求也返回相同字段。
 
 `POST {path}/stop`（默认 `/ag-ui/stop`，playground 为 `/ag-ui/playground/stop`）只执行 cancel，不引入 `intent` 字段：
 
