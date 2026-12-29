@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'vitest';
 import { MEMORY_API_KEY_ENV } from '../../../../packages/dsh-agentarts-memory/src/shared/credential-provider.js';
 import {
+  classifiedDesktopStorage,
   desktopStartupConnection,
   desktopStartupStorage,
   resolveDesktopStorage,
@@ -26,10 +27,14 @@ test('Desktop startup keeps incomplete profiles local and honors an explicit loc
 
 /**
  * Boot-shaped harness: one fake host tree whose `dsh-app-boot` composes the
- * plugin row, whose `dsh-credentials-local` parses documents the way the real
- * host package does, and a harness home holding the credentials document.
+ * plugin row, whose `dsh-credentials-local` parses documents and resolves the
+ * document location the way the real host package does, and a harness home
+ * holding the credentials document.
  */
-async function bootHarness(rows: unknown[], credentialsDocument?: string) {
+async function bootHarness(
+  rows: unknown[],
+  credentialsDocument?: string,
+) {
   const dir = await mkdtemp(join(tmpdir(), 'agentarts-desktop-startup-'));
   const home = join(dir, 'home');
   const boot = join(dir, 'node_modules', '@deepseek-ai', 'dsh-app-boot');
@@ -42,8 +47,19 @@ async function bootHarness(rows: unknown[], credentialsDocument?: string) {
     exports.composeEntries = (layers) => layers.flat()
   `);
   // The real host parser rejects flat documents and empty values; mirror just
-  // enough of the `refs` semantics for the startup selector to consume.
+  // enough of the `refs` semantics for the startup selector to consume, and
+  // enough of resolveSpec's precedence for the probe to land on the file the
+  // mounted provider will read. Relative paths resolve against the module's
+  // own directory so the test tree is self-contained.
   await writeFile(join(credentialsLocal, 'index.js'), `
+    const nodePath = require('node:path')
+    const here = __dirname
+    exports.resolveSpec = (config) => ({
+      filename: nodePath.resolve(here, config.path
+        ?? nodePath.join(config.dshHome ?? nodePath.join(require('node:os').homedir(), '.dsh'), '.credentials.yaml')),
+      watch: config.watch ?? true,
+      debounceMs: config.debounceMs ?? 100,
+    })
     exports.parseCredentialsDocument = (text) => {
       const refs = new Map()
       let inRefs = false
@@ -57,6 +73,8 @@ async function bootHarness(rows: unknown[], credentialsDocument?: string) {
       return { refs, records: new Map(), ignoredKeys: [] }
     }
   `);
+  const patches = rows.map(r => (r as { id?: string }).id === undefined
+    ? { id: 'dsh-agentarts-memory', config: r } : r);
   if (credentialsDocument !== undefined) {
     await writeFile(join(home, '.credentials.yaml'), credentialsDocument);
   }
@@ -65,7 +83,7 @@ async function bootHarness(rows: unknown[], credentialsDocument?: string) {
       name: 'desktop',
       installAnchor: join(dir, 'package.json'),
       home,
-      patches: [{ id: 'dsh-agentarts-memory', config }],
+      patches,
     };
     const appReady = {
       onReady(listener: () => void) {
@@ -86,7 +104,7 @@ async function bootHarness(rows: unknown[], credentialsDocument?: string) {
       },
     };
   };
-  return { dir, context };
+  return { dir, home, context };
 }
 
 test('a legacy profile upgrades when only the credentials service holds the default key', async (t) => {
@@ -113,6 +131,62 @@ test('a legacy profile with no credentials document stays local', async (t) => {
   const { dir, context } = await bootHarness([legacy]);
   t.onTestFinished(() => rm(dir, { recursive: true, force: true }));
   assert.equal(desktopStartupStorage(context(legacy, false).ctx), 'local');
+});
+
+test('a schema-filled default reference alone does not activate the cloud', () => {
+  const noEnv = () => undefined;
+  // What the settings page sees when the user never touched apiKeyEnv: the
+  // schema fills in the default reference. That alone must stay unresolved
+  // (the credential store decides), not read as an explicit activation.
+  assert.equal(
+    classifiedDesktopStorage({ ...legacy, apiKeyEnv: MEMORY_API_KEY_ENV }, noEnv),
+    'unresolved',
+  );
+  // A reference that differs from the default was written deliberately.
+  assert.equal(
+    classifiedDesktopStorage({ ...legacy, apiKeyEnv: 'CUSTOM_AGENTARTS_KEY' }, noEnv),
+    'agentarts',
+  );
+});
+
+test('a host-custom credentials path decides, not the default document', async (t) => {
+  const defaultDoc = `version: 1\nrefs:\n  ${MEMORY_API_KEY_ENV}: default-file-{{SECRET_7sn9yc7x}}key\n`;
+  const customDoc = `version: 1\nrefs:\n  UNRELATED_KEY: other-{{SECRET_7sn9yc7x}}value\n`;
+  const { dir, context } = await bootHarness(
+    [{ id: 'credentials', config: { path: '../../../custom-credentials.yaml' } }, legacy],
+    defaultDoc,
+  );
+  t.onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'custom-credentials.yaml'), customDoc);
+  const { ctx } = context(legacy, false);
+  // The default document holds the key but the provider reads the custom
+  // file, which does not: the selector must agree with the provider and
+  // stay local instead of disabling JSONL with no usable key.
+  assert.equal(desktopStartupStorage(ctx), 'local');
+});
+
+test('a key stored only in the host-custom credentials path upgrades to cloud', async (t) => {
+  const customDoc = `version: 1\nrefs:\n  ${MEMORY_API_KEY_ENV}: custom-file-{{SECRET_j2dw4qnb}}key\n`;
+  const { dir, context } = await bootHarness(
+    [{ id: 'credentials', config: { path: '../../../custom-credentials.yaml' } }, legacy],
+  );
+  t.onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'custom-credentials.yaml'), customDoc);
+  const { ctx } = context(legacy, false);
+  // No default document exists at all; only the custom path holds the key.
+  assert.equal(desktopStartupStorage(ctx), 'agentarts');
+});
+
+test('a custom dshHome decides the document location', async (t) => {
+  const customDoc = `version: 1\nrefs:\n  ${MEMORY_API_KEY_ENV}: other-home-{{SECRET_k5vrm3hq}}key\n`;
+  const { dir, context } = await bootHarness(
+    [{ id: 'credentials', config: { dshHome: '../../../custom-home' } }, legacy],
+  );
+  t.onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, 'custom-home'), { recursive: true });
+  await writeFile(join(dir, 'custom-home', '.credentials.yaml'), customDoc);
+  const { ctx } = context(legacy, false);
+  assert.equal(desktopStartupStorage(ctx), 'agentarts');
 });
 
 test('Desktop only samples the saved provider while its host is starting', async (t) => {

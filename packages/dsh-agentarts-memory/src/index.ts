@@ -9,7 +9,12 @@
 import Schema from '@deepseek-ai/schemastery';
 
 import { registerConnectionCheck, REF_NAME } from './check-connection.js';
-import { desktopStartupConnection, desktopStartupStorage, resolveDesktopStorage } from './desktop-startup.js';
+import {
+  desktopStartupAnchors,
+  desktopStartupConnection,
+  desktopStartupStorage,
+  resolveDesktopStorage,
+} from './desktop-startup.js';
 import { createLogger } from './memory/log.js';
 import {
   type DeploymentConfig,
@@ -472,24 +477,21 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     ? desktopStartupConnection(ctx, savedConnection())
     : undefined;
   const runtimeConnection = () => startupConnection ?? savedConnection();
-  // Anchors for the shared storage judgment: the boot selector and the
-  // settings-page restart banner resolve the credentials document through the
-  // same host parser, reached from the running profile's install anchor.
-  const desktopProfile = serviceOf(ctx, 'profileContext') as
-    { installAnchor?: string; home?: string } | undefined;
-  const desktopStorageAnchors: { installAnchor?: string; home?: string } = {
-    ...(typeof desktopProfile?.installAnchor === 'string' && desktopProfile.installAnchor
-      ? { installAnchor: desktopProfile.installAnchor } : {}),
-    ...(typeof desktopProfile?.home === 'string' && desktopProfile.home
-      ? { home: desktopProfile.home } : {}),
-  };
+  // Anchors for the shared storage judgment: the settings-page restart banner
+  // resolves the credentials document through the same host parser, install
+  // anchor, harness home, and credentials-entry config (a host-custom document
+  // path included) the boot selector used, so both sides read one file.
+  const desktopStorageAnchors = desktopStartupAnchors(ctx);
   const publishDesktopStorage = (): void => {
     if (!desktopStorage) return;
     const saved = savedConnection();
     // The same judgment the boot selector made, so the restart banner reports
     // a change only when the next boot would really pick differently: an old
     // profile whose key sits in the credentials store behind the default
-    // reference is already cloud, not "restart to apply".
+    // reference is already cloud, not "restart to apply", and a profile with
+    // no key anywhere stays local without a pending-change banner. The
+    // schema-filled default reference does not count as explicit — a raw
+    // profile patch never carried it.
     const desired = resolveDesktopStorage({
       ...saved,
       apiKeyEnv: liveOf(config.apiKeyEnv),

@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, test, vi } from 'vitest';
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   apply,
   Config,
@@ -3274,4 +3277,92 @@ test('a process-environment extraction override without launch coverage still se
   assert.deepEqual(current, { enabled: false, types: ['user/message'] });
   assert.equal(log.journal!.extractFor('user/message'), false);
   assert.equal(log.journal!.extractFor('assistant/message'), false);
+});
+
+test('a Desktop profile with no key anywhere shows no pending storage change', async () => {
+  // The general-issue regression: an old profile with endpoint and space but
+  // no key anywhere (row, environment, credentials store). Real Config, real
+  // apply, twice — simulating two cold starts: the schema fills apiKeyEnv
+  // with the default reference, which must not read as an explicit cloud
+  // activation. Both boots stay local with restartRequired=false.
+  const mirror = (captured: { current?: unknown }) => ({
+    get: () => undefined,
+    [Symbol.for('cosmokit.volatile.write')]: (value: unknown) => {
+      captured.current = value;
+    },
+  });
+  for (const boot of [0, 1]) {
+    const { ctx } = makeCtx({ profileContext: { name: 'desktop' } });
+    const captured: { current?: unknown } = {};
+    const settings = Config({
+      endpoint: 'https://memory.example',
+      spaceId: 'space-1',
+    }) as DshConfig;
+    // Schemastery fills apiKeyEnv with the default reference; mirror the
+    // volatile ref the settings page would observe.
+    (settings as Record<string, unknown>).desktopStorageStatus = mirror(captured);
+    await apply(ctx, settings);
+    assert.deepEqual(
+      captured.current,
+      { current: 'local', restartRequired: false },
+      `cold boot ${boot}: no credentials file, no unrelated references — local, nothing pending`,
+    );
+  }
+});
+
+test('an unrelated stored reference keeps Desktop local with nothing pending', async (t) => {
+  // A credentials document exists but holds only an unrelated key: the
+  // default reference is still unconfigured, so no restart banner either.
+  // The anchor resolves a stub credentials-local so the probe genuinely runs
+  // against the document rather than degrading to "no parser".
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-credentials-home-'));
+  t.onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+  const credentialsLocal = join(directory, 'node_modules', '@deepseek-ai', 'dsh-credentials-local');
+  mkdirSync(credentialsLocal, { recursive: true });
+  writeFileSync(
+    join(credentialsLocal, 'index.js'),
+    `
+    const nodePath = require('node:path')
+    exports.resolveSpec = (config) => ({
+      filename: nodePath.resolve(config.dshHome ?? require('node:os').homedir(), '.credentials.yaml'),
+      watch: true, debounceMs: 100,
+    })
+    exports.parseCredentialsDocument = (text) => {
+      const refs = new Map()
+      let inRefs = false
+      for (const line of text.split('\n')) {
+        if (line === 'version: 1' || line === 'refs:') { inRefs = inRefs || line === 'refs:' ; continue }
+        if (!inRefs || line.trim() === '') continue
+        const match = /^  ([A-Za-z_][A-Za-z0-9_]*): (.*)$/.exec(line)
+        if (match) refs.set(match[1], match[2])
+      }
+      return { refs, records: new Map(), ignoredKeys: [] }
+    }
+  `,
+  );
+  writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: 'anchor' }));
+  writeFileSync(
+    join(directory, '.credentials.yaml'),
+    'version: 1\nrefs:\n  UNRELATED_KEY: some-other-value\n',
+  );
+  const { ctx } = makeCtx({
+    profileContext: {
+      name: 'desktop',
+      installAnchor: join(directory, 'package.json'),
+      home: directory,
+    },
+  });
+  const captured: { current?: unknown } = {};
+  const settings = Config({
+    endpoint: 'https://memory.example',
+    spaceId: 'space-1',
+  }) as DshConfig;
+  (settings as Record<string, unknown>).desktopStorageStatus = {
+    get: () => undefined,
+    [Symbol.for('cosmokit.volatile.write')]: (value: unknown) => {
+      captured.current = value;
+    },
+  };
+  await apply(ctx, settings);
+  assert.deepEqual(captured.current, { current: 'local', restartRequired: false });
 });
