@@ -29,8 +29,9 @@ test('Desktop startup keeps incomplete profiles local and honors an explicit loc
 /**
  * Boot-shaped harness: one fake host tree whose `dsh-app-boot` composes the
  * plugin row, whose `dsh-credentials-local` parses documents and resolves the
- * document location the way the real host package does, and a harness home
- * holding the credentials document.
+ * document location the way the real host package does, whose
+ * `cordis-plugin-loader` evaluates `!!js` nodes the way the real loader does,
+ * and a harness home holding the credentials document.
  */
 async function bootHarness(
   rows: unknown[],
@@ -40,8 +41,10 @@ async function bootHarness(
   const home = join(dir, 'home');
   const boot = join(dir, 'node_modules', '@deepseek-ai', 'dsh-app-boot');
   const credentialsLocal = join(dir, 'node_modules', '@deepseek-ai', 'dsh-credentials-local');
+  const pluginLoader = join(dir, 'node_modules', '@deepseek-ai', 'cordis-plugin-loader');
   await mkdir(boot, { recursive: true });
   await mkdir(credentialsLocal, { recursive: true });
+  await mkdir(pluginLoader, { recursive: true });
   await mkdir(home, { recursive: true });
   await writeFile(join(boot, 'index.js'), `
     exports.readProfilePatches = (_name, profile) => profile.patches
@@ -74,9 +77,22 @@ async function bootHarness(
       return { refs, records: new Map(), ignoredKeys: [] }
     }
   `);
+  // The real loader keeps raw `!!js` nodes in entry options and evaluates them
+  // on mount through `evaluate`; mirror that exact evaluation so the probe's
+  // own interpolation resolves the same values the host would.
+  await writeFile(join(pluginLoader, 'index.js'), `
+    const evaluate = new Function('ctx', 'expr', 'with (ctx) { return eval(expr) }')
+    exports.interpolate = (ctx, value) => {
+      if (value && typeof value === 'object' && typeof value.__jsExpr === 'string') {
+        return evaluate(ctx, value.__jsExpr)
+      }
+      return value
+    }
+  `);
   // Same guard as the integration harness: a generated stub that fails to
   // parse would collapse into the probe's catch and quietly fake "local".
   execFileSync(process.execPath, ['--check', join(credentialsLocal, 'index.js')]);
+  execFileSync(process.execPath, ['--check', join(pluginLoader, 'index.js')]);
   const patches = rows.map(r => (r as { id?: string }).id === undefined
     ? { id: 'dsh-agentarts-memory', config: r } : r);
   if (credentialsDocument !== undefined) {
@@ -190,6 +206,99 @@ test('a custom dshHome decides the document location', async (t) => {
   await mkdir(join(dir, 'custom-home'), { recursive: true });
   await writeFile(join(dir, 'custom-home', '.credentials.yaml'), customDoc);
   const { ctx } = context(legacy, false);
+  assert.equal(desktopStartupStorage(ctx), 'agentarts');
+});
+
+test('a credentials entry nested in an enabled group decides, not the default document', async (t) => {
+  const defaultDoc = `version: 1\nrefs:\n  ${MEMORY_API_KEY_ENV}: default-file-{{SECRET_m4xr8wq1}}key\n`;
+  const groupDoc = `version: 1\nrefs:\n  UNRELATED_KEY: grouped-{{SECRET_m4xr8wq1}}value\n`;
+  const { dir, context } = await bootHarness(
+    [{
+      id: 'session-services',
+      group: true,
+      config: [
+        { id: 'credentials', config: { path: '../../../group-credentials.yaml' } },
+        { id: 'session-persistence-jsonl', config: {} },
+      ],
+    }, legacy],
+    defaultDoc,
+  );
+  t.onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'group-credentials.yaml'), groupDoc);
+  const { ctx } = context(legacy, false);
+  // The group's credentials entry points at a keyless file while the default
+  // document holds the key: the selector must follow the entry that actually
+  // mounts and stay local, not disable JSONL against a key it cannot read.
+  assert.equal(desktopStartupStorage(ctx), 'local');
+});
+
+test('a key stored only in a grouped credentials entry upgrades to cloud', async (t) => {
+  const groupDoc = `version: 1\nrefs:\n  ${MEMORY_API_KEY_ENV}: grouped-{{SECRET_n6ys2vpk}}key\n`;
+  const { dir, context } = await bootHarness(
+    [{
+      id: 'session-services',
+      group: true,
+      config: [{ id: 'credentials', config: { path: '../../../group-credentials.yaml' } }],
+    }, legacy],
+  );
+  t.onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'group-credentials.yaml'), groupDoc);
+  const { ctx } = context(legacy, false);
+  // No default document exists; only the grouped entry's file holds the key.
+  assert.equal(desktopStartupStorage(ctx), 'agentarts');
+});
+
+test('a credentials entry inside a disabled group is ignored', async (t) => {
+  const defaultDoc = `version: 1\nrefs:\n  ${MEMORY_API_KEY_ENV}: default-file-{{SECRET_p8zt3rql}}key\n`;
+  const groupDoc = `version: 1\nrefs:\n  UNRELATED_KEY: grouped-{{SECRET_p8zt3rql}}value\n`;
+  const { dir, context } = await bootHarness(
+    [{
+      id: 'session-services',
+      group: true,
+      disabled: true,
+      config: [{ id: 'credentials', config: { path: '../../../group-credentials.yaml' } }],
+    }, legacy],
+    defaultDoc,
+  );
+  t.onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'group-credentials.yaml'), groupDoc);
+  const { ctx } = context(legacy, false);
+  // A disabled group mounts nothing, so its credentials entry cannot relocate
+  // the document: the default file decides and the profile upgrades.
+  assert.equal(desktopStartupStorage(ctx), 'agentarts');
+});
+
+test('a !!js path expression decides the document location', async (t) => {
+  const defaultDoc = `version: 1\nrefs:\n  ${MEMORY_API_KEY_ENV}: default-file-{{SECRET_q1au6wsm}}key\n`;
+  const altDoc = `version: 1\nrefs:\n  UNRELATED_KEY: alt-{{SECRET_q1au6wsm}}value\n`;
+  const { dir, home, context } = await bootHarness(
+    [{
+      id: 'credentials',
+      config: { path: { __jsExpr: 'ctx.get("profileContext").home + "/alt-credentials.yaml"' } },
+    }, legacy],
+    defaultDoc,
+  );
+  t.onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(home, 'alt-credentials.yaml'), altDoc);
+  const { ctx } = context(legacy, false);
+  // The raw row keeps the expression node; the probe must evaluate it through
+  // the host's interpolate and read the alt file (keyless) rather than the
+  // default document (keyed).
+  assert.equal(desktopStartupStorage(ctx), 'local');
+});
+
+test('a key stored only behind a !!js path expression upgrades to cloud', async (t) => {
+  const altDoc = `version: 1\nrefs:\n  ${MEMORY_API_KEY_ENV}: alt-{{SECRET_r3bv7xtn}}key\n`;
+  const { dir, home, context } = await bootHarness(
+    [{
+      id: 'credentials',
+      config: { path: { __jsExpr: 'ctx.get("profileContext").home + "/alt-credentials.yaml"' } },
+    }, legacy],
+  );
+  t.onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(home, 'alt-credentials.yaml'), altDoc);
+  const { ctx } = context(legacy, false);
+  // No default document exists; only the expression-resolved file holds the key.
   assert.equal(desktopStartupStorage(ctx), 'agentarts');
 });
 

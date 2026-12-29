@@ -26,6 +26,14 @@ interface CredentialsAnchors {
   home?: string;
   /** Composed `credentials` entry config (may carry `path` / `dshHome`). */
   credentialsConfig?: Record<string, unknown>;
+  /**
+   * Scope for evaluating loader `!!js` expressions in the credentials config.
+   * The host evaluates them against the entry's context when it mounts; the
+   * probe evaluates them against this context instead, which inherits the same
+   * root services (`profileContext`, `dshHomePath`, …) through the prototype
+   * chain, so both derivations read the same value.
+   */
+  ctx?: StartupContext;
 }
 
 interface AppReady {
@@ -75,16 +83,62 @@ function memoryRow(rows: readonly ProfileRow[]): ProfileRow | undefined {
   }
 }
 
-/** The composed `credentials` entry's config, when the host mounts one. */
+/**
+ * The composed `credentials` entry's config, when the host mounts one. Entries
+ * nest inside `group: true` rows, and a disabled row or group mounts nothing,
+ * so the search recurses through enabled groups only. A later row with the same
+ * id replaces an earlier one in the patch applier, so the last enabled match
+ * wins — the same row the host's `credentials` service will mount.
+ */
 function credentialsRowConfig(rows: readonly ProfileRow[]): Record<string, unknown> | undefined {
-  for (const row of rows) {
-    if (row.disabled === true) continue;
-    if (row.id === 'credentials') {
-      if (row.config && typeof row.config === 'object' && !Array.isArray(row.config)) {
-        return row.config as Record<string, unknown>;
+  let found: Record<string, unknown> | undefined;
+  const visit = (list: readonly ProfileRow[]): void => {
+    for (const row of list) {
+      if (row.disabled === true) continue;
+      if (row.id === 'credentials' && row.config && typeof row.config === 'object' && !Array.isArray(row.config)) {
+        found = row.config as Record<string, unknown>;
       }
-      return {};
+      if (row.group && Array.isArray(row.config)) visit(row.config as ProfileRow[]);
     }
+  };
+  visit(rows);
+  return found;
+}
+
+/**
+ * A serialized loader `!!js` expression node, as it survives in composed rows:
+ * the host keeps raw nodes in the entry options and only evaluates them when
+ * the entry's fiber mounts (`internal/config` interpolation).
+ */
+interface JsExprNode {
+  __jsExpr: string;
+}
+
+function isJsExprNode(candidate: unknown): candidate is JsExprNode {
+  return candidate instanceof Object && typeof (candidate as { __jsExpr?: unknown }).__jsExpr === 'string';
+}
+
+/**
+ * Resolve one credentials-config value. Raw strings pass through; `!!js` nodes
+ * are evaluated through the host's exported `interpolate`, the same code the
+ * host runs on mount — reading the mounted provider instead would race, because
+ * entries inside a group start concurrently (`EntryGroup.update` awaits a
+ * `Promise.all`), so the credentials service may not exist yet when this probe
+ * runs. An expression that fails or yields a non-string resolves to `undefined`
+ * and the default location chain applies, matching a host whose own evaluation
+ * would not have produced a usable path either.
+ */
+function credentialsConfigValue(raw: unknown, ctx: StartupContext | undefined, installAnchor: string): unknown {
+  if (!isJsExprNode(raw)) return raw;
+  if (ctx === undefined) return undefined;
+  try {
+    const loader = createRequire(installAnchor)('@deepseek-ai/cordis-plugin-loader') as {
+      interpolate?(scope: object, value: unknown): unknown;
+    };
+    if (typeof loader.interpolate !== 'function') return undefined;
+    return loader.interpolate(ctx, raw);
+  } catch {
+    return undefined;
   }
 }
 
@@ -146,9 +200,11 @@ export function classifiedDesktopStorage(
  * The document's location comes from the composed `credentials` entry's config
  * through the host's exported `resolveSpec`: an explicit `config.path` wins,
  * then `config.dshHome`, then the harness home, then `$DSH_HOME`/`~/.dsh`.
- * Reading the fixed default path here instead would desynchronize from the
- * real provider — a host pointed at a custom file would disagree with the
- * boot selector on whether the key exists.
+ * `!!js` expressions in that config are evaluated through the host's exported
+ * `interpolate` with the probing context, the same evaluation the entry itself
+ * receives on mount. Reading the fixed default path here instead would
+ * desynchronize from the real provider — a host pointed at a custom file would
+ * disagree with the boot selector on whether the key exists.
  * @param anchors - the profile anchors and the composed credentials config.
  * @param env - environment reader for `$DSH_HOME` when no home was supplied.
  * @returns `true` when the document names the reference with a non-empty
@@ -158,7 +214,7 @@ function credentialDocumentConfigured(
   anchors: CredentialsAnchors,
   env: (name: string) => string | undefined,
 ): boolean {
-  const { installAnchor, home, credentialsConfig } = anchors;
+  const { installAnchor, home, credentialsConfig, ctx } = anchors;
   if (typeof installAnchor !== 'string' || !installAnchor) return false;
   try {
     const credentialsLocal = createRequire(installAnchor)('@deepseek-ai/dsh-credentials-local') as {
@@ -167,8 +223,14 @@ function credentialDocumentConfigured(
     };
     if (typeof credentialsLocal.parseCredentialsDocument !== 'function' ||
       typeof credentialsLocal.resolveSpec !== 'function') return false;
-    const path = typeof credentialsConfig?.path === 'string' ? credentialsConfig.path : undefined;
-    const dshHome = typeof credentialsConfig?.dshHome === 'string' ? credentialsConfig.dshHome : undefined;
+    // `!!js` values (e.g. `path: !!js ctx.get("profileContext").home + "/alt.yaml"`)
+    // stay raw nodes until the credentials entry mounts; resolve them through
+    // the host's own interpolate so the probe and the provider agree on the
+    // file even while the entry is still starting.
+    const rawPath = credentialsConfigValue(credentialsConfig?.path, ctx, installAnchor);
+    const rawHome = credentialsConfigValue(credentialsConfig?.dshHome, ctx, installAnchor);
+    const path = typeof rawPath === 'string' ? rawPath : undefined;
+    const dshHome = typeof rawHome === 'string' ? rawHome : undefined;
     // Mirror the host's precedence: resolveSpec resolves `path`/`dshHome`
     // against the process cwd, so supply the harness home the host's own
     // launcher would default to. A host that set neither falls back to the
@@ -232,6 +294,7 @@ export function desktopStartupStorage(ctx: StartupContext): DesktopStorage | und
         installAnchor: profile.installAnchor,
         home: typeof profile.home === 'string' && profile.home ? profile.home : undefined,
         credentialsConfig: credentialsRowConfig(rows),
+        ctx,
       };
       if (row?.config && typeof row.config === 'object' && !Array.isArray(row.config)) {
         const launch = ctx.get?.('launchEnvironment') as
@@ -269,18 +332,23 @@ export function desktopStartupConnection(ctx: StartupContext, connection: Connec
  * page's storage mirror: reusing them (install anchor, harness home, and the
  * composed credentials entry's config) keeps `restartRequired` evaluating the
  * same document the boot selector read, including a host-custom credentials
- * path. Falls back to the profile context alone when the probe never ran.
+ * path. Falls back to the profile context alone when the probe never ran. The
+ * calling context rides along as the interpolation scope for `!!js` values, so
+ * the settings page resolves expressions the same way the boot selector did.
  */
 export function desktopStartupAnchors(ctx: StartupContext): CredentialsAnchors {
   const ready = ctx.get?.('appReady') as AppReady | undefined;
   const cached = ready === undefined ? undefined : selections.get(ready);
-  if (cached?.anchors !== undefined) return cached.anchors;
+  const base = cached?.anchors;
   const profile = ctx.get?.('profileContext') as
     { installAnchor?: string; home?: string } | undefined;
   return {
-    ...(typeof profile?.installAnchor === 'string' && profile.installAnchor
-      ? { installAnchor: profile.installAnchor } : {}),
-    ...(typeof profile?.home === 'string' && profile.home
-      ? { home: profile.home } : {}),
+    ...(base ?? {
+      ...(typeof profile?.installAnchor === 'string' && profile.installAnchor
+        ? { installAnchor: profile.installAnchor } : {}),
+      ...(typeof profile?.home === 'string' && profile.home
+        ? { home: profile.home } : {}),
+    }),
+    ctx,
   };
 }
