@@ -1,0 +1,354 @@
+.settings {
+  --agentarts-control-height: 36px;
+
+  container: agentarts-settings / inline-size;
+  display: grid;
+  gap: 24px;
+  inline-size: 100%;
+  max-inline-size: 42rem;
+  min-inline-size: 0;
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.section {
+  display: grid;
+  gap: 12px;
+  min-inline-size: 0;
+}
+
+.heading {
+  margin: 0;
+  font-size: 14px;
+  line-height: 22px;
+  font-weight: 500;
+}
+
+.pair,
+.singleField,
+.advancedGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px 16px;
+}
+
+.field {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  min-inline-size: 0;
+}
+
+@container agentarts-settings (inline-size >= 36rem) {
+  .pair,
+  .singleField {
+    grid-template-columns: minmax(0, 3fr) minmax(0, 4fr);
+  }
+
+  .pair > .field {
+    grid-row: span 3;
+    grid-template-rows: subgrid;
+    row-gap: 4px;
+  }
+}
+
+@container agentarts-settings (inline-size >= 30rem) {
+  .advancedGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.label {
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.control,
+.keyInput {
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: var(--agentarts-control-height);
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-3);
+  color: inherit;
+}
+
+.control,
+.keyValue {
+  padding: 0 10px;
+  font: inherit;
+}
+
+.select {
+  position: relative;
+  display: grid;
+  min-inline-size: 0;
+}
+
+.select > .control {
+  appearance: none;
+  padding-inline-end: 32px;
+  text-overflow: ellipsis;
+}
+
+.select > svg {
+  position: absolute;
+  inset-inline-end: 10px;
+  align-self: center;
+  pointer-events: none;
+}
+
+.select:has(.control:disabled) > svg {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.control:is(input):not(:focus),
+.keyValue:not(:focus) {
+  text-overflow: ellipsis;
+}
+
+.control::placeholder,
+.keyValue::placeholder {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.control:disabled,
+.keyInput[data-disabled] {
+  color: var(--dsw-alias-label-secondary);
+  background: var(--dsw-alias-bg-layer-2);
+}
+
+.control:focus-visible,
+.keyInput:has(.keyValue:focus-visible),
+.disclosure:focus-visible,
+.checkbox:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+.control[aria-invalid='true'],
+.keyInput[data-invalid] {
+  border: 1px solid var(--dsw-alias-state-error-primary);
+}
+
+.keyInput {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+
+.keyValue {
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-inline-size: 0;
+  block-size: 100%;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: inherit;
+}
+
+.settings .keyToggle {
+  display: inline-grid;
+  place-items: center;
+  min-inline-size: 28px;
+  margin-inline-end: 3px;
+  padding-inline: 6px;
+}
+
+.fieldActions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 8px;
+}
+
+.fieldActions > .hint {
+  flex: 1 1 11rem;
+}
+
+.settings .keyAction {
+  margin-inline-start: auto;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.hint,
+.feedback,
+.notice {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.notice {
+  padding: 8px 12px;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-2);
+}
+
+.notice[data-restart-pending] {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.notice[data-restart-pending] > svg {
+  flex: none;
+  margin-block-start: 2px;
+}
+
+.required,
+.notice[data-restart-pending],
+.feedback[data-error] {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.advanced {
+  min-inline-size: 0;
+  border-block: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+.disclosure {
+  min-block-size: 40px;
+  padding-block: 8px;
+  border-radius: var(--dsw-radius-sm);
+  cursor: pointer;
+}
+
+.disclosure[data-chevron] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-inline-end: 4px;
+  list-style: none;
+}
+
+.disclosure[data-chevron]::-webkit-details-marker {
+  display: none;
+}
+
+.disclosureText {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+}
+
+.disclosure > svg {
+  flex: none;
+}
+
+details[open] > .disclosure > svg {
+  rotate: 180deg;
+}
+
+@media (hover: hover) {
+  .disclosure:hover .label {
+    text-decoration: underline dotted;
+    text-underline-offset: 3px;
+  }
+}
+
+.policyGroups {
+  display: grid;
+  gap: 16px;
+  padding-block: 4px 16px;
+}
+
+.policyGroups > .section + .section,
+.credentials {
+  border-block-start: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+.policyGroups > .section + .section {
+  padding-block-start: 16px;
+}
+
+.advancedGrid {
+  padding-block: 4px;
+}
+
+.field[data-field='apiKeyEnv'],
+.field[data-field='identity.mode'] {
+  grid-column: 1 / -1;
+}
+
+@container agentarts-settings (inline-size >= 30rem) {
+  .field[data-field='identity.mode'] {
+    max-inline-size: 18rem;
+  }
+}
+
+.toggle {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.toggle > button {
+  flex: none;
+}
+
+.includeTools,
+.currentRule {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+}
+
+.includeTools label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-block-size: 28px;
+}
+
+.checkbox {
+  inline-size: 16px;
+  block-size: 16px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--dsw-alias-state-business-primary);
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-inline-size: 0;
+}
+
+.feedback {
+  flex: 1 1 14rem;
+  min-inline-size: 0;
+}
+
+.feedback:empty {
+  flex-basis: 0;
+}
+
+@media (pointer: coarse) {
+  .control,
+  .keyValue {
+    font-size: 16px;
+  }
+
+  .keyInput,
+  .control {
+    --agentarts-control-height: 44px;
+  }
+
+  .settings .keyToggle,
+  .includeTools label {
+    min-block-size: 36px;
+  }
+}

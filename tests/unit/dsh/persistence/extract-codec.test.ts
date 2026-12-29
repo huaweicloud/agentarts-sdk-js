@@ -6,14 +6,10 @@ import {
   type DshEvent,
 } from '../../../../packages/dsh-agentarts-memory/src/persistence/message-codec.js';
 import {
-  EXTRACT_TEXT_LIMIT,
   extractableRow,
   type MessageRow,
 } from '../../../../packages/dsh-agentarts-memory/src/shared/message-parts.js';
-
-// Guards for the extraction copy the codec writes on tool rows and for the
-// row-qualification twin the read side re-derives. Ported from the reviewed
-// session-persistence plugin suite that designed the wire format.
+import legacySamples from './legacy-codec-samples.json' with { type: 'json' };
 
 type Payload = DshEvent['payload'];
 
@@ -56,7 +52,6 @@ const allowed = (input: DshEvent, rowSeq = input.payload.seq + 1) => ({
   record: input,
 });
 const meta = (row: MessageRow) => JSON.parse(row.meta).harness;
-const head = (row: MessageRow): string => (row.parts[0] as { text: string }).text;
 
 test('extraction allowed drops skip_extract only for eligible dialogue rows', () => {
   const eligible = [
@@ -95,131 +90,63 @@ test('extraction allowed drops skip_extract only for eligible dialogue rows', ()
   );
 });
 
-test('allowed tool rows carry a marked extraction copy and stay runtime', () => {
-  const call = allowed(toolCallEvent(1, 'c1', 'getWeather', '{"city":"北京"}'));
-  assert.equal(call.row.skip_extract, false);
-  assert.equal(call.row.role, 'tool');
-  assert.equal(meta(call.row).visibility, 'runtime');
-  assert.equal(meta(call.row).extract, 'tool-call');
-  assert.deepEqual(
-    call.row.parts.map((part) => part.type),
-    ['text', 'tool_call', 'data'],
-  );
-  assert.equal(head(call.row), '[dsh:tool-call id=c1 name=getWeather]\n{"city":"北京"}');
-  assert.deepEqual(call.decoded.payload, call.record.payload, 'the copy is stripped on restore');
-  assert.equal(extractableRow(call.row, call.decoded.payload), true);
-
+test('allowed tool rows project native parts and stay runtime', () => {
+  const bare = event('tool/call', 1, {
+    callId: 'c1',
+    name: 'getWeather',
+    arguments: '{"city":"北京"}',
+  });
+  delete bare.payload.surfaceOp;
+  const call = allowed(bare);
   const result = allowed(toolResultEvent(2, 'c1', 'done'));
-  assert.equal(result.row.skip_extract, false);
-  assert.equal(meta(result.row).extract, 'tool-result');
-  assert.deepEqual(
-    result.row.parts.map((part) => part.type),
-    ['text', 'tool_result', 'data'],
-  );
-  assert.equal(head(result.row), '[dsh:tool-result id=c1]\ndone');
-  assert.equal(extractableRow(result.row, result.decoded.payload), true);
+
+  for (const { row, decoded, record } of [call, result]) {
+    assert.equal(row.skip_extract, false);
+    assert.equal(row.role, 'tool');
+    assert.equal(meta(row).encoding, 'projected');
+    assert.equal(meta(row).visibility, 'runtime');
+    assert.equal(meta(row).extract, undefined);
+    assert.equal(row.parts.length, 2);
+    assert.equal(row.parts[1]?.type, 'data');
+    assert.deepEqual(decoded.payload, record.payload);
+    assert.equal(extractableRow(row, decoded.payload), true);
+  }
+  assert.deepEqual(call.row.parts[0], {
+    type: 'tool_call',
+    tool_call: { id: 'c1', name: 'getWeather', arguments: '{"city":"北京"}' },
+  });
+  assert.deepEqual(result.row.parts[0], {
+    type: 'tool_result',
+    tool_result: { tool_call_id: 'c1', content: 'done' },
+  });
 });
 
-test('tool rows without surfaceOp still extract, raw fallbacks keep a bounded copy', () => {
-  const bare = event('tool/call', 3, { callId: 'c3', name: 'run', arguments: '{}' });
-  delete (bare.payload as Record<string, unknown>).surfaceOp;
-  const { row, decoded } = allowed(bare);
-  assert.equal(row.skip_extract, false, 'tool extraction does not require surfaceOp');
-  assert.equal(extractableRow(row, decoded.payload), true);
-
-  // Multi-block result: native projection fails, the copy joins the text blocks.
-  const multi = allowed(
+test('unprojectable tool events keep their full payload and skip extraction', () => {
+  const inputs = [
     event('tool/result', 4, {
       message: {
         content: [
           { type: 'text', text: '第一段' },
-          { type: 'image', url: 'x' },
+          { type: 'image', url: 'fixture' },
           { type: 'text', text: '第二段' },
         ],
         toolCallId: 'c4',
       },
     }),
-  );
-  assert.equal(meta(multi.row).encoding, 'raw');
-  assert.equal(meta(multi.row).extract, 'tool-result');
-  assert.equal(multi.row.skip_extract, false);
-  assert.equal(head(multi.row), '[dsh:tool-result id=c4]\n第一段\n第二段');
-  assert.equal(head(multi.row).includes('image'), false, 'binary blocks never enter the copy');
-  assert.deepEqual(multi.decoded.payload, multi.record.payload);
-  assert.equal(extractableRow(multi.row, multi.decoded.payload), true);
-
-  // An invalid call id fails native projection but stays in the copy.
-  const bad = allowed(toolCallEvent(5, 'bad.id', 'run', '{}'));
-  assert.equal(meta(bad.row).encoding, 'raw');
-  assert.equal(meta(bad.row).extract, 'tool-call');
-  assert.equal(bad.row.skip_extract, false);
-  assert.equal(head(bad.row), '[dsh:tool-call id=bad.id name=run]\n{}');
-  assert.equal(extractableRow(bad.row, bad.decoded.payload), true);
-
-  // A result without usable text falls back to the id line.
-  const empty = allowed(
-    event('tool/result', 6, {
-      message: { content: [{ type: 'image', url: 'x' }], toolCallId: 'c6' },
-    }),
-  );
-  assert.equal(head(empty.row), '[dsh:tool-result id=c6]\n(no textual content)');
-});
-
-test('oversized copies truncate with a marker while persistence keeps the full payload', () => {
-  const args = 'y'.repeat(EXTRACT_TEXT_LIMIT + 100);
-  const big = allowed(toolCallEvent(7, 'c1', 'run', args));
-  assert.equal(big.row.skip_extract, false);
-  assert.ok(head(big.row).endsWith('…[dsh:truncated]'));
-  assert.ok([...head(big.row)].length <= EXTRACT_TEXT_LIMIT);
-  assert.equal(
-    extractableRow(big.row, big.decoded.payload),
-    true,
-    'truncated copies re-derive exactly',
-  );
-  assert.equal(big.decoded.payload.data.arguments, args);
-});
-
-test('a copy that would overflow the part limit is dropped and the row stays skipped', () => {
-  const sized = (n: number) => allowed(toolCallEvent(8, 'c1', 'run', 'z'.repeat(n)));
-  const dropped = sized(950000);
-  assert.equal(meta(dropped.row).encoding, 'raw');
-  assert.equal(meta(dropped.row).extract, undefined);
-  assert.equal(dropped.row.skip_extract, true);
-  assert.equal(
-    dropped.row.parts.some((part) => part.type === 'text'),
-    false,
-    'no extraction copy survives',
-  );
-  const kept = sized(890000);
-  assert.equal(meta(kept.row).extract, 'tool-call');
-  assert.equal(kept.row.skip_extract, false);
-});
-
-test('a tampered or detached extraction copy cannot qualify', () => {
-  const call = allowed(toolCallEvent(9, 'c1', 'run', '{}'));
-  const tampered = structuredClone(call.row) as MessageRow & { seq?: number };
-  tampered.parts[0] = { type: 'text', text: '[dsh:tool-call id=c1 name=evil]\n{}' };
-  assert.equal(
-    extractableRow(tampered, call.decoded.payload),
-    false,
-    'the copy must match the event',
-  );
-
-  const detached = structuredClone(call.row) as MessageRow & { seq?: number };
-  detached.parts.shift();
-  assert.equal(
-    extractableRow(detached, call.decoded.payload),
-    false,
-    'the marker demands its copy',
-  );
-
-  const runtime = encoded(userEvent(10, [{ type: 'text', text: '你好' }], { kind: 'system' })).row;
-  const runtimePayload = dshCodec.decodeMessage({ ...runtime, seq: 11 }).payload;
-  assert.equal(
-    extractableRow({ ...runtime, skip_extract: false }, runtimePayload),
-    false,
-    'a flipped runtime row without a copy stays unqualified',
-  );
+    toolCallEvent(5, 'bad.id', 'run', '{}'),
+    toolCallEvent(6, 'c6', 'run', 'y'.repeat(100001)),
+  ];
+  for (const input of inputs) {
+    const { row, decoded, record } = allowed(input);
+    assert.equal(meta(row).encoding, 'raw');
+    assert.equal(row.skip_extract, true);
+    assert.ok(row.parts.every((part) => part.type === 'data'));
+    assert.deepEqual(decoded.payload, record.payload);
+    assert.throws(
+      () => dshCodec.decodeMessage({ ...row, seq: decoded.seq + 1, skip_extract: false }),
+      /extraction copy/,
+    );
+  }
 });
 
 test('a stored false row must qualify again and a flipped runtime row does not', () => {
@@ -249,15 +176,101 @@ test('a stored false row must qualify again and a flipped runtime row does not',
   );
 });
 
-test('decode checks the native role and verifies a marked copy even when extraction is skipped', () => {
+test('legacy marked rows decode losslessly and re-qualify through their frozen copy', () => {
+  // The fixture was produced by the pre-refactor dsh/v1 encoder at commit
+  // 6bae905 (git:HEAD): tool rows carried a derived text extraction copy as
+  // their first part instead of the native tool projection.
+  const fixture = legacySamples as {
+    source: string;
+    samples: Array<{
+      label: string;
+      event: { payload: unknown };
+      row: MessageRow & { seq: number };
+    }>;
+  };
+  for (const sample of fixture.samples) {
+    const row = structuredClone(sample.row) as MessageRow & { seq: number };
+    const decoded = dshCodec.decodeMessage(row);
+    const payload = decoded.payload as DshEvent['payload'];
+    assert.deepEqual(
+      payload,
+      sample.event.payload as DshEvent['payload'],
+      `${sample.label} decodes losslessly`,
+    );
+    assert.equal(row.skip_extract, false, sample.label);
+    assert.equal(extractableRow(row, payload), true, `${sample.label} re-qualifies`);
+  }
+
+  // Truncated copies restore the full arguments: the copy is bounded, the
+  // persisted payload is not.
+  const truncated = fixture.samples.find((s) => s.label === 'tool-call-truncated-args')!;
+  const copy = (truncated.row.parts[0] as { text: string }).text;
+  assert.ok(copy.endsWith('…[dsh:truncated]'));
+  assert.ok([...copy].length <= 8000);
+  assert.equal(
+    (dshCodec.decodeMessage(structuredClone(truncated.row)).payload as DshEvent['payload']).data
+      .arguments,
+    'y'.repeat(8100),
+  );
+
+  // Tampering the copy is rejected even when skip_extract stays false…
+  const tampered = structuredClone(
+    fixture.samples.find((s) => s.label === 'tool-call-projected')!.row,
+  ) as MessageRow & { seq: number };
+  (tampered.parts[0] as { text: string }).text = '[dsh:tool-call id=c1 name=evil]\n{}';
+  assert.throws(() => dshCodec.decodeMessage(tampered), /extraction copy/);
+
+  // …and so is flipping skip_extract to true (the copy is still re-derived).
+  const skipped = structuredClone(tampered);
+  const untampered = structuredClone(
+    fixture.samples.find((s) => s.label === 'tool-call-projected')!.row,
+  ) as MessageRow & { seq: number };
+  (skipped.parts[0] as { text: string }).text = (untampered.parts[0] as { text: string }).text;
+  skipped.skip_extract = true;
+  assert.equal(extractableRow(skipped, dshCodec.decodeMessage(untampered).payload), true);
+  (skipped.parts[0] as { text: string }).text = 'tampered';
+  assert.throws(() => dshCodec.decodeMessage(skipped), /extraction copy/);
+  // A legacy marked row and a fresh native-projection row of the same codec
+  // coexist in one session: both decode on their own offsets.
+  const fresh = dshCodec.encodeMessage(
+    structuredClone(toolCallEvent(20, 'c20', 'run', '{}')) as DshEvent,
+    20,
+    true,
+  ) as MessageRow & { seq: number };
+  fresh.seq = 21;
+  const legacy = structuredClone(
+    fixture.samples.find((s) => s.label === 'tool-result-projected')!.row,
+  ) as MessageRow & { seq: number };
+  legacy.seq = 3;
+  for (const row of [fresh, legacy]) {
+    assert.deepEqual(dshCodec.decodeMessage(row).payload, {
+      type: row === fresh ? 'tool/call' : 'tool/result',
+      data:
+        row === fresh
+          ? { callId: 'c20', name: 'run', arguments: '{}' }
+          : { message: { content: [{ type: 'text', text: 'done' }], toolCallId: 'c1' } },
+      seq: row === fresh ? 20 : 2,
+      time: 2000,
+      surfaceOp: 'append',
+    });
+  }
+  assert.equal(meta(fresh).extract, undefined, 'new rows carry no legacy marker');
+});
+
+test('decode checks role and tool projection fields', () => {
   const user = allowed(userEvent(0, [{ type: 'text', text: 'hello' }])).row;
   for (const role of ['tool', 'system', 'assistant']) {
     assert.throws(() => dshCodec.decodeMessage({ ...user, role, seq: 1 }), /role/);
   }
+
   const call = allowed(toolCallEvent(0, 'c1', 'run', '{}')).row;
-  for (const skip_extract of [false, true]) {
-    const row = { ...structuredClone(call), seq: 1, skip_extract };
-    row.parts[0] = { type: 'text', text: 'tampered' };
-    assert.throws(() => dshCodec.decodeMessage(row), /extraction copy/);
-  }
+  const invalidCall = {
+    ...call,
+    seq: 1,
+    parts: [
+      { type: 'tool_call' as const, tool_call: { id: 'bad.id', name: 'run', arguments: '{}' } },
+      ...call.parts.slice(1),
+    ],
+  };
+  assert.throws(() => dshCodec.decodeMessage(invalidCall), /extraction copy/);
 });

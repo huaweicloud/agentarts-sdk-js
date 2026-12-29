@@ -26,16 +26,15 @@ import { renderFragments, renderMemory, type MemoryRef, type RecallContext } fro
 import { classifyFailure, MemoryError } from './failure.js';
 import { MEMORY_LIMITS, type ResolvedMemoryConfig } from './memory-config.js';
 import type { SessionIdentities } from '../shared/identity.js';
-import { buildSearchBody, normalizeSearchResponse } from './search-shape.js';
 import { truncateByCodePoints } from './query.js';
 import { SearchCooldown } from './search-throttle.js';
-import { createDiagnosticLogger } from './log.js';
+import { assertCurrent, backendOf, createSearch } from './search-run.js';
 import { within } from './abort.js';
-import { AgentArtsMemoryClient } from '../shared/agentarts-memory-client.js';
-import type { ToolContext } from '../types.js';
+import type { AgentArtsMemoryClient } from '../shared/agentarts-memory-client.js';
+import type { ToolContext, ToolDefinition } from '../types.js';
 
 /**
- * Take one registration's disposer into the caller-owned recall scope.
+ * Register one tool and take its disposer into the caller-owned scope stack.
  *
  * `ctx.tools.register()` already hands back an exact disposer. Returning it —
  * instead of owning it with a nested `ctx.effect` — matters: Cordis 4 scopes
@@ -43,13 +42,16 @@ import type { ToolContext } from '../types.js';
  * calls during another effect's execution attach to the plugin fiber and
  * survive that outer effect's disposal, leaking registrations on every
  * settings-driven reconfiguration.
- *
- * @param register - performs the registration
- * @returns the registration's disposer, never null
  */
-function take(register: () => unknown): () => void {
-  const dispose = register();
-  return typeof dispose === 'function' ? (dispose as () => void) : () => {};
+function registerTool(
+  ctx: ToolContext,
+  stack: Array<() => void>,
+  definition: ToolDefinition,
+): void {
+  const dispose = ctx.tools.register(definition);
+  // A registration that does not return a disposer is treated as
+  // undisposable: the no-op keeps the teardown loop uniform.
+  stack.push(typeof dispose === 'function' ? dispose : () => {});
 }
 
 /** Exact names of the memory tools this plugin registers (RFC 0004 origin tracking). */
@@ -115,8 +117,9 @@ function renderSearchOutput(value: unknown): { text: string; refs: MemoryRef[] }
  * @param context - shared view of committed recall and search messages
  * @param identities - the plugin's platform-identity policy
  * @param cooldown - the search cooldown shared with the auto-recall lanes
- * @returns one disposer that unregisters everything this call registered,
- *          in reverse order — the caller owns the scope (see {@link take})
+ * @returns one disposer that unregisters everything this call registered —
+ *          the caller owns the scope (see {@link registerTool}); a failure
+ *          partway through registration rolls back here and throws instead
  */
 export function applyTools(
   ctx: ToolContext,
@@ -126,10 +129,10 @@ export function applyTools(
   identities: SessionIdentities,
   cooldown: SearchCooldown,
 ): () => void {
-  const diagnostics = createDiagnosticLogger(ctx, 'dsh-agentarts-memory');
-  const disposers: Array<() => void> = [
-    take(() =>
-      ctx.tools.register({
+  const search = createSearch(ctx, client, cooldown, 'memory search');
+  const disposers: Array<() => void> = [];
+  try {
+    registerTool(ctx, disposers, {
       name: 'huawei_memory_search',
       description:
         'Search the shared cloud long-term memory (Huawei Cloud AgentArts) by semantic similarity and return matching facts with their scores. Matches already in context are counted in already_in_context and omitted from results.',
@@ -224,6 +227,7 @@ export function applyTools(
           const timeout = hostSignal
             ? AbortSignal.any([hostSignal, AbortSignal.timeout(config.timeoutMs)])
             : AbortSignal.timeout(config.timeoutMs);
+          const backend = backendOf(client);
           const identity = await within(identities.searchIdentity(sessionId), timeout);
           if (identity === undefined) {
             throw new MemoryError(
@@ -231,127 +235,39 @@ export function applyTools(
               'No memory identity is bound to this session; refusing to search',
             );
           }
-          // One backend snapshot for the whole call: the cooldown scope and
-          // the request target both refer to this namespace.
-          const target = client.currentTarget();
-          const namespace = AgentArtsMemoryClient.namespaceOf(target);
-          const admission = cooldown.acquire(namespace, identity);
-          if (!admission.ok) {
-            // The skip keeps the category that parked the scope (429 stays
-            // rate_limited, a 5xx stays server): a paused 5xx is not reported
-            // to the model as a rate limit.
+          const hits = await search(identity, {
+            query,
+            topK: topK ?? config.recall.topK,
+            minScore: config.recall.minScore,
+            strategyType,
+            rerank: config.rerank,
+          }, timeout, backend);
+          timeout.throwIfAborted();
+          const { total, fresh } = await within(context.select(session, hits), timeout);
+          // The query and the session reads above may span an unbind or a
+          // binding change: re-confirm before returning anything. Stale-lane
+          // results must not leak into a session another actor now owns —
+          // nor into another backend or authentication generation than the
+          // ones this call started under.
+          if (!(await within(identities.confirmBinding(sessionId, identity), timeout))) {
             throw new MemoryError(
-              admission.code,
-              'memory search is paused briefly after a recent failure; continue with current context and retry later',
+              'conflict',
+              'The memory identity of this session changed during the search; refusing to return results',
             );
           }
-          // The admission's lifetime is exactly one HTTP attempt: it is
-          // reported at the first outcome and again (idempotently) in the
-          // finally, so an interrupt, a post-HTTP throw or an await that
-          // never settles can never strand the probe.
-          let reported = false;
-          const settle = (outcome: Parameters<typeof admission.report>[0]) => {
-            if (reported) return;
-            reported = true;
-            admission.report(outcome);
+          timeout.throwIfAborted();
+          assertCurrent(client, backend);
+          return {
+            total,
+            already_in_context: total - fresh.length,
+            results: fresh.map((hit) => ({
+              version: hit.version ?? '',
+              score: hit.score,
+              content: hit.content,
+              strategy_type: hit.strategyType,
+              id: hit.id,
+            })),
           };
-          try {
-            const body = buildSearchBody({
-              query,
-              topK: topK ?? config.recall.topK,
-              minScore: config.recall.minScore,
-              strategyType,
-              actorId: identity.actorId,
-              assistantId: identity.assistantId,
-              rerank: config.rerank,
-            });
-            let payload: unknown;
-            try {
-              // Same race as the recall lane: the client forwards the signal
-              // into fetch, but the credential await in front of the wire may
-              // ignore it and never settle — the race guarantees the finally
-              // below runs, so this admission can never strand the probe.
-              payload = await within(client.searchMemories(body, timeout, target), timeout);
-            } catch (error) {
-              // Cancellation is decided by the actual signal state, not the
-              // error name: a host `controller.abort(new Error(...))` (reason
-              // identity, nameless) and an operator deadline (TimeoutError
-              // name on a signal that did not abort) must not be confused
-              // with a network failure or with each other.
-              if (timeout.aborted) {
-                const failure = classifyFailure(error, 'memory search');
-                settle({ kind: 'cancelled' });
-                if (hostSignal?.aborted) {
-                  // The host cancelled the run: hand the cancellation back
-                  // exactly as DSH raised it — its pipeline identifies a
-                  // cancellation by the reason identity or the AbortError
-                  // name, neither of which a MemoryError carries.
-                  hostSignal.throwIfAborted();
-                  throw failure;
-                }
-                // The operator deadline fired: safe, fixed timeout wording.
-                throw new MemoryError('timeout', 'memory search timed out');
-              }
-              const failure = classifyFailure(error, 'memory search');
-              settle({
-                kind: 'failure',
-                code: failure.code,
-                ...(failure.retryAt !== undefined && { retryAt: failure.retryAt }),
-              });
-              diagnostics.warn(
-                `memory search failed: category=${failure.code}` +
-                  (failure.status !== undefined ? ` status=${failure.status}` : '') +
-                  (failure.backendCode !== undefined ? ` code=${failure.backendCode}` : ''),
-              );
-              throw failure;
-            }
-            // The HTTP attempt succeeded: free the probe now, before the
-            // local context/identity work, so a slow or failing post-HTTP
-            // await never keeps the scope occupied.
-            settle({ kind: 'success' });
-            if (hostSignal?.aborted) hostSignal.throwIfAborted();
-            const hits = normalizeSearchResponse(payload);
-            const { total, fresh } = await within(context.select(session, hits), timeout);
-            // The query and the session reads above may span an unbind or a
-            // binding change: re-confirm before returning anything. Stale-lane
-            // results must not leak into a session another actor now owns.
-            if (!(await within(identities.confirmBinding(sessionId, identity), timeout))) {
-              throw new MemoryError(
-                'conflict',
-                'The memory identity of this session changed during the search; refusing to return results',
-              );
-            }
-            if (hostSignal?.aborted) hostSignal.throwIfAborted();
-            // The backend the results came from must still be current: an
-            // operator hot-switch during the search must not hand the old
-            // space's data to the model under the new namespace.
-            const current = client.currentTarget();
-            if (
-              current.endpoint.origin !== target.endpoint.origin ||
-              current.space !== target.space
-            ) {
-              throw new MemoryError(
-                'conflict',
-                'The memory backend was switched during the search; refusing to return results',
-              );
-            }
-            return {
-              total,
-              already_in_context: total - fresh.length,
-              results: fresh.map((hit) => ({
-                version: hit.version ?? '',
-                score: hit.score,
-                content: hit.content,
-                strategy_type: hit.strategyType,
-                id: hit.id,
-              })),
-            };
-          } finally {
-            // Every exit reports: a synchronous throw, an interrupt between
-            // awaits, or an abort after the work resolved. `report` is
-            // idempotent, so this never double-applies an outcome.
-            settle({ kind: 'cancelled' });
-          }
         } catch (error) {
           // The host's cancellation goes back to DSH unchanged — the pipeline
           // recognizes the reason identity or the AbortError name, neither of
@@ -365,61 +281,64 @@ export function applyTools(
           throw classifyFailure(error, 'memory search');
         }
       },
-      }),
-    ),
-    take(() =>
-      ctx.tools.register({
-        name: 'huawei_memory_save',
-        description:
-          'Memory saving is unavailable. This tool returns saved: false and does not store the supplied text.',
-        parameters: {
+    });
+    registerTool(ctx, disposers, {
+      name: 'huawei_memory_save',
+      description:
+        'Memory saving is unavailable. This tool returns saved: false and does not store the supplied text.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['content'],
+        properties: {
+          content: {
+            type: 'string',
+            description: 'The fact to remember, as one or two self-contained sentences.',
+          },
+        },
+      },
+      output: {
+        schema: {
           type: 'object',
           additionalProperties: false,
-          required: ['content'],
+          required: ['saved', 'content', 'note'],
           properties: {
-            content: {
-              type: 'string',
-              description: 'The fact to remember, as one or two self-contained sentences.',
+            saved: { type: 'boolean' },
+            content: { type: 'string' },
+            note: { type: 'string' },
+          },
+        },
+        render(_args: unknown, value: unknown) {
+          const result = (value ?? {}) as { saved?: boolean; content?: string };
+          return [
+            {
+              type: 'text',
+              text: result.saved
+                ? `Saved to memory: ${result.content ?? ''}`
+                : `Memory saving is not enabled on this build: ${result.content ?? ''}`,
             },
-          },
+          ];
         },
-        output: {
-          schema: {
-            type: 'object',
-            additionalProperties: false,
-            required: ['saved', 'content', 'note'],
-            properties: {
-              saved: { type: 'boolean' },
-              content: { type: 'string' },
-              note: { type: 'string' },
-            },
-          },
-          render(_args: unknown, value: unknown) {
-            const result = (value ?? {}) as { saved?: boolean; content?: string };
-            return [
-              {
-                type: 'text',
-                text: result.saved
-                  ? `Saved to memory: ${result.content ?? ''}`
-                  : `Memory saving is not enabled on this build: ${result.content ?? ''}`,
-              },
-            ];
-          },
-        },
-        async execute(args: unknown) {
-          const raw =
-            args !== null && typeof args === 'object' ? (args as Record<string, unknown>) : {};
-          const content = String(raw.content ?? '').trim();
-          if (content === '') throw new Error('content must not be empty');
-          return {
-            saved: false,
-            content,
-            note: 'memory writing is not enabled on this build; the fact was not stored',
-          };
-        },
-      }),
-    ),
-  ];
+      },
+      async execute(args: unknown) {
+        const raw =
+          args !== null && typeof args === 'object' ? (args as Record<string, unknown>) : {};
+        const content = String(raw.content ?? '').trim();
+        if (content === '') throw new Error('content must not be empty');
+        return {
+          saved: false,
+          content,
+          note: 'memory writing is not enabled on this build; the fact was not stored',
+        };
+      },
+    });
+  } catch (error) {
+    // A registration that throws after another succeeded must not leak it:
+    // the array-literal shape used to drop the first disposer on the second
+    // registration's failure. Roll back in reverse and rethrow.
+    for (const dispose of disposers.reverse()) dispose();
+    throw error;
+  }
 
   return () => {
     for (const dispose of disposers.reverse()) dispose();

@@ -13,21 +13,14 @@ import {
 import {
   SessionIdentities,
   SessionIdentityError,
-  type MemoryIdentity,
 } from '../shared/identity.js';
 import { MemoryToolOrigin, type OriginVerdict } from '../memory/tool-origin.js';
 import { SessionStoreError } from '../shared/session-store-error.js';
-import type { PinnedConnection } from '../shared/agentarts-memory-client.js';
+import { MemoryNamespaceSwitchError, type PinnedConnection } from '../shared/agentarts-memory-client.js';
 import type { DecodedEvent, DshCodec, DshEvent } from './message-codec.js';
+import { AppendQueue, MESSAGE_LIMIT, MESSAGE_BATCH_BYTES } from './append-queue.js';
+import { pluginSource, type BuildSource } from './session-source.js';
 
-/** Messages per page / per batch, the data-plane maximum. */
-const MESSAGE_LIMIT = 100;
-/** Cap on records waiting in one session's append queue. */
-const MAX_PENDING_RECORDS = 2048;
-/** Cap on the JSON bytes waiting in one session's append queue. */
-const MAX_PENDING_BYTES = 16 * 1024 * 1024;
-/** Byte ceiling of one append batch (2 MiB minus headroom). */
-const MESSAGE_BATCH_BYTES = 2 * 1024 * 1024;
 /** `meta.harness.storage` marker of Sessions owned by this store. */
 const MESSAGE_STORAGE = 'messages/v1';
 // The idle batching window: an append that finds the line idle waits this
@@ -39,13 +32,14 @@ export { EXTRACT_EVENT_TYPES };
 
 /** Constructor options of {@link SessionJournal}. */
 export interface JournalOptions {
-  /** This instance's memory-extraction master switch. */
   /** Whether ordinary appends may drop skip_extract: fixed or live (volatile). */
   extractEnabled?: boolean | (() => boolean);
   /** The selected event-type whitelist; unset means all of {@link EXTRACT_EVENT_TYPES}. */
   extractTypes?: readonly string[] | (() => readonly string[] | undefined);
   /** Idle batching window in ms; 0 restores the microtask start. Test knob. */
   appendDebounceMs?: number;
+  /** Version and optional commit of the DSH host that creates the session. */
+  hostSource?: BuildSource;
   /**
    * The per-session platform-identity policy. Absent (direct construction)
    * keeps the codec's constant identity and verifies nothing — the
@@ -75,7 +69,7 @@ export interface MemoryStore {
     limit?: number;
     offset?: number;
     signal?: AbortSignal;
-  }): Promise<{ items: any[] }>;
+  }, connection?: PinnedConnection): Promise<{ items: any[] }>;
   deleteSession(id: string, connection?: PinnedConnection): Promise<void>;
   listMessages(
     id: string,
@@ -91,23 +85,9 @@ export interface MemoryStore {
   ): Promise<any>;
 }
 
-/**
- * Whether two captured connections describe the same backend and credential
- * selection. Append batches merge only across one connection; `undefined`
- * (a store without capture) batches with its own kind only.
- */
-function sameConnection(
-  a: PinnedConnection | undefined,
-  b: PinnedConnection | undefined,
-): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return (
-    a.target.endpoint.origin === b.target.endpoint.origin &&
-    a.target.space === b.target.space &&
-    a.authentication.length === b.authentication.length &&
-    a.authentication.every((value, index) => value === b.authentication[index])
-  );
+/** The cache key of one session's shared origin look-back read. */
+function connectionKey(id: string, connection: PinnedConnection): string {
+  return JSON.stringify([id, connection.target.endpoint.origin, connection.target.space, connection.authentication]);
 }
 
 /** The cloud Session head: the Session payload plus journal bookkeeping. */
@@ -133,6 +113,11 @@ export interface CreateOptions {
    * points). Absent captures a fresh snapshot before this method's first await.
    */
   connection?: PinnedConnection;
+  /**
+   * DSH 0.4 fork contract: awaited before the fork parent's stored log is read,
+   * so an open parent writer in this process stores its accepted events first.
+   */
+  waitForParent?: (parentId: string) => Promise<void>;
 }
 
 /** The seed of a new session: inherited history, fork prefix and metadata. */
@@ -144,16 +129,14 @@ export interface CreateSeed {
   parent_session_id?: string;
   parent_end_seq?: number;
   meta?: Record<string, unknown>;
-}
-
-/** Options of {@link SessionJournal.iterEvents}. */
-export interface IterEventsOptions {
-  type?: string;
-  start_seq?: number;
-  end_seq?: number;
-  limit?: number;
-  signal?: AbortSignal;
-  snapshot?: SessionHead;
+  /**
+   * Validate the complete assembled child log (parent prefix + seed records)
+   * before any child row is stored. Only the continuation input needs this:
+   * its events arrive as a suffix, so their contiguity and envelope can be
+   * checked only once the prefix is known. Receives the assembled journal
+   * records; each record's `payload` is the flat DSH session event.
+   */
+  validateLog?: (events: DshEvent[]) => void;
 }
 
 /** The receipt of one append: the accepted rows in order. */
@@ -188,6 +171,7 @@ export class SessionJournal {
   #codec: DshCodec;
   #extractEnabled: boolean | (() => boolean);
   #extractTypes: () => readonly string[];
+  #hostSource: BuildSource;
   #recoveryTail: Promise<void> = Promise.resolve();
   storageNamespace: string;
   /** The idle batching window of this instance's append queues. */
@@ -218,11 +202,13 @@ export class SessionJournal {
       appendDebounceMs = APPEND_DEBOUNCE_MS,
       identity,
       toolOrigin,
+      hostSource = { version: null },
     }: JournalOptions = {},
   ) {
     this.storageNamespace = store.storageNamespace;
     this.#store = store;
     this.#codec = codec;
+    this.#hostSource = { ...hostSource };
     // A live reader keeps the volatile `extract.enabled` setting effective
     // per row without a plugin restart; a fixed boolean stays as-is.
     this.#extractEnabled =
@@ -278,7 +264,7 @@ export class SessionJournal {
     format: string,
     header: Record<string, unknown>,
     seed: CreateSeed = {},
-    { signal, identity: given, connection: givenConnection }: CreateOptions = {},
+    { signal, identity: given, connection: givenConnection, waitForParent }: CreateOptions = {},
   ): Promise<AppendQueue> {
     signal?.throwIfAborted();
     // Pin before the first await — the parent head, the history pages, the
@@ -300,12 +286,26 @@ export class SessionJournal {
     }
     let records: DshEvent[] = seed.records ?? [];
     if (seed.parent_session_id !== undefined) {
+      // DSH 0.4 fork contract: this process's open parent writer stores its
+      // accepted events before the parent's stored log is read.
+      if (waitForParent) await waitForParent(seed.parent_session_id);
+      signal?.throwIfAborted();
       let source: SessionHead;
       try {
         source = await this.head(seed.parent_session_id, signal, { connection });
       } catch (error) {
+        // A missing parent is a not-found pointing at the parent; only a
+        // parent that exists with fewer than `endSeq` stored events refuses
+        // the fork prefix.
         if ((error as SessionStoreError)?.kind !== 'not_found') throw error;
-        throw missingForkPrefix();
+        const parentMissing = new SessionStoreError(
+          'not_found',
+          `Parent session "${seed.parent_session_id}" is not stored`,
+          { code: 'AgentArts.01020005' },
+        );
+        (parentMissing as SessionStoreError & { forkParent?: string }).forkParent =
+          seed.parent_session_id;
+        throw parentMissing;
       }
       if (seed.parent_end_seq! > source.next_seq) throw missingForkPrefix();
       if (harnessMetadata(source).format !== format) {
@@ -321,10 +321,16 @@ export class SessionJournal {
         source,
         connection,
       );
+      // No duplicate copy: the parent prefix and the child's own rows are one
+      // concatenated seed written once through the append queue.
       records = [...prefix.map(eventInput), ...records];
+      // Continuation input: the complete log exists only now, so its
+      // validation also runs only now, before any child byte is stored.
+      seed.validateLog?.(records);
     }
     const harness = this.storageMetadata({
       format,
+      source: { plugin: { ...pluginSource }, host: { ...this.#hostSource } },
       header,
       inherited_event_count: seed.inherited_event_count ?? 0,
       initial_event_count: Math.max(records.length, seed.initial_event_count ?? 0),
@@ -410,26 +416,23 @@ export class SessionJournal {
   }
 
   async open(id: string, signal?: AbortSignal): Promise<AppendQueue> {
+    const connection = this.captureConnection();
     const identity = await this.#resolveWriterIdentity(id);
-    const session = await this.head(id, signal, { identity });
+    const session = await this.head(id, signal, { identity, connection });
     harnessMetadata(session);
-    return new AppendQueue(this, id, session, identity);
-  }
-
-  async forkRuntimeSession(id: string, target: string = randomUUID()): Promise<AppendQueue> {
-    const { session, identity } = await this.#fork(id, target);
-    return new AppendQueue(this, target, session, identity);
+    return new AppendQueue(this, id, session, identity, connection);
   }
 
   async *listSessions({
     pageSize = MESSAGE_LIMIT,
     signal,
-  }: { pageSize?: number; signal?: AbortSignal } = {}): AsyncGenerator<SessionHead> {
+    connection = this.captureConnection(),
+  }: { pageSize?: number; signal?: AbortSignal; connection?: PinnedConnection } = {}): AsyncGenerator<SessionHead> {
     if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > MESSAGE_LIMIT) {
       throw new RangeError('Invalid session directory page size');
     }
     for (let offset = 0; ; offset += pageSize) {
-      const { items } = await this.#store.listSessions({ limit: pageSize, offset, signal });
+      const { items } = await this.#store.listSessions({ limit: pageSize, offset, signal }, connection);
       for (const session of items) {
         const harness = (session as SessionHead)?.meta?.harness as
           { storage?: string; format?: string } | undefined;
@@ -445,9 +448,14 @@ export class SessionJournal {
     return this.#store.deleteSession(id, connection);
   }
 
-  /** The store's live-connection snapshot, for callers pinning an operation. */
-  captureConnection(): PinnedConnection | undefined {
-    return this.#store.captureConnection?.();
+  /** Rebind only authentication. An existing handle always keeps its original target. */
+  captureConnection(bound?: PinnedConnection): PinnedConnection | undefined {
+    const current = this.#store.captureConnection?.();
+    if (bound && (bound.target.space !== current?.target.space ||
+        bound.target.endpoint.origin !== current.target.endpoint.origin)) {
+      throw new MemoryNamespaceSwitchError();
+    }
+    return current;
   }
 
   storageMetadata(harness: { format: string; [key: string]: unknown }): Record<string, unknown> {
@@ -581,23 +589,33 @@ export class SessionJournal {
 
   // Share one committed-tail read across concurrent live events and bulk
   // appends. Never populate the live index from a snapshot: a newer call
-  // could have reused the same id while the read was in flight.
+  // could have reused the same id while the read was in flight. The read is
+  // pinned per connection: two entries accepted under different connections
+  // never share a scan, because the same session ID on another backend is a
+  // different history. Rows without the writer's actor/assistant never match,
+  // so a foreign backend's history cannot decide this writer's verdicts.
   #originReads = new Map<string, Promise<Map<string, PendingToolCall>>>();
 
   async #readPendingCalls(
     id: string,
     origin: MemoryToolOrigin,
+    identity?: SessionIdentity,
+    connection?: PinnedConnection,
   ): Promise<Map<string, PendingToolCall>> {
     const pending = new Map<string, PendingToolCall>();
     const signal = AbortSignal.timeout(5000);
-    const { total } = await this.listMessages(id, 0, 1, signal, true);
+    const { total } = await this.listMessages(id, 0, 1, signal, true, connection);
     const start = Math.max(0, total - SessionJournal.ORIGIN_LOOKUP_ROWS);
     for (let offset = start; offset < total; offset += MESSAGE_LIMIT) {
       const count = Math.min(MESSAGE_LIMIT, total - offset);
-      const page = await this.listMessages(id, offset, count, signal, true);
+      const page = await this.listMessages(id, offset, count, signal, true, connection);
       // A gap or undecodable result could hide a completed call. Discard
       // the whole scan rather than assigning an older call to a new result.
-      const { events } = this.readReceipt({ count, messages: page.items }, offset, count);
+      // In provider mode a foreign row is a foreign history even when it
+      // decodes: the scan answers this writer's verdicts only.
+      const { events } = identity
+        ? this.readReceipt({ count, messages: page.items }, offset, count, undefined, identity)
+        : this.readReceipt({ count, messages: page.items }, offset, count);
       for (const event of events) {
         if (event.type !== 'tool/call' && event.type !== 'tool/result') continue;
         const data = event.payload.data as Record<string, unknown>;
@@ -624,13 +642,20 @@ export class SessionJournal {
   async lookupToolCalls(
     id: string,
     requests: ReadonlyArray<{ callId: string; turn?: unknown; step?: unknown }>,
+    connection?: PinnedConnection,
+    identity?: SessionIdentity,
   ): Promise<OriginVerdict[]> {
     const origin = this.toolOrigin;
     if (!origin || !requests.length) return [];
-    let read = this.#originReads.get(id);
+    // Same key the append queue batches on: session + connection. A failed
+    // read leaves nothing cached, so the retry answers conservatively.
+    const key = connection ? connectionKey(id, connection) : id;
+    let read = this.#originReads.get(key);
     if (!read) {
-      read = this.#readPendingCalls(id, origin).finally(() => this.#originReads.delete(id));
-      this.#originReads.set(id, read);
+      read = this.#readPendingCalls(id, origin, identity, connection).finally(() =>
+        this.#originReads.delete(key),
+      );
+      this.#originReads.set(key, read);
     }
     const pending = await read;
     return requests.map(({ callId, turn, step }) => {
@@ -671,12 +696,12 @@ export class SessionJournal {
   async head(
     id: string,
     signal?: AbortSignal,
-    options?: { identity?: SessionIdentity; connection?: PinnedConnection },
+    options?: { identity?: SessionIdentity; connection?: PinnedConnection; verifyAccess?: boolean },
   ): Promise<SessionHead>;
   async head(
     id: string,
     signal: AbortSignal | undefined,
-    options: { allowMissing: true; connection?: PinnedConnection },
+    options: { allowMissing: true; connection?: PinnedConnection; listed?: SessionHead },
   ): Promise<SessionHead | undefined>;
   async head(
     id: string,
@@ -684,12 +709,16 @@ export class SessionJournal {
     {
       allowMissing = false,
       identity,
-      connection,
-    }: { allowMissing?: boolean; identity?: SessionIdentity; connection?: PinnedConnection } = {},
+      connection = this.captureConnection(),
+      listed,
+      verifyAccess = false,
+    }: { verifyAccess?: boolean; listed?: SessionHead; allowMissing?: boolean; identity?: SessionIdentity; connection?: PinnedConnection } = {},
   ): Promise<SessionHead | undefined> {
-    let session: any;
+    const complete = listed?.meta?.harness?.header &&
+      (this.identities?.mode !== 'provider' || (listed.actor_id && listed.assistant_id));
+    let session: SessionHead;
     try {
-      session = await this.#store.getSession(id, signal, connection);
+      session = complete ? listed! : await this.#store.getSession(id, signal, connection);
     } catch (error) {
       // Only the Session lookup can confirm that the session is absent.
       if (
@@ -703,102 +732,64 @@ export class SessionJournal {
     }
     signal?.throwIfAborted();
     if (session?.id !== id) throw new Error('AgentArts returned a different session ID');
-    if ((session.meta as SessionHead['meta'])?.harness?.storage !== MESSAGE_STORAGE) {
+    if (session.meta?.harness?.storage !== MESSAGE_STORAGE) {
       throw new Error('Session is not an AgentArts runtime message Session');
     }
-    if ((session.meta as SessionHead['meta'])!.harness!.format !== this.#codec.format) {
+    if (session.meta.harness.format !== this.#codec.format) {
       throw new Error('Unsupported AgentArts runtime format');
     }
-    // Even the count probe fetches the first message. Check ownership first.
-    if (this.identities?.mode === 'provider') {
+    // Credential rotation requires a positive owner match even in static mode.
+    if (this.identities && (verifyAccess || this.identities.mode === 'provider')) {
       const bound = identity ?? (await this.identities.resolveWriter(id));
-      this.identities.assertOwnership(session, bound, id);
+      this.identities.assertOwnership(session, bound, id, true);
     }
-    const { total } = await this.listMessages(id, 0, 1, signal, false, connection);
+    const { total, items } = await this.listMessages(id, 0, 1, signal, verifyAccess, connection);
+    if (items.length !== Math.min(1, total) || (total && items[0]?.seq !== 1))
+      throw new Error('Invalid AgentArts message count probe');
+    if (verifyAccess && total && identity) {
+      this.identities?.assertOwnership(items[0], identity, id, true);
+      this.#codec.decodeMessage(items[0]);
+    }
     return { ...session, next_seq: total, revision: String(total) };
   }
 
-  async *iterEvents(
-    id: string,
-    options: IterEventsOptions = {},
-    connection?: PinnedConnection,
-  ): AsyncGenerator<DecodedJournalEvent> {
-    const {
-      type,
-      start_seq: start = 0,
-      end_seq,
-      limit = MESSAGE_LIMIT,
-      signal,
-      snapshot,
-    } = options;
-    const session = snapshot ?? (await this.head(id, signal, { connection }));
-    if (session.id !== id) throw new Error('Session snapshot belongs to a different session');
-    harnessMetadata(session);
-    const end = end_seq ?? session.next_seq;
-    if (
-      !Number.isSafeInteger(start) ||
-      !Number.isSafeInteger(end) ||
-      start < 0 ||
-      end > session.next_seq ||
-      !Number.isSafeInteger(limit) ||
-      limit <= 0
-    ) {
-      throw new Error('Invalid AgentArts message read range');
-    }
-    let offset = start;
-    while (offset < end) {
-      const size = Math.min(MESSAGE_LIMIT, limit, end - offset);
-      const page = await this.listMessages(id, offset, size, signal, false, connection);
-      if (page.total < end || !page.items.length || page.items.length > size) {
-        throw new Error('Missing AgentArts message page');
-      }
-      for (const row of page.items) {
-        if (
-          this.identities?.mode === 'provider' &&
-          (row.actor_id !== undefined || row.assistant_id !== undefined)
-        ) {
-          this.identities.assertOwnership(
-            row,
-            {
-              actorId: session.actor_id ?? session.actorId,
-              assistantId: session.assistant_id ?? session.assistantId,
-            },
-            id,
-          );
-        }
-        const event = this.readReceipt({ count: 1, messages: [row] }, offset++, 1).events[0]!;
-        if (type === undefined || event.type === type) yield event;
-      }
-    }
-  }
-
+  /** Fetch only covering pages, validating ownership and the physical position of every row. */
   async records(
     id: string,
     offset = 0,
     length?: number,
     signal?: AbortSignal,
     snapshot?: SessionHead,
-    connection?: PinnedConnection,
+    connection = this.captureConnection(),
   ): Promise<DecodedJournalEvent[]> {
-    if (length === 0 || (snapshot && offset >= snapshot.next_seq)) return [];
-    const end =
-      snapshot === undefined
-        ? undefined
-        : Math.min(snapshot.next_seq, length === undefined ? snapshot.next_seq : offset + length);
+    signal?.throwIfAborted();
+    if (!Number.isSafeInteger(offset) || offset < 0 ||
+        (length !== undefined && (!Number.isSafeInteger(length) || length < 0)))
+      throw new RangeError('Invalid AgentArts message read range');
+    if (length === 0) return [];
+    const session = snapshot ?? await this.head(id, signal, { connection });
+    if (session.id !== id) throw new Error('Session snapshot belongs to a different session');
+    harnessMetadata(session);
+    const end = length === undefined ? session.next_seq : Math.min(session.next_seq, offset + length);
+    const owner = {
+      actorId: session.actor_id ?? session.actorId,
+      assistantId: session.assistant_id ?? session.assistantId,
+    };
     const rows: DecodedJournalEvent[] = [];
-    for await (const event of this.iterEvents(
-      id,
-      {
-        start_seq: offset,
-        end_seq: end,
-        limit: Math.min(1000, length ?? 1000),
-        signal,
-        snapshot,
-      },
-      connection,
-    )) {
-      rows.push(event);
-      if (length !== undefined && rows.length === length) break;
+    while (offset < end) {
+      const limit = Math.min(MESSAGE_LIMIT, end - offset);
+      const { items, total } = await this.listMessages(id, offset, limit, signal, false, connection);
+      if (total < end || !items.length || items.length > limit)
+        throw new Error('Missing AgentArts message page');
+      if (this.identities?.mode === 'provider') {
+        for (const row of items) {
+          if (row.actor_id !== undefined || row.assistant_id !== undefined)
+            this.identities.assertOwnership(row, owner, id);
+        }
+      }
+      const receipt = { count: items.length, messages: items };
+      rows.push(...this.readReceipt(receipt, offset, items.length).events);
+      offset += items.length;
     }
     return rows;
   }
@@ -904,573 +895,27 @@ export class SessionJournal {
     }
   }
 
-  async forkSession(
-    id: string,
-    { id: target, meta }: { id?: string; meta?: Record<string, unknown> } = {},
-  ): Promise<SessionHead> {
-    if (!target) throw new Error('AgentArts fork requires a distinct target ID');
-    return (await this.#fork(id, target, meta)).session;
-  }
-
-  /**
-   * Copy one stored Session under a new id. Provider mode resolves the
-   * destination's own binding — an unbound SDK-generated target inherits the
-   * source's — and refuses unless the source is owned by that same actor, so
-   * a fork never crosses platform users.
-   */
-  async #fork(
-    id: string,
-    target: string,
-    meta?: Record<string, unknown>,
-  ): Promise<{ session: SessionHead; identity?: SessionIdentity }> {
+  /** The fork reads and copies the source under a single connection and owner. */
+  async forkRuntimeSession(id: string, target: string = randomUUID()): Promise<AppendQueue> {
     if (!target || id === target) throw new Error('AgentArts fork requires a distinct target ID');
-    // Pin before the first parent read: the source head, the history pages,
-    // the child create and the final verification must all observe one
-    // backend. Capturing after the reads would let a switch mid-pagination
-    // write the parent's history (read from A) into a child on B.
     const connection = this.#store.captureConnection?.();
     const source = await this.head(id, undefined, { connection });
     const format = harnessMetadata(source);
     const identity = await this.#resolveWriterIdentity(target, id);
     if (identity) this.identities?.assertOwnership(source, identity, id);
     const records = await this.records(id, 0, undefined, undefined, source, connection);
-    const header =
-      (meta?.harness as { header?: Record<string, unknown> } | undefined)?.header ??
-      ({ ...format.header, id: target } as Record<string, unknown>);
-    const writer = await this.create(
+    return this.create(
       target,
       format.format,
-      header,
+      { ...format.header, id: target },
       {
-        meta: meta ?? (source.meta as Record<string, unknown> | undefined),
+        meta: source.meta,
         inherited_event_count: format.inherited_event_count,
         records: records.map(eventInput),
       },
       { identity, connection },
     );
-    await writer.close();
-    return { session: await this.head(target, undefined, { identity, connection }), identity };
   }
-}
-
-// One serial write line per Session. A single request is in flight at most;
-// each batch is cut from whatever is queued when a send starts, so events that
-// arrive in one tick or while a request is pending coalesce, and a large array
-// is split at the 100-record and 2 MiB request limits.
-class AppendQueue {
-  #journal: SessionJournal;
-  #entries: QueueEntry[] = [];
-  #pendingRecords = 0;
-  #pendingBytes = 0;
-  #overflow?: SessionStoreError;
-  #unit?: BatchUnit;
-  #driving = false;
-  #scheduled = false;
-  #timer?: ReturnType<typeof setTimeout>;
-  #paused?: SessionStoreError & { retryAt?: number };
-  #waiters: Array<{ target: number; resolve: () => void; reject: (error: unknown) => void }> = [];
-  #ordinal = 0;
-  #confirmed = 0;
-  #line: number;
-  #failed = false;
-
-  id: string;
-  session: SessionHead;
-  /**
-   * The fixed platform identity of this writer, resolved once at create/open
-   * and stamped on every row this queue sends. Undefined keeps the codec's
-   * own (static or identity-free) stamping.
-   */
-  identity?: SessionIdentity;
-  /**
-   * The connection the Session was created under, captured before the first
-   * request of the creation and carried out to the handle: a deferred seed
-   * and its failure cleanup belong to that backend, not to whatever
-   * connection is live when the handle is constructed. Opened (not created)
-   * writers leave this undefined and pin per operation.
-   */
-  connection?: PinnedConnection;
-  failure?: unknown;
-  closed = false;
-  closing?: Promise<void>;
-  next: number;
-
-  constructor(
-    journal: SessionJournal,
-    id: string,
-    session: SessionHead,
-    identity?: SessionIdentity,
-    connection?: PinnedConnection,
-  ) {
-    this.#journal = journal;
-    this.id = id;
-    this.session = session;
-    this.identity = identity;
-    this.connection = connection;
-    this.next = session.next_seq;
-    this.#line = session.next_seq;
-    // Register the fixed identity for the search paths; close() releases it.
-    if (identity?.actorId) journal.identities?.bindWriter(id, identity as MemoryIdentity);
-  }
-
-  append(
-    records: DshEvent[],
-    expected?: number,
-    batchId: string = randomUUID(),
-    signal?: AbortSignal,
-    allowExtraction = true,
-    originVerdicts?: readonly OriginVerdict[],
-  ): Promise<{ events: DecodedJournalEvent[] }> {
-    if (this.closed) throw new Error('Append queue closed');
-    if (this.#failed || this.#overflow) return Promise.reject(this.failure ?? this.#overflow);
-    // Snapshot the connection with the event itself — before any batching
-    // window, credential await or retry, and BEFORE reserving queue capacity —
-    // so the records can only ever be delivered to the backend that was live
-    // when the caller accepted them, and a failed capture (an invalid live
-    // endpoint) leaves the pending-record and pending-byte budgets untouched:
-    // the same handle must stay usable after the address is corrected.
-    const connection = this.#journal.captureConnection();
-    if (records.length + this.#pendingRecords > MAX_PENDING_RECORDS) return this.#refuseOverflow();
-    const json = JSON.stringify(records);
-    const bytes = Buffer.byteLength(json);
-    if (bytes + this.#pendingBytes > MAX_PENDING_BYTES) return this.#refuseOverflow();
-    const captured = JSON.parse(json) as DshEvent[];
-    this.#pendingRecords += captured.length;
-    this.#pendingBytes += bytes;
-    return this.#enqueue({
-      records: captured,
-      allowExtraction,
-      originVerdicts,
-      start: expected ?? this.#line,
-      batchId,
-      signal,
-      total: captured.length,
-      bytes,
-      connection,
-    });
-  }
-
-  #refuseOverflow(): Promise<{ events: DecodedJournalEvent[] }> {
-    // Keep draining the accepted prefix. Reject all later writes so the
-    // refused position cannot silently become a hole in the log.
-    this.#overflow = new SessionStoreError(
-      'queue_full',
-      `Session ${this.id} append queue limit exceeded (${MAX_PENDING_RECORDS} records or ${MAX_PENDING_BYTES} bytes)`,
-      { code: 'SESSION_APPEND_QUEUE_FULL' },
-    );
-    return Promise.reject(this.#overflow);
-  }
-
-  // One queue entry for a batch-split write: enqueuing the batches one at a time
-  // would let flush() wait for a tail that does not contain the later batches yet,
-  // so a partially written seed could be reported as durable. The entry inherits
-  // the creation's pinned connection, keeping the whole initialization on one
-  // backend including its failure cleanup.
-  appendAll(
-    batches: DshEvent[][],
-    start: number,
-    signal?: AbortSignal,
-    connection: PinnedConnection | undefined = this.#journal.captureConnection(),
-  ): Promise<{ events: DecodedJournalEvent[] }> {
-    const captured = JSON.parse(JSON.stringify(batches)) as DshEvent[][];
-    return this.#enqueue({
-      records: undefined,
-      batches: captured,
-      start,
-      batchId: undefined,
-      signal,
-      seed: true,
-      total: captured.reduce((sum, batch) => sum + batch.length, 0),
-      connection,
-    });
-  }
-
-  #enqueue(spec: QueueSpec): Promise<{ events: DecodedJournalEvent[] }> {
-    if (this.closed) throw new Error('Append queue closed');
-    if (this.#failed) return Promise.reject(this.failure);
-    const entry = {
-      ...spec,
-      taken: 0,
-      confirmed: 0,
-      started: false,
-      receipt: undefined,
-      ordinal: ++this.#ordinal,
-    } as QueueEntry;
-    entry.promise = new Promise((resolve, reject) => {
-      entry.resolve = resolve;
-      entry.reject = reject;
-    });
-    this.#line = Math.max(this.#line, entry.start + entry.total);
-    this.#entries.push(entry);
-    // Reserve queue capacity and capture the event synchronously. A pending
-    // provider lookup must be covered by read/flush/close and the same limits
-    // as an ordinary append, even if the session is disposed in this tick.
-    const identities = this.#journal.identities;
-    if (
-      identities?.mode === 'provider' &&
-      entry.allowExtraction &&
-      entry.records?.some((record) => this.#journal.extractFor(record.payload.type))
-    ) {
-      entry.identityCheck = identities.allowExtraction(this.id, this.identity).then((allowed) => {
-        entry.allowExtraction = allowed;
-        entry.identityCheck = undefined;
-      });
-    }
-    // Unresolved tool-result origins (RFC 0004) resolve inside the queue: the
-    // verdicts latch on the entry before any batch is cut, so batch splits,
-    // receipts and retries all share one answer, and flush/read/close wait
-    // for it like any other pending write. One shared bounded lookup covers
-    // every unknown callId of this batch; failures keep the conservative
-    // 'unknown' (persist, skip extraction).
-    if (spec.originVerdicts) {
-      entry.verdicts = [...spec.originVerdicts];
-      const indexes: number[] = [];
-      const requests: Array<{ callId: string; turn?: unknown; step?: unknown }> = [];
-      for (const [index, verdict] of entry.verdicts.entries()) {
-        if (verdict !== 'unknown') continue;
-        const data = entry.records?.[index]?.payload?.data as
-          { message?: { toolCallId?: unknown }; turn?: unknown; step?: unknown } | undefined;
-        const callId = data?.message?.toolCallId;
-        if (typeof callId === 'string' && callId !== '') {
-          indexes.push(index);
-          requests.push({ callId, turn: data?.turn, step: data?.step });
-        }
-      }
-      if (requests.length) {
-        entry.originCheck = this.#journal
-          .lookupToolCalls(this.id, requests)
-          .then((answers) => {
-            for (const [i, index] of indexes.entries()) {
-              entry.verdicts![index] = answers[i] ?? 'unknown';
-            }
-          })
-          .catch(() => {})
-          .finally(() => {
-            entry.originCheck = undefined;
-          });
-      }
-    }
-    // A paused line holds the append in order behind its unconfirmed batch and
-    // sends nothing until an explicit flush, read or close drives it again.
-    if (!this.#paused) this.#schedule();
-    return entry.promise;
-  }
-
-  // An explicit flush, read or close starts the line within one microtask and
-  // cancels a pending window. An ordinary append that finds the line idle arms
-  // the batching window instead (a window of 0 keeps the microtask start):
-  // everything arriving before the window expires joins one request, so a
-  // trickle of events cannot become one request per event. Callers arriving
-  // while a window or start is already armed share it.
-  #schedule(immediate = false): void {
-    if (this.#driving || this.#failed) return;
-    if (this.#timer !== undefined) {
-      if (!immediate) return;
-      clearTimeout(this.#timer);
-      this.#timer = undefined;
-    }
-    if (immediate || this.#journal.appendDebounceMs <= 0) {
-      if (this.#scheduled) return;
-      this.#scheduled = true;
-      queueMicrotask(() => {
-        this.#scheduled = false;
-        this.#drive();
-      });
-      return;
-    }
-    this.#timer = setTimeout(() => {
-      this.#timer = undefined;
-      this.#drive();
-    }, this.#journal.appendDebounceMs);
-  }
-
-  #drive(): void {
-    if (this.#failed || this.#driving || (this.#unit === undefined && !this.#entries.length))
-      return;
-    this.#paused = undefined;
-    this.#driving = true;
-    void this.#pump();
-  }
-
-  async #pump(): Promise<void> {
-    try {
-      for (;;) {
-        if (this.#failed) return;
-        const unit = this.#unit ?? this.#cut();
-        if (!unit) {
-          const head = this.#entries[0];
-          const check = head?.identityCheck ?? head?.originCheck;
-          if (!check) return;
-          await check;
-          continue;
-        }
-        this.#unit = unit;
-        let receipt: { events: DecodedJournalEvent[] };
-        try {
-          receipt = await this.#journal.appendMessages(
-            this.id,
-            unit.records,
-            unit.start,
-            unit.key,
-            unit.encoded,
-            this.identity,
-            unit.connection,
-          );
-        } catch (error) {
-          if (this.#failed) return;
-          // A seed is one durable operation: unlike an ordinary append it is
-          // never left pending for a later flush.
-          if (unit.seed || (error as SessionStoreError)?.kind !== 'unavailable') this.fail(error);
-          else this.#pause(error as SessionStoreError);
-          return;
-        }
-        this.#unit = undefined;
-        this.#confirm(unit, receipt);
-      }
-    } catch (error) {
-      this.fail(error);
-    } finally {
-      // Reset in the same turn the line is found empty: a caller that appends
-      // from a continuation must not see a drain that is no longer running.
-      this.#driving = false;
-    }
-  }
-
-  // Cut the next batch from the head of the line. Records join one batch only
-  // when their positions are contiguous, so an append that claims another
-  // position is still submitted there on its own. An entry whose origin or
-  // identity check is still pending blocks the line here — positions must not
-  // overtake it — until the check latches its per-row verdicts.
-  #cut(): BatchUnit | undefined {
-    let head = this.#entries[0];
-    while (head && !head.seed && !head.started && head.signal?.aborted) {
-      this.#entries.shift();
-      head.reject(head.signal.reason);
-      this.#complete(head);
-      head = this.#entries[0];
-      if (!head) this.#line = this.next;
-    }
-    if (!head || head.identityCheck || head.originCheck) return undefined;
-    const start = head.start + head.taken;
-    const connection = head.connection;
-    if (head.seed) {
-      if (!head.started) {
-        head.signal?.throwIfAborted();
-        head.started = true;
-      }
-      const records = head.batches!.shift()!;
-      head.taken += records.length;
-      if (!head.batches!.length) this.#entries.shift();
-      return {
-        records,
-        start,
-        key: randomUUID(),
-        members: [{ entry: head, count: records.length }],
-        seed: true,
-        connection,
-      };
-    }
-    const key = head.batchId ?? randomUUID();
-    let bytes = this.#journal.batchFrame(start, key);
-    const members: Array<{ entry: QueueEntry; count: number }> = [];
-    const records: DshEvent[] = [];
-    const encoded: MessageRow[] = [];
-    // Ordinary appends may drop skip_extract per this instance's toggle and
-    // extract.types whitelist, and per row only with a settled 'foreign'
-    // origin verdict (memory-tool and unknown-origin rows stay skipped); seed
-    // batches take the seed branch above and always stay skipped.
-    // Keep all promises reachable until the entire batch has been encoded.
-    // Records accepted under another connection never join this batch: one
-    // POST must stay deliverable to a single backend.
-    for (const entry of this.#entries) {
-      if (
-        entry.seed ||
-        entry.identityCheck ||
-        entry.originCheck ||
-        !sameConnection(entry.connection, connection) ||
-        entry.start + entry.taken !== start + records.length
-      )
-        break;
-      if (!entry.started && entry.signal?.aborted) break;
-      let count = 0;
-      while (entry.taken + count < entry.total && records.length < MESSAGE_LIMIT) {
-        const at = entry.taken + count;
-        const record = entry.records![at]!;
-        const verdict = entry.verdicts?.[at];
-        const { message, bytes: size } = this.#journal.encodeRecord(
-          record,
-          start + records.length,
-          entry.allowExtraction &&
-            this.#journal.extractFor(record.payload?.type) &&
-            (verdict === undefined || verdict === 'foreign'),
-          this.identity,
-        );
-        if (bytes + size > MESSAGE_BATCH_BYTES) break;
-        bytes += size;
-        encoded.push(message);
-        records.push(record);
-        count++;
-      }
-      if (count) members.push({ entry, count });
-      if (entry.taken + count < entry.total || records.length === MESSAGE_LIMIT) break;
-    }
-    if (!records.length) throw new Error('Runtime record exceeds the message batch byte limit');
-    head.batchId = undefined;
-    for (const { entry, count } of members) {
-      entry.started = true;
-      entry.taken += count;
-      if (entry.taken === entry.total) this.#entries.shift();
-    }
-    return { records, start, key, members, encoded, connection };
-  }
-
-  #complete(entry: QueueEntry): void {
-    // Split appends hold their original snapshot until the final batch.
-    if (!entry.seed) {
-      this.#pendingRecords -= entry.total;
-      this.#pendingBytes -= entry.bytes ?? 0;
-    }
-    this.#confirmed = entry.ordinal;
-    this.#waiters = this.#waiters.filter((waiter) => {
-      if (waiter.target > this.#confirmed) return true;
-      waiter.resolve();
-      return false;
-    });
-  }
-
-  #confirm(unit: BatchUnit, receipt: { events: DecodedJournalEvent[] }): void {
-    this.next = Math.max(this.next, receipt.events.at(-1)!.seq + 1);
-    for (const { entry, count } of unit.members) {
-      entry.confirmed += count;
-      entry.receipt = receipt;
-      if (entry.confirmed === entry.total) {
-        entry.resolve(entry.receipt);
-        this.#complete(entry);
-      }
-    }
-  }
-
-  // Retire the line for good: nothing is sent past the failed position and
-  // every later append, flush and close reports the failure.
-  fail(error: unknown): void {
-    if (this.#timer !== undefined) {
-      clearTimeout(this.#timer);
-      this.#timer = undefined;
-    }
-    if (!this.#failed) {
-      this.#failed = true;
-      this.failure = error;
-    }
-    this.#rejectAll(this.failure);
-    this.#entries = [];
-    this.#unit = undefined;
-  }
-
-  // An exhausted unavailable result leaves the batch unconfirmed with its
-  // position, key and content. The appends it carries and the flushes waiting
-  // on it learn of the failure at once. The appends queued behind them, before
-  // or after the pause, stay pending in order: the automatic path stays paused
-  // until an explicit flush, read or close.
-  #pause(error: SessionStoreError): void {
-    this.#paused = error;
-    for (const { entry } of this.#unit!.members) entry.reject(error);
-    for (const waiter of this.#waiters.splice(0)) waiter.reject(error);
-  }
-
-  #rejectAll(error: unknown): void {
-    for (const { entry } of this.#unit?.members ?? []) entry.reject(error);
-    for (const entry of this.#entries) entry.reject(error);
-    for (const waiter of this.#waiters.splice(0)) waiter.reject(error);
-  }
-
-  /** Resolves once every event queued at the call is confirmed. */
-  flush(): Promise<void> {
-    if (this.#failed) return Promise.reject(this.failure);
-    if (this.#paused?.retryAt !== undefined && this.#paused.retryAt > Date.now()) {
-      return Promise.reject(this.#paused);
-    }
-    const overflow = this.#overflow;
-    if (this.#ordinal <= this.#confirmed)
-      return overflow ? Promise.reject(overflow) : Promise.resolve();
-    return new Promise((resolve, reject) => {
-      this.#waiters.push({
-        target: this.#ordinal,
-        resolve: overflow ? () => reject(overflow) : resolve,
-        reject,
-      });
-      this.#schedule(true);
-    });
-  }
-
-  async close(): Promise<void> {
-    if (this.closing) return this.closing;
-    this.closed = true;
-    // Nothing drives a closed line again, so a failed close is the final
-    // answer for the appends still waiting behind the unconfirmed batch.
-    this.closing = this.flush()
-      .catch((error) => {
-        this.fail(error);
-        throw error;
-      })
-      .finally(() => {
-        if (this.identity?.actorId) {
-          this.#journal.identities?.unbindWriter(this.id, this.identity as MemoryIdentity);
-        }
-        // RFC 0004: the session's call-association table dies with its writer.
-        this.#journal.toolOrigin?.releaseSession(this.id);
-      });
-    return this.closing;
-  }
-}
-
-/** One queued write as `#enqueue` captured it. */
-interface QueueSpec {
-  allowExtraction?: boolean;
-  /** Enqueue-time origin verdicts (RFC 0004), one per record. */
-  originVerdicts?: readonly OriginVerdict[];
-  records?: DshEvent[];
-  batches?: DshEvent[][];
-  start: number;
-  batchId?: string;
-  signal?: AbortSignal;
-  seed?: boolean;
-  total: number;
-  bytes?: number;
-  /**
-   * The connection live when the event was accepted. Every batch carrying
-   * these records is pinned to it, so a settings switch between acceptance
-   * and the batching window refuses the write instead of delivering it to
-   * the new backend. `undefined` only merges with other unpinned entries.
-   */
-  connection?: PinnedConnection;
-}
-
-interface QueueEntry extends QueueSpec {
-  /** Latched per-record verdicts; `unknown` rows never drop skip_extract. */
-  verdicts?: OriginVerdict[];
-  /** In-flight shared origin lookup; the line waits for it at `#cut`. */
-  originCheck?: Promise<void>;
-  identityCheck?: Promise<void>;
-  taken: number;
-  confirmed: number;
-  started: boolean;
-  receipt?: { events: DecodedJournalEvent[] };
-  ordinal: number;
-  promise: Promise<{ events: DecodedJournalEvent[] }>;
-  resolve: (value: { events: DecodedJournalEvent[] }) => void;
-  reject: (error: unknown) => void;
-}
-
-/** One in-flight batch cut from the head of the line. */
-interface BatchUnit {
-  records: DshEvent[];
-  start: number;
-  key: string;
-  members: Array<{ entry: QueueEntry; count: number }>;
-  seed?: boolean;
-  encoded?: MessageRow[];
-  /** The connection every member was accepted under; pins the POST. */
-  connection?: PinnedConnection;
 }
 
 /** A Session whose seed has not landed durably yet. */

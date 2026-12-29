@@ -16,6 +16,7 @@ import {
   MemoryToolOrigin,
   type OriginVerdict,
 } from '../../../../packages/dsh-agentarts-memory/src/memory/tool-origin.js';
+import type { PinnedConnection } from '../../../../packages/dsh-agentarts-memory/src/shared/agentarts-memory-client.js';
 import { SessionIdentities } from '../../../../packages/dsh-agentarts-memory/src/shared/identity.js';
 
 // RFC 0004: the plugin's own memory tools persist their calls and results
@@ -181,12 +182,8 @@ const originJournal = (store: MemoryStore, names?: readonly string[]) =>
   });
 
 const flags = (line: StoreLine): boolean[] => line.rows.map((row) => row.skip_extract as boolean);
-const copies = (line: StoreLine): number[] =>
-  line.rows.map((row) => {
-    const meta = JSON.parse(String(row.meta)).harness as { extract?: string };
-    return meta.extract !== undefined ? 1 : 0;
-  });
-
+// Let pending microtasks (the identity check, the look-back start) run.
+const turn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 test('memory-tool calls and results skip extraction; ordinary tools keep it (RFC 0004)', async (t) => {
   const store = memoryStore({ header });
   const ctx = await mount(t, store, originJournal(store));
@@ -209,9 +206,14 @@ test('memory-tool calls and results skip extraction; ordinary tools keep it (RFC
 
   // user, search call, search result, tests call, tests result, save call, save result
   assert.deepEqual(flags(store.line(id)), [false, true, true, false, false, true, true]);
-  // Only foreign tool rows carry a marked extraction copy; dialogue rows own
-  // their native text, memory-tool rows carry none at all.
-  assert.deepEqual(copies(store.line(id)), [0, 0, 0, 1, 1, 0, 0]);
+  assert.deepEqual(
+    store.line(id).rows.slice(1).map((row) => (row.parts as Array<{ type: string }>).map((part) => part.type)),
+    [
+      ['tool_call', 'data'], ['tool_result', 'data'],
+      ['tool_call', 'data'], ['tool_result', 'data'],
+      ['tool_call', 'data'], ['tool_result', 'data'],
+    ],
+  );
 
   // Mixed flags survived as one merged batch per contiguous run, replay intact.
   const { events } = await handle.read();
@@ -263,7 +265,6 @@ test('an unverifiable origin keeps the row but skips extraction', async (t) => {
   ctx.emit('session/event', { id }, toolResult(0, 'call-ghost', 'unknown origin'));
   await handle.flush();
   assert.deepEqual(flags(store.line(id)), [true]);
-  assert.deepEqual(copies(store.line(id)), [0]);
 });
 
 test('with the tools unregistered no tool row is treated as a memory tool', async (t) => {
@@ -374,10 +375,7 @@ test('a reused callId stays skipped live, without a restart (S9 live parity)', a
   ctx.emit('session/event', { id }, toolResult(2, 'call-9', 'plain output', undefined, [1, 1]));
   await handle.flush();
   // Row kept, extraction skipped — the same answer the restart path gives.
-  // The foreign shell call keeps its own extractable copy; the ambiguous
-  // result row carries none.
   assert.deepEqual(flags(store.line(id)), [true, false, true]);
-  assert.deepEqual(copies(store.line(id)), [0, 1, 0]);
 });
 
 test('a single live result with a mismatched step skips extraction (S9 live parity)', async (t) => {
@@ -388,13 +386,11 @@ test('a single live result with a mismatched step skips extraction (S9 live pari
   ctx.emit('session/event', { id }, toolResult(1, 'call-8', 'plain output', undefined, [1, 1]));
   await handle.flush();
   assert.deepEqual(flags(store.line(id)), [false, true]);
-  assert.deepEqual(copies(store.line(id)), [1, 0]);
   // A matching step still extracts — no over-blocking.
   ctx.emit('session/event', { id }, toolCall(2, 'shell', 'call-7', 'pwd', [1, 3]));
   ctx.emit('session/event', { id }, toolResult(3, 'call-7', '/tmp', undefined, [1, 3]));
   await handle.flush();
   assert.deepEqual(flags(store.line(id)).slice(2), [false, false]);
-  assert.deepEqual(copies(store.line(id)).slice(2), [1, 1]);
 });
 
 test('closing the writer releases the session association table', () => {
@@ -594,15 +590,21 @@ test('the identity snapshot latches at event reception, not at flush time (S2)',
   });
   const ctx = await mount(t, store, journal);
   const handle = await ctx.sessionPersistence.create(header);
-  // The origin lookup of the ghost result blocks the line until released.
+  // The provider check must pass before the look-back: wait until the
+  // committed-range read has actually been entered, so the ordering below
+  // observes a binding that is revoked only after the lookup started.
   let releaseRead!: () => void;
-  store.line(id).readHooks.push(
-    () =>
-      new Promise<void>((resolve) => {
-        releaseRead = resolve;
-      }),
-  );
+  const readEntered = new Promise<void>((resolve) => {
+    store.line(id).readHooks.push(
+      () =>
+        new Promise<void>((resolveRead) => {
+          resolve();
+          releaseRead = resolveRead;
+        }),
+    );
+  });
   ctx.emit('session/event', { id }, toolResult(0, 'call-ghost', 'unknown origin'));
+  await readEntered;
   // A dialogue row arrives while the binding is revoked: its extraction
   // verdict is snapshotted at reception and must not flip back when the
   // binding returns before the flush.
@@ -612,6 +614,39 @@ test('the identity snapshot latches at event reception, not at flush time (S2)',
   releaseRead();
   await handle.flush();
   assert.deepEqual(flags(store.line(id)), [true, true]);
+  await handle.close();
+});
+
+test('a revoked provider binding starts no look-back read (S2)', async (t) => {
+  const store = memoryStore({ header });
+  let bound: { actorId: string } | undefined = { actorId: 'P' };
+  const identities = new SessionIdentities({
+    mode: 'provider',
+    actorId: 'unused',
+    assistantId: 'dsh',
+    provider: { resolve: async () => bound },
+  });
+  const journal = new SessionJournal(store, createDshCodec(), {
+    extractEnabled: true,
+    appendDebounceMs: 0,
+    toolOrigin: new MemoryToolOrigin(['huawei_memory_search']),
+    identity: identities,
+  });
+  // The writer is created under a matching binding; the binding then points
+  // elsewhere before the unknown result arrives.
+  const ctx = await mount(t, store, journal);
+  const handle = await ctx.sessionPersistence.create(header);
+  const before = store.line(id).reads;
+  bound = { actorId: 'other' };
+  ctx.emit('session/event', { id }, toolResult(0, 'call-ghost', 'unknown origin'));
+  await turn();
+  await handle.flush();
+  assert.equal(
+    store.line(id).reads,
+    before,
+    'a binding the check refused never consults the committed tail',
+  );
+  assert.deepEqual(flags(store.line(id)), [true], 'the row is kept but not extractable');
   await handle.close();
 });
 
@@ -650,4 +685,71 @@ test('a marked result consumes its in-memory association', () => {
     origin.classify(id, { type: 'tool/result', payload: toolResult(2, 'c1') }),
     'unknown',
   );
+});
+
+// ------------------------------------------------ connection-pinned lookup
+
+const connection = (origin: string): PinnedConnection => ({
+  target: { endpoint: new URL(origin), space: 'space' },
+  authentication: ['ak'],
+});
+
+function pinnedStore() {
+  const store = memoryStore();
+  let live: PinnedConnection;
+  const reads: (PinnedConnection | undefined)[] = [];
+  return {
+    ...store,
+    reads,
+    captureConnection: () => live,
+    switchTo: (conn: PinnedConnection) => { live = conn; },
+    listMessages(...args: Parameters<MemoryStore['listMessages']>) {
+      if (args[1].recovery) reads.push(args[2]);
+      return store.listMessages(...args);
+    },
+  };
+}
+
+test('the look-back pins its committed-tail reads to the connection the events arrived on', async (t) => {
+  const store = pinnedStore();
+  const A = connection('https://a.example');
+  const B = connection('https://b.example');
+  store.switchTo(A);
+  const journal = originJournal(store);
+  const ctx = await mount(t, store, journal);
+  const handle = await ctx.sessionPersistence.create(header);
+  // An unknown result accepted under A; the live connection moves to B before
+  // the flush drives the lookup: the committed tail must still be read from A.
+  ctx.emit('session/event', { id }, toolResult(0, 'call-ghost', 'unknown origin'));
+  store.switchTo(B);
+  await handle.flush();
+  assert.deepEqual(store.reads, [A], 'the shared look-back read stayed pinned to A');
+  await handle.close();
+});
+
+test('appends under different credentials share no look-back read', async (t) => {
+  const store = pinnedStore();
+  const A = connection('https://a.example');
+  // Same target, different credential selection: a distinct pinned connection
+  // the queue's namespace guard still lets through.
+  const B = { ...A, authentication: ['sk'] };
+  store.switchTo(A);
+  const journal = originJournal(store);
+  const ctx = await mount(t, store, journal);
+  const handle = await ctx.sessionPersistence.create(header);
+  // One unknown result under A's credential selection and one under B's: the
+  // queue's namespace guard lets both through (same origin and space), but
+  // they are distinct pinned connections — two look-back reads, never one
+  // shared across the switch.
+  ctx.emit('session/event', { id }, toolResult(0, 'call-a', 'unknown under A'));
+  store.switchTo(B);
+  ctx.emit('session/event', { id }, toolResult(1, 'call-b', 'unknown under B'));
+  await handle.flush();
+  assert.deepEqual(
+    store.reads,
+    [A, B],
+    'each connection got its own committed-tail read, in append order',
+  );
+  assert.deepEqual(flags(store.line(id)), [true, true], 'both unknown rows stay skipped');
+  await handle.close();
 });

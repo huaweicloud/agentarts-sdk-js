@@ -6,6 +6,7 @@ import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
 import { Config, apply } from '../../../../packages/dsh-agentarts-memory/src/index.js';
 import { CredentialProvider } from '../../../../packages/dsh-agentarts-memory/src/shared/credential-provider.js';
 import type { SessionJournal } from '../../../../packages/dsh-agentarts-memory/src/persistence/journal.js';
+import { pluginSource } from '../../../../packages/dsh-agentarts-memory/src/persistence/session-source.js';
 
 function metadata(expiresAt: number, token = 'fixture-token') {
   return {
@@ -187,6 +188,7 @@ test('plugin defaults to Bearer and signs IAM requests with the metadata token',
     meta: {
       harness: {
         format: 'dsh/v1',
+        source: { plugin: pluginSource, host: { version: null } },
         header,
         inherited_event_count: 0,
         initial_event_count: 0,

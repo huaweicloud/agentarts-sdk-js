@@ -108,53 +108,19 @@ export interface SessionIdentitiesOptions {
   provider?: MemoryIdentityProvider;
 }
 
-/**
- * Constructor argument of {@link SessionIdentities}: either the fixed
- * settings above, or a `live` reader consulted on every operation so edits to
- * the volatile settings fields (identity.mode, actorId, assistantId) reach
- * subsequent resolutions without a plugin restart.
- */
-export type SessionIdentitiesArgument =
-  SessionIdentitiesOptions | { live: () => SessionIdentitiesOptions };
-
-/**
- * One plugin instance's platform-identity policy.
- *
- * Static mode answers every question with the configured actor/assistant
- * pair. Provider mode trusts the host's {@link MemoryIdentityProvider}
- * binding per DSH session id: writers
- * resolve once and keep a fixed identity for their lifetime, and operations
- * that cannot confirm an identity are refused instead of falling back.
- *
- * The open writer identity constrains subsequent provider answers, including
- * before a search can use its cache. With a `live` reader, a settings change
- * governs every subsequent resolution (a writer opened before the change
- * keeps raising a conflict, which is the safe outcome).
- */
+/** Fixed host policy with a per-session provider binding checked on each operation. */
 export class SessionIdentities {
-  #fixed?: SessionIdentitiesOptions;
-  #live?: () => SessionIdentitiesOptions;
+  readonly #settings: SessionIdentitiesOptions;
   #writers = new Map<string, MemoryIdentity>();
   // Only a newly created, explicitly unbound child may inherit. Remember its
   // source for the lifetime of that writer, never across unrelated reopens.
   #inherited = new WeakMap<MemoryIdentity, string>();
 
-  constructor(argument: SessionIdentitiesArgument) {
-    if ('live' in argument && typeof argument.live === 'function') {
-      this.#live = argument.live;
-    } else {
-      const { mode, actorId, assistantId, provider } = argument as SessionIdentitiesOptions;
-      if (actorId.trim() === '') throw new Error('A static memory identity requires an actorId');
-      if (mode === 'provider' && provider === undefined) {
-        throw new Error('Provider identity mode requires a memoryIdentity service');
-      }
-      this.#fixed = { mode, actorId, assistantId, provider };
-    }
-  }
-
-  /** The settings in force for this operation (fixed snapshot or live read). */
-  get #settings(): SessionIdentitiesOptions {
-    return this.#fixed ?? this.#live!();
+  constructor(settings: SessionIdentitiesOptions) {
+    if (!settings.actorId.trim()) throw new Error('A static memory identity requires an actorId');
+    if (settings.mode === 'provider' && !settings.provider)
+      throw new Error('Provider identity mode requires a memoryIdentity service');
+    this.#settings = { ...settings };
   }
 
   get mode(): IdentityMode {
@@ -164,7 +130,6 @@ export class SessionIdentities {
   /** The static identity under the settings in force right now. */
   get #staticIdentity(): MemoryIdentity {
     const { actorId, assistantId } = this.#settings;
-    if (actorId.trim() === '') throw new Error('A static memory identity requires an actorId');
     return assistantId.trim() !== '' ? { actorId, assistantId } : { actorId };
   }
 
@@ -193,7 +158,7 @@ export class SessionIdentities {
    * search paths run again after their awaits (the HTTP query, the session
    * reads) before returning anything to the caller. A binding revoked or
    * changed while a search was in flight must not leak its results into the
-   * session anymore. The static identity can also change through settings.
+   * session anymore.
    */
   async confirmBinding(sessionId: string | undefined, identity: MemoryIdentity): Promise<boolean> {
     const current = await this.searchIdentity(sessionId);
@@ -268,8 +233,9 @@ export class SessionIdentities {
     },
     identity: SessionIdentity,
     id: string,
+    requireOwner = this.mode === 'provider',
   ): void {
-    if (this.#settings.mode === 'static') return;
+    if (!requireOwner) return;
     const actor = session.actor_id ?? session.actorId;
     const assistant = session.assistant_id ?? session.assistantId;
     if (typeof actor !== 'string' || !actor.trim()) {

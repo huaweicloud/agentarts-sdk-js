@@ -10,6 +10,17 @@
 - 写入回执与范围回查逐行严格比较请求中的 `skip_extract` 布尔值；读取逐行校验 `seq` 连续性，要求 `skip_extract` 为布尔值，解码后再校验事件身份（见「解码与校验」）。
 - 云端 Session id 为 DSH session id 原样，会话持久化与记忆提取共用这一个流。不同编码不能混写同一个 Session。`huawei_memory_save` 为占位工具，不创建 Session，也不写入消息。
 
+## Session 来源
+
+新建 Session 时，`meta.harness.source` 记录创建该 Session 的构建信息。普通创建、seed 和 fork 使用同一规则，fork 的来源反映创建子会话的进程。恢复已有 Session 时只读其来源。
+
+| 字段 | 来源 |
+| --- | --- |
+| `source.plugin.version` | 当前插件随包分发的 `package.json` |
+| `source.plugin.commit` | 插件 manifest 的 `gitHead`（如果提供），取前 7 位小写十六进制字符 |
+| `source.host.version` | DSH 启动器的 `profileContext.runtimeVersion`；旧版从 host 安装锚点解析 `dsh-app-boot` manifest，或使用锚点处的 DSH CLI manifest。嵌入式宿主没有可用版本时为 `null` |
+| `source.host.commit` | 与运行版本一致的 host manifest 中的 `gitHead`（如果提供），取前 7 位小写十六进制字符 |
+
 ## Message 行结构
 
 | 字段 | 取值 | 说明 |
@@ -29,7 +40,7 @@
 | `type` | 事件 `type` | 解码时与 `payload.type` 校验一致 |
 | `encoding` | `projected` / `raw` | 本行使用的编码 |
 | `visibility` | `dialogue` / `runtime` | 是否对话可见 |
-| `extract` | `tool-call` / `tool-result`（可选） | 行首提取文本段的种类，见「skip_extract 判定」 |
+| `extract` | `tool-call` / `tool-result`（仅旧数据） | 旧版提取文本段标记，见「旧版行的读取兼容」；新写入不产生 |
 
 ## 角色映射
 
@@ -78,7 +89,7 @@ tool-call 块映射：`{ id, name, arguments }` → `{ type: 'tool_call', tool_c
 
 ### raw（原始编码）
 
-不满足投影条件的事件（含 `turn/start` 等非消息事件、带 `reasoning` 块的消息、超限或含非法字符的内容、非法 tool-call 标识等）把完整 `payload` JSON 分片成数据段；开启抽取且选中的工具行在此之上于行首附带提取文本段（首个数据段位置为 1，见「skip_extract 判定」）：
+不满足投影条件的事件（含 `turn/start` 等非消息事件、带 `reasoning` 块的消息、超限或含非法字符的内容、非法 tool-call 标识等）把完整 `payload` JSON 分片成数据段，新写入的 raw 行 `skip_extract` 保持 `true`（旧版带 `extract` 标记的 raw 行可为 `false`，见「旧版行的读取兼容」）：
 
 ```json
 { "parts": [ { "type": "data", "data": { "kind": "custom", "content": "{…完整 payload JSON…}" } } ] }
@@ -107,28 +118,11 @@ raw 行数据段超过 10 片（payload JSON 超过约 100 万字符）时，编
 
 ## skip_extract 判定
 
-行级 `skip_extract` 由插件实例的抽取开关（`extract.enabled`，默认开启）、事件类型白名单（`extract.types`，默认 user/message 和 assistant/message，显式 `[]` 全部跳过）与单行条件共同决定，完整设计见 [EXTRACTION.md](EXTRACTION.md)：
+行级 `skip_extract` 由插件实例的抽取开关（`extract.enabled`，默认开启）、事件类型白名单（`extract.types`，默认 user/message 和 assistant/message，显式 `[]` 全部跳过）与单行条件共同决定，资格表与完整设计见 [EXTRACTION.md](EXTRACTION.md)「单行判定」：
 
-| 条件 | skip_extract |
-| --- | --- |
-| 开关关闭、类型未选中，或写入 fork、seed 复制的历史 | `true` |
-| 开启且类型选中，user/message / assistant/message 行为 projected、`visibility` 为 `dialogue` 且原生投影段全部为 `text` | `false` |
-| 开启且类型选中，独立的 `tool/call` / `tool/result` 行附带合格的提取文本段 | `false`（`role=tool`、`visibility=runtime` 不变，不要求 `surfaceOp`） |
-| 事件属于插件注册的记忆工具（调用或结果，含来源不明），或该行写入时身份检查未通过 | `true` |
-| 其他所有行 | `true` |
+新写入的 `false` 行供记忆库提取标准 `text`、`tool_call` 和 `tool_result` 投影。工具参数与结果在原生 part 中按映射保存，由平台提取。所有新写 raw 行均跳过，包括无法无损投影的多块工具结果。assistant/message 混合行（含工具调用块）保持 `true`，独立工具事件是同一调用的权威来源。判定只在写入时进行，读取不依据当前配置重算；切换配置不会撤销已提交的提取。带旧版 `meta.harness.extract` 标记的行（无论 raw 还是 projected、无论标志真假）不适用上述原生资格，读取时按「旧版行的读取兼容」的冻结规则校验。
 
-`false` 行允许记忆库做语义提取，提取端应仅消费 text 投影段。user/assistant 行含推理、多模态或回退 raw 的保持 `true`；assistant/message 混合行（含工具调用块）保持 `true`，独立工具事件是同一调用的权威来源，避免重复提取。判定只在写入时进行：读取不依据当前配置重算，同一会话可以同时包含 `true` 和 `false`；切换或关闭配置不影响读取，也不会撤销已提交的 `false`。
-
-### 提取文本段
-
-选中的工具行在 parts 首位附加一个 `text` 段，确定性格式为：
-
-- `tool/call`：`[dsh:tool-call id=<callId> name=<name>]` 换行 `<arguments>`；`arguments` 非字符串时按 JSON 序列化，缺失显示 `?`；
-- `tool/result`：`[dsh:tool-result id=<toolCallId>]` 换行 `<正文>`；正文为消息中全部 text 块按换行连接（含错误结果），没有可用文本块时为 `(no textual content)`。
-
-段内不含整个事件、内部 data、推理或二进制内容。文本先删除 NUL、把孤立代理对替换为 U+FFFD，再按码点截断：截断的段在末尾追加 `…[dsh:truncated]` 后缀，整段（含后缀）不超过 8000 个码点；只截断提取副本，持久化内容不受影响。读取按同一函数从解码后的事件重算并要求与存储段完全一致（含截断副本）；标记未知、段型不符、内容不一致的行不能作为 `false` 行恢复。带提取段的 raw 行首个数据段位置为 1，带提取段的 projected 行首个数据段位置大于 1。提取段放不下（parts 上限 10）时丢弃该段，行保持 `true`。
-
-写入回执与范围回查逐行严格比较原请求的布尔值，标志不符不能确认成功。读取时每行 `skip_extract` 必须为布尔值；`false` 行的实际投影与解码事件须满足上述抽取条件，否则拒绝恢复。
+写入回执与范围回查逐行严格核对原请求的布尔值。读取时每行 `skip_extract` 必须为布尔值；新写 `false` 行按「skip_extract 判定」的原生资格校验投影和解码事件，带旧版标记的行按「旧版行的读取兼容」校验，不受标志真假影响。
 
 ## 解码与校验
 
@@ -136,15 +130,26 @@ raw 行数据段超过 10 片（payload JSON 超过约 100 万字符）时，编
 
 1. 行身份：`meta.harness.codec === 'dsh/v1'`、`seq - 1` 为非负安全整数、`id === 'hmsg-' + (seq - 1)`、`parts` 是数组；
    - 行缺少 `dsh/v1` 元数据时按「外部行」处理：报 `Invalid runtime message identity` 并提示同一云端 Session 还有其他写入方，不再误报为 `skip_extract` 丢失；
-2. 编码一致性：projected 行首个数据段位置必须大于 0（带提取段时大于 1）；raw 行首个数据段位置必须为 0（带提取段时为 1）；提取段必须是 `parts[0]` 的 text 段且 `meta.harness.extract` 与其种类一致；
+2. 编码一致性：projected 行首个数据段位置必须大于 0（旧版带提取段时大于 1）；raw 行首个数据段位置必须为 0（旧版带提取段时为 1）；
 3. 数据段形状：每段 `type === 'data'`、`data.kind === 'custom'`、`data.content` 为字符串，拼接后 JSON 可解析；
 4. 行角色及投影 layout 必须匹配事件类型。事件身份：`payload.type === meta.harness.type` 且 `payload.seq === seq - 1`；
-5. 投影还原：按 layout 把投影段写回 payload；段数与 `content` 块数不符、段类型不符时抛错，行首提取段不参与还原；
-6. 提取标志：`skip_extract` 必须为布尔值；`false` 行的实际投影与解码事件须满足「skip_extract 判定」的抽取条件，无论标志为真或假，带提取文本段的行都须按同一函数重算并逐字一致，否则抛错并中止恢复。
+5. 投影还原：按 layout 把投影段写回 payload；段数与 `content` 块数不符、段类型不符时抛错（旧版行首提取段不参与还原）；
+6. 提取标志：`skip_extract` 必须为布尔值。无旧版标记的 `false` 行按「skip_extract 判定」的原生资格校验投影和解码事件；带旧版 `extract` 标记的行无论标志真假都改按「旧版行的读取兼容」重算提取段校验。不符均抛错并中止恢复。
 
 解码产物：`{ id: 'dsh:<seq>', seq, type, timestamp: ISO(payload.time), payload }`。
+
+## 旧版行的读取兼容
+
+`dsh/v1` 未发布期间，早期写入的工具行（`meta.harness.extract` 为 `tool-call` / `tool-result`）在 parts 首位携带一段确定性提取文本，格式已冻结（raw 布局与 projected 布局均存在，`skip_extract` 可为 `false`）：
+
+- `tool/call`：`[dsh:tool-call id=<callId> name=<name>]` 换行 `<arguments>`；`arguments` 非字符串时按 JSON 序列化，缺失显示 `?`；
+- `tool/result`：`[dsh:tool-result id=<toolCallId>]` 换行 `<正文>`；正文为消息中全部 text 块按换行连接（含错误结果），没有可用文本块时为 `(no textual content)`。
+
+段内不含整个事件、内部 data、推理或二进制内容。文本先删除 NUL、把孤立代理对替换为 U+FFFD，再按码点截断：截断的段在末尾追加 `…[dsh:truncated]` 后缀，整段（含后缀）不超过 8000 个码点；只截断提取副本，持久化内容不受影响。
+
+读取按同一冻结函数从解码后的事件重算并要求与存储段逐字一致（含截断副本）；标记未知、段型不符、内容不一致的行不能恢复，无论 `skip_extract` 真假。带提取段的 raw 行首个数据段位置为 1，带提取段的 projected 行首个数据段位置大于 1，投影段从第二段起还原。旧版标记行（含 `skip_extract=false` 的 raw 行）与新写原生投影行可在同一 Session 混存；新写入一律使用原生 `tool_call` / `tool_result` 投影，不产生该标记。旧格式样本见 `tests/unit/dsh/persistence/legacy-codec-samples.json`（由 6bae905 的编码器生成）。
 
 ## 演进约定
 
 - 修改映射规则时同步修改本文与 `tests/unit/dsh/persistence/message-codec.test.ts`。
-- 不兼容变更递增格式标识（`dsh/v2` …）：Session `meta.harness.format` 与行 `meta.harness.codec` 同步更换。插件遇到无法识别的格式时按 `Unsupported AgentArts runtime format` 拒绝。
+- 当前 `dsh/v1` 是未发布的首版格式，最终工具行使用原生投影，读取兼容「旧版行的读取兼容」描述的提取文本段布局。正式发布后的不兼容变更递增格式标识（`dsh/v2` …）：Session `meta.harness.format` 与行 `meta.harness.codec` 同步更换。插件遇到无法识别的格式时按 `Unsupported AgentArts runtime format` 拒绝。

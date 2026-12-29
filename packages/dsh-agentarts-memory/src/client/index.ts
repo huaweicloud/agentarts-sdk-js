@@ -3,15 +3,19 @@ import { resolveConfig, type RawMemoryConfig } from '../memory/memory-config.js'
 import { DIALOGUE_EXTRACT_TYPES, EXTRACT_EVENT_TYPES } from '../shared/message-parts.js';
 import {
   CHECK_PATH,
-  CHECK_TIMEOUT_MS,
+  CLIENT_TIMEOUT_MS,
   CHECK_FIELDS,
   CHECK_ERRORS,
   DESKTOP_STORAGE_FIELD,
+  SETTING_POLICIES,
   STATUS_PATH,
+  needsValidation,
   type CheckError,
   type DesktopStorageStatus,
 } from '../shared/connection-check.js';
 import { en, zh, type CopyKey, type Translate } from './locales.js';
+import { createSessionRefreshLoop } from './session-directory.js';
+import css from './AgentArtsSettings.module.css';
 
 /** The plugin's module name, as the bundle patch declares it. */
 const PACKAGE_NAME = '@huaweicloud/dsh-agentarts-memory';
@@ -83,7 +87,6 @@ export const FIELDS: readonly FieldSpec[] = [
   },
 ];
 
-const CONNECTION_FIELDS = new Set(FIELDS.map(field => field.key));
 type DraftValue = string | boolean | readonly string[];
 
 export type SettingsPathOp =
@@ -103,7 +106,26 @@ function recallChoice(value: Record<string, unknown> | undefined): RecallChoice 
   return recall.mode === 'tool' ? 'tool' : 'toolsOnly';
 }
 
-/** One mutation for the controls the user changed. */
+/**
+ * Whether a draft value changes the effective stored configuration. A save
+ * must not write values that are already in effect: an unchanged field would
+ * re-run its policy (for storage, restart) for nothing, and a policy-only
+ * save on an env-configured profile must not pin the storage field.
+ */
+function unchangedValue(key: string, next: unknown, stored: Record<string, unknown> | undefined): boolean {
+  const saved = storedAt(stored, key);
+  // The shared form never carries the secret: any non-empty key draft is new.
+  if (key === 'apiKey') return false;
+  if (key === 'extract.enabled') return (saved ?? true) === next;
+  if (key === 'extract.types')
+    return JSON.stringify(Array.isArray(saved) ? saved : DIALOGUE_EXTRACT_TYPES) === JSON.stringify(next);
+  const spec = FIELDS.find((field) => field.key === key);
+  if (spec?.options) return (saved ?? Object.keys(spec.options)[0]) === next;
+  if (Array.isArray(next) || Array.isArray(saved)) return JSON.stringify(saved) === JSON.stringify(next);
+  return (saved ?? '') === (next ?? '');
+}
+
+/** One mutation per control the user actually changed. */
 export function buildOps(
   draft: Record<string, DraftValue>,
   stored?: Record<string, unknown>,
@@ -112,8 +134,18 @@ export function buildOps(
   const set = (key: string, value: unknown): void => {
     ops.push({ op: 'set', path: key.split('.'), value });
   };
+  // Hidden controls never submit: a field the final authType or identity mode
+  // hides stays as the user left it (a draft or a staged removal is only
+  // submitted once its control is visible again).
+  const authType = String(draft.authType ?? storedAt(stored, 'authType') ?? 'API_KEY');
+  const identityMode = String(draft['identity.mode'] ?? storedAt(stored, 'identity.mode') ?? 'static');
+  const hidden = (key: string): boolean =>
+    (authType === 'IAM' && (key === 'apiKey' || key === 'apiKeyEnv')) ||
+    (identityMode === 'provider' && key === 'actorId');
   for (const key of [...FIELDS.map((field) => field.key), 'extract.enabled', 'extract.types']) {
     if (!Object.hasOwn(draft, key)) continue;
+    if (hidden(key)) continue;
+    if (unchangedValue(key, draft[key], stored)) continue;
     // DSH marks even an empty secret string as set. Remove the field on clear.
     if (key === 'apiKey' && !String(draft[key]).trim()) ops.push({ op: 'unset', path: [key] });
     else set(key, draft[key]);
@@ -198,17 +230,36 @@ interface ConfigForm {
 
 // Use the same relative URL and optional shell transport as DSH's built-in
 // upload routes. Only the Host can resolve a redacted key or IAM credentials.
-async function checkConnection(draft: Record<string, DraftValue>): Promise<CheckError | undefined> {
+// The client budget leaves the host its own server-side window (plus cleanup
+// time) instead of racing it to the wire.
+export interface CheckFailure {
+  readonly error: CheckError;
+  /** Probe id of a failed cleanup; only ever a host-verified `dsh-check-UUID`. */
+  readonly probeId?: string;
+}
+
+const PROBE_ID = /^dsh-check-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** The changed check fields of the ops a validated save is about to write. */
+function checkPayload(ops: readonly SettingsPathOp[]): Record<string, string> {
+  const changes: Record<string, string> = {};
+  for (const op of ops) {
+    const key = op.path.join('.');
+    if (!CHECK_FIELDS.includes(key as (typeof CHECK_FIELDS)[number])) continue;
+    // An unset apiKey crosses the wire as an explicit clear (empty string).
+    changes[key] = op.op === 'unset' ? '' : String(op.value ?? '');
+  }
+  return changes;
+}
+
+async function checkConnection(changes: Record<string, string>): Promise<CheckFailure | undefined> {
   const page = globalThis as typeof globalThis & {
     document: { baseURI: string };
     __DSH_TRANSPORT__?: { fetch?: typeof fetch };
   };
-  const changes = Object.fromEntries(
-    CHECK_FIELDS.filter((key) => Object.hasOwn(draft, key)).map((key) => [key, draft[key]]),
-  );
   const send =
     page.__DSH_TRANSPORT__?.fetch ?? ((url: string, init: RequestInit) => fetch(url, init));
-  const signal = AbortSignal.timeout(CHECK_TIMEOUT_MS);
+  const signal = AbortSignal.timeout(CLIENT_TIMEOUT_MS);
   try {
     const response = await send(new URL(CHECK_PATH.slice(1), page.document.baseURI).href, {
       method: 'POST',
@@ -219,12 +270,26 @@ async function checkConnection(draft: Record<string, DraftValue>): Promise<Check
       signal,
     });
     if (!response.ok) throw new Error('Connection check unavailable');
-    const result = (await response.json()) as { ok?: boolean; error?: CheckError };
-    if (signal.aborted) return 'checkTimeout';
+    const result = (await response.json()) as {
+      ok?: boolean;
+      error?: CheckError;
+      sessionId?: unknown;
+    };
+    if (signal.aborted) return { error: 'checkTimeout' };
     if (result.ok === true) return undefined;
-    return result.error && CHECK_ERRORS.includes(result.error) ? result.error : 'checkFailed';
+    const error =
+      result.error !== undefined && CHECK_ERRORS.includes(result.error) ? result.error : 'checkFailed';
+    // Never echo an arbitrary server string: the id is shown only when it
+    // already matches the sanitized probe format the host issues.
+    const probeId =
+      error === 'cleanupFailed' &&
+      typeof result.sessionId === 'string' &&
+      PROBE_ID.test(result.sessionId)
+        ? result.sessionId
+        : undefined;
+    return { error, probeId };
   } catch (error) {
-    if (signal.aborted) return 'checkTimeout';
+    if (signal.aborted) return { error: 'checkTimeout' };
     throw error;
   }
 }
@@ -245,9 +310,20 @@ type SettingsProps = FormProps & { view: 'summary' | 'page'; t: Translate };
 
 function MemoryRowConfig(props: SettingsProps): unknown {
   const react = require('react') as ReactSurface;
-  const { Button, Switch } = require('@deepseek-ai/dsh-client-ui-primitives/client') as {
+  const {
+    Button,
+    Switch,
+    IconChevronDownOutlineRegular,
+    IconEyeOutlineRegular,
+    IconEyeOffOutlineRegular,
+    IconWarningOutlineRegular,
+  } = require('@deepseek-ai/dsh-client-ui-primitives/client') as {
     Button: unknown;
     Switch: unknown;
+    IconChevronDownOutlineRegular: unknown;
+    IconEyeOutlineRegular: unknown;
+    IconEyeOffOutlineRegular: unknown;
+    IconWarningOutlineRegular: unknown;
   };
   const { t } = props;
   const h = react.createElement;
@@ -256,8 +332,9 @@ function MemoryRowConfig(props: SettingsProps): unknown {
   const [showKey, setShowKey] = react.useState(false);
   const [saving, setSaving] = react.useState(false);
   const [feedback, setFeedback] = react.useState<
-    'saved' | 'savedLocally' | 'restartSaved' | 'refused' | 'failed' | CheckError | undefined
+    'saved' | 'refused' | 'failed' | undefined
   >(undefined);
+  const [failure, setFailure] = react.useState<CheckFailure | undefined>(undefined);
   const state = react.useSyncExternalStore(props.subscribe, props.getSnapshot);
   const value = state.value;
 
@@ -267,11 +344,11 @@ function MemoryRowConfig(props: SettingsProps): unknown {
   if (state.status !== 'ready') {
     return h(
       'div',
-      { 'data-agentarts-memory-settings': '' },
+      { className: css.settings, 'data-agentarts-memory-settings': '' },
       stylesheet,
       h(
         'p',
-        { className: 'memory-hint', role: 'status' },
+        { className: css.hint, role: 'status' },
         t(state.status === 'loading' ? 'loading' : 'unavailable'),
       ),
     );
@@ -283,6 +360,7 @@ function MemoryRowConfig(props: SettingsProps): unknown {
     if (key === 'authType' || (key === 'apiKey' && !next)) setShowKey(false);
     setDraft((previous) => ({ ...previous, [key]: next }));
     setFeedback(undefined);
+    setFailure(undefined);
   };
   const iam = current('authType') === 'IAM';
   const provider = current('identity.mode') === 'provider';
@@ -290,35 +368,47 @@ function MemoryRowConfig(props: SettingsProps): unknown {
   const keyStagedForRemoval = keyStored && draft.apiKey === '';
 
   const desktop = storedAt(value, 'desktopStorageStatus') as DesktopStorageStatus | undefined;
-  const nextStorage = current(DESKTOP_STORAGE_FIELD) === 'local' ? 'local' : 'agentarts';
+  const nextStorage = desktop && current(DESKTOP_STORAGE_FIELD) === 'local' ? 'local' : 'agentarts';
   const ops = buildOps(draft, value);
-  if (desktop && (
-    Object.hasOwn(draft, DESKTOP_STORAGE_FIELD) ||
-    (ops.length > 0 && storedAt(value, DESKTOP_STORAGE_FIELD) === undefined)
-  )) {
+  const storedStorage = storedAt(value, DESKTOP_STORAGE_FIELD);
+  const choosingStorage = Object.hasOwn(draft, DESKTOP_STORAGE_FIELD) &&
+    nextStorage !== (storedStorage ?? 'agentarts');
+  const activating = desktop?.current === 'local' && storedStorage === undefined &&
+    needsValidation(ops.map(op => op.path.join('.')), nextStorage);
+  if (desktop && (choosingStorage || activating)) {
     ops.push({ op: 'set', path: [DESKTOP_STORAGE_FIELD], value: nextStorage });
   }
+  const paths = ops.map(op => op.path.join('.'));
+  const validated = needsValidation(paths, nextStorage);
+  const restartPending = desktop?.restartRequired ?? storedAt(value, 'restartRequired') === true;
+  // A save's effect category: the topmost policy among the changed paths and
+  // the storage target decides the hint, so the form never claims more effect
+  // than the save actually has.
+  const targetLocal = nextStorage === 'local';
+  const saveApplies = (apply: string): boolean =>
+    paths.some(path =>
+      SETTING_POLICIES[path as keyof typeof SETTING_POLICIES]?.apply === apply);
+  const savedHintKey = (): CopyKey => {
+    if (saveApplies('restart')) return 'restartSavedHint';
+    if (targetLocal) return 'localSavedHint';
+    if (saveApplies('validated-live')) return 'validateHint';
+    return 'liveHint';
+  };
   const save = async (event: { preventDefault(): void }): Promise<void> => {
     event.preventDefault();
     if (ops.length === 0 || disabled) return;
     setShowKey(false);
     setSaving(true);
     setFeedback(undefined);
+    setFailure(undefined);
     try {
-      const checkCloud = !desktop || nextStorage === 'agentarts';
-      const error = checkCloud ? await checkConnection(draft) : undefined;
-      if (error) {
-        setFeedback(error);
+      const failure = validated ? await checkConnection(checkPayload(ops)) : undefined;
+      if (failure) {
+        setFailure(failure);
         return;
       }
       const accepted = await props.mutate(ops, state.revision);
-      const committed = props.getSnapshot();
-      const applied = committed.revision !== state.revision
-        ? storedAt(committed.value, 'desktopStorageStatus') as DesktopStorageStatus | undefined
-        : undefined;
-      const restart = applied?.restartRequired ?? (desktop && (nextStorage !== desktop.current ||
-        (desktop.current === 'agentarts' && ops.some(op => CONNECTION_FIELDS.has(op.path.join('.'))))));
-      setFeedback(accepted ? (restart ? 'restartSaved' : checkCloud ? 'saved' : 'savedLocally') : 'refused');
+      setFeedback(accepted ? 'saved' : 'refused');
       if (accepted) setDraft({});
     } catch {
       setFeedback('failed');
@@ -327,33 +417,67 @@ function MemoryRowConfig(props: SettingsProps): unknown {
     }
   };
 
+  const invalidField =
+    failure?.error === 'missingSpace'
+      ? 'spaceId'
+      : failure?.error === 'missingEndpoint' || failure?.error === 'invalidEndpoint'
+        ? 'endpoint'
+        : failure?.error === 'missingKey' && !iam
+          ? 'apiKey'
+          : undefined;
+  const discardKeyDraft = (): void => {
+    setShowKey(false);
+    setDraft(({ apiKey: _removed, ...rest }) => rest);
+    setFeedback(undefined);
+    setFailure(undefined);
+  };
+  const select = (props: Record<string, unknown>, ...options: unknown[]): unknown => {
+    const control = h('select', { ...props, className: css.control }, ...options);
+    return IconChevronDownOutlineRegular
+      ? h(
+          'span',
+          { className: css.select },
+          control,
+          h(IconChevronDownOutlineRegular, { size: 14 }),
+        )
+      : control;
+  };
   const renderField = (spec: FieldSpec): unknown => {
     const fieldId = `${id}-${spec.key}`;
     const hintId = `${fieldId}-hint`;
     const isKey = spec.key === 'apiKey';
+    const invalid = invalidField === spec.key;
     const required = spec.key === 'spaceId' || spec.key === 'endpoint' || isKey;
     const hintKey =
       isKey && keyStagedForRemoval
         ? 'apiKeyRemoved'
-        : spec.key === 'identity.mode' && provider
-          ? 'providerHint'
-          : spec.hint;
-    const label = t(spec.label);
-    const hint = hintKey ? h('p', { id: hintId, className: 'memory-hint' }, t(hintKey)) : null;
-
+        : isKey && keyStored
+          ? 'apiKeyReplaceHint'
+          : spec.key === 'identity.mode' && provider
+            ? 'providerHint'
+            : spec.hint;
+    const hint = hintKey
+      ? h('p', { id: hintId, className: css.hint }, t(hintKey))
+      : null;
+    const fieldValue = isKey
+      ? (draft.apiKey ?? '')
+      : (current(spec.key) ?? Object.keys(spec.options ?? {})[0] ?? '');
     const controlProps = {
       id: fieldId,
       name: spec.key,
-      value: String(isKey ? (draft.apiKey ?? '') : (current(spec.key) ?? '')),
+      value: String(fieldValue),
       disabled,
       'aria-required': required || undefined,
-      'aria-describedby': hintKey && hintId,
-      onChange: (event: { currentTarget: { value: string } }): void =>
-        edit(spec.key, event.currentTarget.value),
+      'aria-invalid': invalid || undefined,
+      'aria-describedby': invalid ? `${hintId} ${id}-feedback` : hintKey && hintId,
+      onChange: (event: { currentTarget: { value: string } }): void => {
+        const next = event.currentTarget.value;
+        if (isKey && next === '') discardKeyDraft();
+        else edit(spec.key, next);
+      },
     };
     const control = spec.options
-      ? h(
-          'select',
+      ? select(
           controlProps,
           ...Object.entries(spec.options).map(([value, label]) =>
             h('option', { key: value, value }, t(label)),
@@ -361,6 +485,7 @@ function MemoryRowConfig(props: SettingsProps): unknown {
         )
       : h('input', {
           ...controlProps,
+          className: isKey ? css.keyValue : css.control,
           type: isKey && !showKey ? 'password' : 'text',
           inputMode: spec.inputMode,
           placeholder:
@@ -369,71 +494,72 @@ function MemoryRowConfig(props: SettingsProps): unknown {
           spellCheck: false,
           autoCapitalize: 'off',
         });
+    const eyeIcon = showKey ? IconEyeOffOutlineRegular : IconEyeOutlineRegular;
     return h(
       'div',
-      { key: spec.key, className: 'memory-field', 'data-field': spec.key },
+      { key: spec.key, className: css.field, 'data-field': spec.key },
       h(
-        'div',
-        { className: 'memory-label' },
-        h(
-          'label',
-          { htmlFor: fieldId },
-          label,
-          required ? h('span', { className: 'memory-required', 'aria-hidden': true }, ' *') : null,
-        ),
-        isKey && keyStored && !keyStagedForRemoval
-          ? h(
+        'label',
+        { className: css.label, htmlFor: fieldId },
+        t(spec.label),
+        required ? h('span', { className: css.required, 'aria-hidden': true }, ' *') : null,
+      ),
+      isKey
+        ? h(
+            'div',
+            { className: css.keyInput, 'data-invalid': invalid || undefined, 'data-disabled': disabled || undefined },
+            control,
+            h(
               Button,
               {
                 type: 'button',
                 variant: 'ghost',
                 size: 'sm',
-                disabled,
-                onClick: () => edit('apiKey', ''),
-              },
-              t('removeKey'),
-            )
-          : null,
-      ),
-      isKey
-        ? h(
-            'div',
-            { className: 'memory-key-input' },
-            control,
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'memory-key-toggle',
+                className: css.keyToggle,
                 disabled: disabled || !draft.apiKey,
                 'aria-label': t(showKey ? 'hideKey' : 'showKey'),
-                title: t(showKey ? 'hideKey' : 'showKey'),
                 'aria-controls': fieldId,
-                'aria-pressed': showKey,
                 onClick: () => setShowKey((visible) => !visible),
               },
-              h(
-                'svg',
-                {
-                  viewBox: '0 0 24 24',
-                  width: 18,
-                  height: 18,
-                  fill: 'none',
-                  stroke: 'currentColor',
-                  strokeWidth: 1.8,
-                  strokeLinecap: 'round',
-                  'aria-hidden': true,
-                },
-                h('path', { d: 'M2 12Q6 5 12 5T22 12Q18 19 12 19T2 12Z' }),
-                h('circle', { cx: 12, cy: 12, r: 3 }),
-                showKey ? h('path', { d: 'M3 3L21 21' }) : null,
-              ),
+              eyeIcon ? h(eyeIcon, { size: 16 }) : t(showKey ? 'hideKey' : 'showKey'),
             ),
           )
         : control,
-      hint,
+      isKey && keyStored
+        ? h(
+            'div',
+            { className: css.fieldActions },
+            hint,
+            h(
+              Button,
+              {
+                type: 'button',
+                variant: 'ghost',
+                size: 'sm',
+                className: css.keyAction,
+                disabled,
+                'aria-describedby': hintId,
+                onClick: keyStagedForRemoval ? discardKeyDraft : () => edit('apiKey', ''),
+              },
+              t(keyStagedForRemoval ? 'undoKeyRemoval' : 'removeKey'),
+            ),
+          )
+        : hint,
     );
   };
+
+  const disclosure = (title: CopyKey, hint?: CopyKey): unknown =>
+    h(
+      'summary',
+      { className: css.disclosure, 'data-chevron': IconChevronDownOutlineRegular ? '' : undefined },
+      h(
+        'span',
+        { className: css.disclosureText },
+        h('span', { className: css.label }, t(title)),
+        hint ? h('span', { className: css.hint }, t(hint)) : null,
+      ),
+      IconChevronDownOutlineRegular ? h(IconChevronDownOutlineRegular, { size: 16 }) : null,
+    );
 
   const envEnabled = storedAt(value, 'extractionEnvironment.enabled');
   const envTypes = storedAt(value, 'extractionEnvironment.types');
@@ -455,17 +581,17 @@ function MemoryRowConfig(props: SettingsProps): unknown {
         : 'extractHint';
   const extraction = h(
     'section',
-    { className: 'memory-section', 'aria-labelledby': `${id}-extraction` },
-    h('h4', { id: `${id}-extraction` }, t('extraction')),
+    { className: css.section, 'aria-labelledby': `${id}-extraction` },
+    h('h4', { className: css.heading, id: `${id}-extraction` }, t('extraction')),
     h(
       'div',
-      { className: 'memory-toggle' },
+      { className: css.toggle },
       h(
         'div',
         null,
-        h('span', { className: 'memory-option-title' }, t('extractEnabled')),
+        h('span', { className: css.label }, t('extractEnabled')),
         extractHint
-          ? h('p', { className: 'memory-hint', id: `${id}-extract-hint` }, t(extractHint))
+          ? h('p', { className: css.hint, id: `${id}-extract-hint` }, t(extractHint))
           : null,
       ),
       h(Switch, {
@@ -479,10 +605,10 @@ function MemoryRowConfig(props: SettingsProps): unknown {
     customExtraction
       ? h(
           'div',
-          { className: 'memory-current-rule' },
+          { className: css.currentRule },
           h(
             'p',
-            { className: 'memory-hint' },
+            { className: css.hint },
             t(Array.isArray(envTypes) ? 'extractTypesEnvironment' : 'currentExtraction'),
             ' · ',
             selectedTypes.length
@@ -506,11 +632,12 @@ function MemoryRowConfig(props: SettingsProps): unknown {
       : extracting
         ? h(
             'div',
-            { className: 'memory-include-tools' },
+            { className: css.includeTools },
             h(
               'label',
               null,
               h('input', {
+                className: css.checkbox,
                 type: 'checkbox',
                 checked: includeTools,
                 disabled: disabled || Array.isArray(envTypes),
@@ -525,7 +652,7 @@ function MemoryRowConfig(props: SettingsProps): unknown {
             ),
             h(
               'p',
-              { className: 'memory-hint', id: `${id}-tools-hint` },
+              { className: css.hint, id: `${id}-tools-hint` },
               t(Array.isArray(envTypes) ? 'extractTypesEnvironment' : 'toolExtractionHint'),
             ),
           )
@@ -536,18 +663,17 @@ function MemoryRowConfig(props: SettingsProps): unknown {
   const recall = (draft.recallChoice ?? savedRecall) as RecallChoice;
   const recallSection = h(
     'section',
-    { className: 'memory-section', 'aria-labelledby': `${id}-recall` },
-    h('h4', { id: `${id}-recall` }, t('recall')),
+    { className: css.section, 'aria-labelledby': `${id}-recall` },
+    h('h4', { className: css.heading, id: `${id}-recall` }, t('recall')),
     h(
       'div',
-      { className: 'memory-field' },
+      { className: css.field },
       h(
         'label',
-        { htmlFor: `${id}-recall-choice`, className: 'memory-option-title' },
+        { htmlFor: `${id}-recall-choice`, className: css.label },
         t('recallMode'),
       ),
-      h(
-        'select',
+      select(
         {
           id: `${id}-recall-choice`,
           name: 'recallChoice',
@@ -561,50 +687,95 @@ function MemoryRowConfig(props: SettingsProps): unknown {
           .filter(([choice]) => choice !== 'toolsOnly' || savedRecall === 'toolsOnly')
           .map(([choice, label]) => h('option', { key: choice, value: choice }, t(label))),
       ),
-      h('p', { className: 'memory-hint', id: `${id}-recall-hint` }, t(recallHints[recall])),
+      h('p', { className: css.hint, id: `${id}-recall-hint` }, t(recallHints[recall])),
     ),
   );
 
   const group = (name: 'connection' | 'authentication', fields: readonly FieldSpec[]): unknown =>
     h(
       'section',
-      { className: 'memory-section', 'data-section': name, 'aria-labelledby': `${id}-${name}` },
-      h('h4', { id: `${id}-${name}` }, t(name)),
+      { className: css.section, 'data-section': name, 'aria-labelledby': `${id}-${name}` },
+      h('h4', { className: css.heading, id: `${id}-${name}` }, t(name)),
       h(
         'div',
-        { className: 'memory-pair' },
-        ...fields.map(renderField),
-        name === 'authentication' && iam
-          ? h('p', { className: 'memory-hint memory-iam' }, t('iamHint'))
-          : null,
+        { className: fields.length > 1 ? css.pair : css.singleField },
+        ...fields.map((field) =>
+          renderField(name === 'authentication' && iam ? { ...field, hint: 'iamHint' } : field),
+        ),
       ),
     );
 
+  // The feedback line: one sanitized localized sentence. A `cleanupFailed`
+  // failure carries the host-verified probe id (already format-checked), which
+  // support can look up without exposing any server-side detail.
+  const feedbackText = saving
+    ? t(validated ? 'checkingAndSaving' : 'saving')
+    : failure
+      ? failure.error === 'cleanupFailed' && failure.probeId
+        ? `${t('cleanupFailed')} ${failure.probeId}`
+        : t(failure.error)
+      : feedback
+        ? t(feedback)
+        : '';
+  const errorState = Boolean(failure) || (feedback !== undefined && feedback !== 'saved');
   return h(
     'form',
-    { 'data-agentarts-memory-settings': '', onSubmit: save },
+    { className: css.settings, 'data-agentarts-memory-settings': '', onSubmit: save },
     stylesheet,
-    !state.writable ? h('p', { className: 'memory-notice', role: 'status' }, t('readOnly')) : null,
-    desktop ? h('div', { className: 'memory-field' },
-      h('label', { htmlFor: `${id}-storage` }, t('desktopStorage')),
-      h('select', {
-        id: `${id}-storage`,
-        name: DESKTOP_STORAGE_FIELD,
-        disabled,
-        value: nextStorage,
-        onChange: (event: { currentTarget: { value: string } }) =>
-          edit(DESKTOP_STORAGE_FIELD, event.currentTarget.value),
-      },
-      h('option', { value: 'agentarts' }, t('cloudStorage')),
-      h('option', { value: 'local' }, t('localStorage'))),
-      h('p', { className: 'memory-hint' },
-        t(desktop.current === 'local' ? 'usingLocalStorage' : 'usingCloudStorage')),
-      desktop.restartRequired && feedback !== 'restartSaved'
-        ? h('p', { className: 'memory-notice', role: 'status' }, t('restartPending'))
-        : null,
-    ) : null,
+    !state.writable ? h('p', { className: css.notice, role: 'status' }, t('readOnly')) : null,
+    desktop
+      ? h(
+          'section',
+          { className: css.section, 'aria-labelledby': `${id}-storage-title` },
+          h('h4', { className: css.heading, id: `${id}-storage-title` }, t('storage')),
+          h(
+            'div',
+            { className: css.singleField },
+            h(
+              'div',
+              { className: css.field },
+              h('label', { className: css.label, htmlFor: `${id}-storage` }, t('desktopStorage')),
+              select(
+                {
+                  id: `${id}-storage`,
+                  name: DESKTOP_STORAGE_FIELD,
+                  'aria-describedby': desktop.restartRequired ? `${id}-storage-restart` : undefined,
+                  disabled,
+                  value: nextStorage,
+                  onChange: (event: { currentTarget: { value: string } }) =>
+                    edit(DESKTOP_STORAGE_FIELD, event.currentTarget.value),
+                },
+                h('option', { value: 'agentarts' }, t('cloudStorage')),
+                h('option', { value: 'local' }, t('localStorage')),
+              ),
+            ),
+          ),
+          desktop.restartRequired
+            ? h(
+                'p',
+                {
+                  id: `${id}-storage-restart`,
+                  className: css.notice,
+                  'data-restart-pending': '',
+                  role: 'status',
+                },
+                IconWarningOutlineRegular
+                  ? h(IconWarningOutlineRegular, { size: 14 })
+                  : h('span', { 'aria-hidden': true }, '!'),
+                h('span', null, t(desktop.current === 'local' ? 'restartFromLocal' : 'restartFromCloud')),
+              )
+            : null,
+        )
+      : null,
     !storedAt(value, 'spaceId') || !storedAt(value, 'endpoint')
-      ? h('p', { className: 'memory-notice' }, t('setup'))
+      ? h('p', { className: css.notice }, t('setup'))
+      : null,
+    !desktop && restartPending
+      ? h('p', { className: css.notice, role: 'status', 'data-restart-pending': '' }, t('restartPending'))
+      : null,
+    ops.length > 0 && !restartPending
+      ? h('p', { className: css.hint, role: 'status' },
+          t(savedHintKey()))
       : null,
     group(
       'connection',
@@ -616,26 +787,20 @@ function MemoryRowConfig(props: SettingsProps): unknown {
     ),
     h(
       'details',
-      { className: 'memory-advanced' },
-      h(
-        'summary',
-        null,
-        t('advanced'),
-        ' ',
-        h('span', { className: 'memory-hint' }, t('advancedHint')),
-      ),
+      { className: css.advanced },
+      disclosure('advanced', 'advancedHint'),
       h(
         'div',
-        { className: 'memory-policy-groups' },
+        { className: css.policyGroups },
         extraction,
         recallSection,
         h(
           'details',
-          { className: 'memory-credentials' },
-          h('summary', null, t('credentials')),
+          { className: css.credentials },
+          disclosure('credentials'),
           h(
             'div',
-            { className: 'memory-advanced-grid' },
+            { className: css.advancedGrid },
             ...FIELDS.filter(
               (field) =>
                 field.group === 'credentials' &&
@@ -648,7 +813,7 @@ function MemoryRowConfig(props: SettingsProps): unknown {
     ),
     h(
       'div',
-      { className: 'memory-actions' },
+      { className: css.actions },
       h(
         Button,
         {
@@ -656,17 +821,19 @@ function MemoryRowConfig(props: SettingsProps): unknown {
           variant: 'primary',
           size: 'md',
           disabled: disabled || ops.length === 0,
+          'aria-busy': saving || undefined,
         },
-        t(saving ? 'saving' : 'save'),
+        t('save'),
       ),
       h(
         'p',
         {
-          className: 'memory-hint',
+          id: `${id}-feedback`,
+          className: css.feedback,
           role: 'status',
-          'data-error': feedback && !['saved', 'savedLocally', 'restartSaved'].includes(feedback) ? '' : undefined,
+          'data-error': errorState ? '' : undefined,
         },
-        feedback ? t(feedback) : '',
+        feedbackText,
       ),
     ),
   );
@@ -674,7 +841,6 @@ function MemoryRowConfig(props: SettingsProps): unknown {
 
 interface ClientSessions {
   refresh?: () => Promise<void>;
-  list?: { getSnapshot?: () => { phase?: string } };
 }
 
 interface ClientRemote {
@@ -683,18 +849,18 @@ interface ClientRemote {
 
 export const inject = ['slots', 'configForms', 'locale', 'sessions', 'remote'];
 
-/** How long a config save waits for delayed persistence wiring before refreshing again. */
-const WIRING_RETRY_MS = 1200;
-/**
- * Bounds for the readiness watch. The host releases a previous
- * sessionPersistence registration within 10s (`waitForPersistenceRelease`),
- * so a first save's handoff can legitimately outlast the wiring retry.
- */
+// The host waits up to ten seconds for a previous persistence service to release.
 const HANDOFF_WAIT_MS = 10_000;
 const READINESS_POLL_MS = 250;
 const READINESS_PROBE_TIMEOUT_MS = 1500;
 
 type Readiness = 'ready' | 'pending' | 'absent';
+
+/** The settings document's authentication generation, if the host publishes one. */
+function generationOf(snapshot: ConfigSnapshot): number | undefined {
+  const generation = storedAt(snapshot.value, 'authenticationGeneration');
+  return typeof generation === 'number' ? generation : undefined;
+}
 
 // Probe the plugin's own owner-only status route with the same transport the
 // settings check uses. `absent` (404) means the plugin's server half is not
@@ -742,159 +908,54 @@ export function apply(ctx: {
   effect: (install: () => () => void) => unknown;
 }, config?: { desktopStorageStatus?: { get(): DesktopStorageStatus | undefined } }): void {
   ctx.effect(() => ctx.locale.register(LOCALE, { en, zh }));
-
-  // Installing or saving this plugin can replace the Host's sessionPersistence
-  // service (JSONL <-> AgentArts), and saving a new Space/identity changes the
-  // visible session set. The open Workspaces list keeps the previous backend's
-  // rows until the client re-requests session.list, so refresh it when the
-  // host announces a plugin change, this plugin's settings change, or this
-  // plugin's client half arrives after the initial list was already loaded.
-  ctx.effect(() => {
-    // Desktop's provider is selected before startup and settings saves cannot
-    // replace it or change its session scope. Let DSH own its subscriptions.
-    const desktop = () => config?.desktopStorageStatus?.get() !== undefined ||
-      'dshDesktop' in globalThis;
-    if (desktop()) return () => {};
-    const timers = new Set<ReturnType<typeof setTimeout>>();
-    const wakes = new Set<() => void>();
-    let disposed = false;
-    // DSH 0.4.0-rc.1's SessionManager.refreshList() reuses an in-flight pull
-    // (`listInflight`), so a refresh issued while an older request is still
-    // pending simply JOINS it: a Space switch mid-pull would keep showing the
-    // previous backend's rows no matter how often refresh() is called. Track
-    // the NEED for a reload instead: the runner awaits the current pull, and
-    // every need registered while it waits collapses into exactly one more
-    // independent pull once that pull has settled.
-    let need = false;
-    let running = false;
-    const requestRefresh = (): void => {
-      if (disposed || desktop()) return;
-      need = true;
-      void runRefresh();
-    };
-    const runRefresh = async (): Promise<void> => {
-      if (running || disposed) return;
-      running = true;
-      try {
-        while (need && !disposed) {
-          need = false;
-          const sessions = ctx.sessions;
-          if (typeof sessions?.refresh !== 'function') return;
-          try {
-            await Promise.resolve(sessions.refresh.call(sessions));
-          } catch {
-            // A failed refresh leaves the current list; the next change retries.
-          }
-        }
-      } finally {
-        running = false;
-      }
-    };
-    // A first save's persistence handoff can outlast the wiring retry: the
-    // host waits (up to 10s) for the previous sessionPersistence to release,
-    // and every list pull before that moment returns the interim set. Poll
-    // the plugin's owner-only status route until its own service reports
-    // mounted, then reload once. Bounded, merged with any concurrent watch,
-    // and cancelled by disposal.
-    let watching = false;
-    // The live loop reads this MUTABLE deadline: a save landing inside a
-    // running watch renews it to now + HANDOFF_WAIT_MS, so the save's own
-    // handoff gets a full observation window instead of the tail of the
-    // round that was already running when it arrived.
-    let watchDeadline = 0;
-    const watchReadiness = (): void => {
-      if (disposed || desktop()) return;
-      watchDeadline = Date.now() + HANDOFF_WAIT_MS;
-      if (watching) return;
-      watching = true;
-      void (async () => {
-        for (;;) {
-          while (!disposed && Date.now() < watchDeadline) {
-            const state = await probePersistenceStatus();
-            if (disposed) return;
-            if (state === 'ready') {
-              requestRefresh();
-              return;
-            }
-            if (state === 'absent') return;
-            await sleep(READINESS_POLL_MS);
-          }
-          // The last probe ran a full poll interval before the deadline: a
-          // handoff that completed in that gap (still inside the host's
-          // window) would otherwise go unobserved and the list would keep
-          // the interim rows. One final bounded probe closes the gap.
-          if (disposed) return;
-          const final = await probePersistenceStatus();
-          if (disposed) return;
-          if (final === 'ready') {
-            requestRefresh();
-            return;
-          }
-          if (final === 'absent') return;
-          // The final probe was in flight when a save renewed the window:
-          // keep watching instead of dropping the renewal.
-          if (Date.now() < watchDeadline) continue;
-          return;
-        }
-      })().finally(() => {
-        watching = false;
-      });
-    };
-    const sleep = (ms: number): Promise<void> =>
-      new Promise<void>((resolve) => {
-        const wake = () => {
-          timers.delete(timer);
-          wakes.delete(wake);
-          resolve();
-        };
-        const timer = setTimeout(wake, ms);
-        timers.add(timer);
-        wakes.add(wake);
-      });
-    const schedule = (delayMs: number): void => {
-      const timer = setTimeout(() => {
-        timers.delete(timer);
-        requestRefresh();
-      }, delayMs);
-      timers.add(timer);
-    };
-    // Hot-load: the initial list pull may still be pending — if it was served
-    // by the previous backend it settles with that backend's rows, so a
-    // reload must be REQUESTED (the runner joins the pending pull and pulls
-    // again once it settles), never skipped on the list's phase.
-    requestRefresh();
-    watchReadiness();
-    const disposers: Array<() => void> = [];
-    const remote = ctx.remote;
-    if (typeof remote?.$on === 'function') {
-      disposers.push(
-        remote.$on('plugin-manager/changed', () => {
-          requestRefresh();
-          watchReadiness();
-        }),
-        remote.$on('settings/document-updated', (namespace: string) => {
-          if (namespace !== ROW_ID) return;
-          requestRefresh();
-          // The host wires persistence asynchronously after the saved config
-          // commits; refresh again once that wiring has had time to land.
-          schedule(WIRING_RETRY_MS);
-          // A first save's handoff can take far longer than the retry: watch
-          // the plugin's own readiness and reload when it reports mounted.
-          watchReadiness();
-        }),
-      );
-    }
-    return () => {
-      disposed = true;
-      for (const timer of timers) clearTimeout(timer);
-      timers.clear();
-      for (const wake of [...wakes]) wake();
-      wakes.clear();
-      for (const dispose of disposers) dispose();
-    };
-  });
   // The bundle slot provides the view, while both contributions use the same live form.
   const form = ctx.configForms.get(ROW_ID);
+
+  ctx.effect(() => {
+    const desktop = config?.desktopStorageStatus?.get() !== undefined || 'dshDesktop' in globalThis;
+    // The loop reloads the session list once the form's authentication
+    // generation moves — always after any in-flight pull settles, so the
+    // reload cannot merge into one that predates the new credentials.
+    const loop = createSessionRefreshLoop({ sessions: ctx.sessions ?? {} });
+    let generation = generationOf(form.getSnapshot()) ?? 0;
+    const unsubscribe = form.subscribe(() => {
+      const next = generationOf(form.getSnapshot());
+      if (next === undefined || next === generation) return;
+      generation = next;
+      loop.requestForGeneration();
+    });
+
+    // Installation can hand off persistence on Web. A settings save never
+    // remounts persistence. Only installation needs a bounded readiness watch.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let attempt = 0;
+    const install = () => {
+      clearTimeout(timer);
+      const version = ++attempt;
+      const deadline = Date.now() + HANDOFF_WAIT_MS;
+      const check = async (): Promise<void> => {
+        const last = Date.now() >= deadline;
+        const state = await probePersistenceStatus();
+        if (disposed || version !== attempt) return;
+        if (state === 'ready') loop.request();
+        else if (state === 'pending' && !last) {
+          timer = setTimeout(check, Math.max(0, Math.min(READINESS_POLL_MS, deadline - Date.now())));
+        }
+      };
+      loop.request();
+      void check();
+    };
+    if (!desktop) install();
+    const off = desktop ? undefined : ctx.remote?.$on?.('plugin-manager/changed', install);
+    let disposed = false;
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      unsubscribe();
+      loop.dispose();
+      off?.();
+    };
+  });
   const mirror = ctx.configForms.describe?.();
   const settings = {
     // The shared form omits secrets. Read only DSH's presence flag from the

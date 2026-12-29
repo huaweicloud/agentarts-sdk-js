@@ -150,6 +150,8 @@ function decodeMessage(row: MessageRow & { seq: number }): DecodedEvent {
     handler.restore(typed.data, projection.parts);
   }
   if (typeof row.skip_extract !== 'boolean') throw new Error('Invalid skip_extract');
+  // Legacy marked rows re-derive their frozen copy even when extraction was
+  // skipped, so a tampered copy can never be restored at all.
   if ((!row.skip_extract || harnessMeta(row)?.extract !== undefined) && !extractableRow(row, typed))
     throw new Error('Invalid runtime message extraction copy or skip_extract');
   return {

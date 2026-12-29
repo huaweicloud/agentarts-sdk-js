@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'vitest';
+import { apply, Config, type DshConfig } from '../../../../packages/dsh-agentarts-memory/src/index.js';
+import { makeCtx } from './plugin-fixture.js';
 import { MEMORY_API_KEY_ENV } from '../../../../packages/dsh-agentarts-memory/src/shared/credential-provider.js';
 import {
   classifiedDesktopStorage,
@@ -64,7 +67,9 @@ async function bootHarness(
       watch: config.watch ?? true,
       debounceMs: config.debounceMs ?? 100,
     })
-    exports.parseCredentialsDocument = (text) => {
+    exports.reads = []
+    exports.parseCredentialsDocument = (text, filename) => {
+      exports.reads.push(filename)
       const refs = new Map()
       let inRefs = false
       for (const line of text.split('\\n')) {
@@ -166,6 +171,27 @@ test('a schema-filled default reference alone does not activate the cloud', () =
   assert.equal(
     classifiedDesktopStorage({ ...legacy, apiKeyEnv: 'CUSTOM_AGENTARTS_KEY' }, noEnv),
     'agentarts',
+  );
+});
+
+test('a stale invalid reference stays inert beside IAM or a literal key', () => {
+  const noEnv = () => undefined;
+  // The effective key source decides, mirroring the settings semantics: IAM
+  // never consults the reference, and a literal key authenticates by itself.
+  assert.equal(
+    classifiedDesktopStorage({ ...legacy, authType: 'IAM', apiKeyEnv: 'not a ref' }, noEnv),
+    'agentarts',
+  );
+  assert.equal(
+    classifiedDesktopStorage({ ...legacy, apiKey: 'literal-stub-key' }, noEnv),
+    'agentarts',
+  );
+  // Without a shadowing source the malformed name cannot reach a credential
+  // store: the profile stays local instead of disabling JSONL against a key
+  // it can never read.
+  assert.equal(
+    classifiedDesktopStorage({ ...legacy, apiKeyEnv: 'not a ref' }, noEnv),
+    'local',
   );
 });
 
@@ -303,26 +329,10 @@ test('a key stored only behind a !!js path expression upgrades to cloud', async 
 });
 
 test('Desktop only samples the saved provider while its host is starting', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'agentarts-desktop-startup-'));
-  t.onTestFinished(() => rm(dir, { recursive: true, force: true }));
-  const boot = join(dir, 'node_modules', '@deepseek-ai', 'dsh-app-boot');
-  await mkdir(boot, { recursive: true });
-  await writeFile(join(boot, 'index.js'), `
-    exports.readProfilePatches = (_name, profile) => profile.patches
-    exports.composeEntries = (layers) => layers.flat()
-  `);
   const row: { id: string; config: Record<string, unknown> } = { id: 'dsh-agentarts-memory', config: cloud };
-  const profile = { name: 'desktop', installAnchor: join(dir, 'package.json'), patches: [row] };
-  const context = (started: boolean) => {
-    const appReady = {
-      onReady(listener: () => void) {
-        if (started) listener();
-        return () => {};
-      },
-    };
-    return { get: (name: string) => name === 'appReady' ? appReady :
-      name === 'profileContext' ? profile : undefined };
-  };
+  const boot = await bootHarness([row]);
+  t.onTestFinished(() => rm(boot.dir, { recursive: true, force: true }));
+  const context = (started: boolean) => boot.context(row.config, started).ctx;
   const hot = context(true);
   assert.equal(desktopStartupStorage(hot), 'local');
   const firstBoot = context(false);
@@ -362,4 +372,40 @@ test('the legacy upgrade depends on the credentials document probe', async (t) =
     name === 'appReady' ? ctx.get('appReady') :
     name === 'launchEnvironment' ? ctx.get('launchEnvironment') : undefined };
   assert.equal(desktopStartupStorage(probeless as typeof ctx), 'local');
+});
+
+
+test.each([
+  ['missing', undefined],
+  ['unrelated', 'version: 1\nrefs:\n  UNRELATED_KEY: value\n'],
+  ['configured', 'version: 1\nrefs:\n  ' + MEMORY_API_KEY_ENV + ': value\n'],
+] as const)('startup and the settings mirror agree for a %s credential document', async (kind, doc) => {
+  const boot = await bootHarness([legacy], doc);
+  try {
+    const expected = kind === 'configured' ? 'agentarts' : 'local';
+    for (const started of [false, true]) {
+      const services = boot.context(legacy, started).ctx;
+      const { ctx, log } = makeCtx({
+        profileContext: services.get('profileContext'),
+        appReady: services.get('appReady'),
+      });
+      const config = Config(legacy) as DshConfig;
+      let status: unknown;
+      Object.assign(config, { desktopStorageStatus: {
+        get: () => status,
+        [Symbol.for('cosmokit.volatile.write')]: (value: unknown) => { status = value; },
+      } });
+      await apply(ctx, config);
+      const current = started ? 'local' : expected;
+      assert.deepEqual(status, { current, restartRequired: current !== expected });
+      assert.equal(Boolean(log.journal), current === 'agentarts');
+    }
+    if (doc) {
+      const local = createRequire(join(boot.dir, 'package.json'))('@deepseek-ai/dsh-credentials-local');
+      assert.ok(local.reads.length >= 3);
+      assert.ok(local.reads.every((file: string) => file === join(boot.home, '.credentials.yaml')));
+    }
+  } finally {
+    await rm(boot.dir, { recursive: true, force: true });
+  }
 });

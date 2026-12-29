@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
+import {
+  CLIENT_TIMEOUT_MS,
+  CHECK_TIMEOUT_MS,
+} from '../../../../packages/dsh-agentarts-memory/src/shared/connection-check.js';
 
 // The client half ships as a DSH client-module registration
 // (window.__ModuleLoader__.load) compiled by scripts/build-client.mjs. These
@@ -10,7 +14,11 @@ import { resolve } from 'node:path';
 // the browser walks: registration shape, slot injection, rendering paths,
 // and the settings save mutation.
 
+const mountedClients = new Set<() => void>();
+
 afterEach(() => {
+  for (const dispose of mountedClients) dispose();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -74,7 +82,7 @@ function loadRegistration() {
   const require = (id: string): unknown => {
     if (id === 'react') return react;
     if (id === '@deepseek-ai/dsh-client-ui-primitives/client')
-      return { Button: 'button', Switch: 'switch' };
+      return { Button: 'button', Switch: 'switch', IconWarningOutlineRegular: 'warning-icon' };
     throw new Error(`unexpected module-table word: ${id}`);
   };
   new Function('require', code)(require);
@@ -127,14 +135,23 @@ function mountComponent(
   snapshot: Snapshot = { status: 'ready', value: {}, revision: 1, writable: true },
   mutate: Form['mutate'] = async () => true,
   savedKey = false,
-  options: { listPhase?: string; sessions?: { refresh: () => Promise<void> } } = {},
+  options: {
+    /** When set, replaces the plain refresh spy with a DSH-shaped manager. */
+    sessions?: { refresh: () => Promise<void> };
+  } = {},
 ) {
   const { registration, require, setRerender, resetHooks } = loadRegistration();
   const clientExports = registration.factory(require) as Exports;
   const registered: Array<{ opts: Slot; comp: Component }> = [];
   const dictionaries: Record<string, Record<string, Record<string, string>>> = {};
+  const subscribers = new Set<() => void>();
   const listeners = new Map<string, (...args: any[]) => void>();
   const cleanups: Array<() => void> = [];
+  const dispose = () => {
+    mountedClients.delete(dispose);
+    while (cleanups.length > 0) cleanups.pop()!();
+  };
+  mountedClients.add(dispose);
   const refresh = vi.fn(async () => {});
   clientExports.apply({
     effect: (install: () => () => void) => {
@@ -163,13 +180,17 @@ function mountComponent(
       }),
       get: (namespace: string): Form => {
         assert.equal(namespace, 'dsh-agentarts-memory');
-        return { getSnapshot: () => snapshot, subscribe: () => () => {}, mutate };
+        return {
+          getSnapshot: () => snapshot,
+          subscribe(listener) {
+            subscribers.add(listener);
+            return () => subscribers.delete(listener);
+          },
+          mutate,
+        };
       },
     },
-    sessions: {
-      refresh: options.sessions?.refresh ?? refresh,
-      list: { getSnapshot: () => ({ phase: options.listPhase ?? 'pending' }) },
-    },
+    sessions: options.sessions ?? { refresh },
     remote: {
       $on: (event: string, listener: (...args: any[]) => void) => {
         listeners.set(event, listener);
@@ -202,12 +223,14 @@ function mountComponent(
     setRerender,
     resetHooks,
     refresh,
+    update(value: Record<string, unknown>) {
+      snapshot.value = { ...snapshot.value, ...value };
+      for (const listener of subscribers) listener();
+    },
     emitRemote: (event: string, ...args: unknown[]) => {
       listeners.get(event)?.(...args);
     },
-    dispose: () => {
-      for (const cleanup of cleanups.reverse()) cleanup();
-    },
+    dispose,
   };
 }
 
@@ -276,7 +299,6 @@ test('the bundle page renders all fields using the injected form', () => {
     false,
   );
   assert.ok(deepFind(page, (el) => el.type === 'select' && el.props?.name === 'recallChoice'));
-  // The restart guidance block is gone: every save is hot.
   assert.doesNotMatch(text, /需通过配置文件修改/);
   assert.doesNotMatch(text, /应用并重启/);
   assert.match(text, /连接记忆库需要记忆库 ID、接入地址和认证信息/);
@@ -320,7 +342,7 @@ test('required fields are marked visually and for assistive technology', () => {
     );
     const label = deepFind(field, (el) => el.type === 'label');
     assert.equal(
-      deepFind(label, (el) => el.props?.className === 'memory-required')?.children[0],
+      deepFind(label, (el) => el.type === 'span' && el.props?.['aria-hidden'] === true)?.children[0],
       required ? ' *' : undefined,
     );
   }
@@ -346,7 +368,9 @@ test('the redacted secret shows a mask on reopen, and only new input can be reve
     tree = renderBundle();
   });
   const field = (name: string) => deepFind(tree, (el) => el.props?.name === name)!.props!;
-  const toggle = () => deepFind(tree, (el) => el.props?.className === 'memory-key-toggle')!.props!;
+  const toggle = () => deepFind(tree, (el) =>
+    el.type === 'button' && el.props?.['aria-controls'] === field('apiKey').id,
+  );
   const edit = (name: string, value: string) =>
     (field(name).onChange as (e: { currentTarget: { value: string } }) => void)({
       currentTarget: { value },
@@ -357,7 +381,7 @@ test('the redacted secret shows a mask on reopen, and only new input can be reve
     });
   assert.match(String(field('apiKey').placeholder), /••••.*已保存/);
   assert.equal(field('apiKey').value, '');
-  assert.equal(toggle().disabled, true);
+  assert.equal(toggle()?.props?.disabled, true);
   edit('spaceId', 'two');
   await submit();
   // The effect's readiness probe may also use this transport; the save's
@@ -370,31 +394,44 @@ test('the redacted secret shows a mask on reopen, and only new input can be reve
   assert.deepEqual(mutate.mock.calls[0][0], [{ op: 'set', path: ['spaceId'], value: 'two' }]);
   edit('apiKey', 'new-test-key');
   assert.equal(field('apiKey').type, 'password');
-  assert.equal(toggle().disabled, false);
-  assert.equal(toggle().type, 'button');
-  (toggle().onClick as () => void)();
+  assert.equal(toggle()?.props?.disabled, false);
+  assert.equal(toggle()?.props?.type, 'button');
+  (toggle()!.props!.onClick as () => void)();
   assert.equal(field('apiKey').type, 'text');
   assert.equal(field('apiKey').value, 'new-test-key');
-  (toggle().onClick as () => void)();
+  (toggle()!.props!.onClick as () => void)();
   assert.equal(field('apiKey').type, 'password');
-  (toggle().onClick as () => void)();
+  (toggle()!.props!.onClick as () => void)();
   edit('authType', 'IAM');
   edit('authType', 'API_KEY');
   assert.equal(field('apiKey').type, 'password');
-  (toggle().onClick as () => void)();
+  (toggle()!.props!.onClick as () => void)();
   await submit();
   assert.equal(field('apiKey').type, 'password');
   assert.equal(field('apiKey').value, '');
   assert.match(String(field('apiKey').placeholder), /••••/);
   assert.doesNotMatch(JSON.stringify(tree), /new-test-key/);
-  const clear = deepFind(tree, (el) => el.type === 'button' && el.children[0] === '移除密钥')!;
-  (clear.props!.onClick as () => void)();
+  edit('apiKey', 'discarded-test-key');
+  edit('apiKey', '');
+  assert.match(String(field('apiKey').placeholder), /••••.*已保存/);
+  assert.equal(deepFind(tree, (el) => el.props?.type === 'submit')?.props?.disabled, true);
+  const click = (label: string) => {
+    const button = deepFind(tree, (el) => el.type === 'button' && el.children[0] === label)!;
+    (button.props!.onClick as () => void)();
+  };
+  click('移除密钥');
   assert.equal(field('apiKey').placeholder, undefined);
+  assert.match(JSON.stringify(tree), /保存后将移除已存储的密钥/);
+  click('撤销移除');
+  assert.match(String(field('apiKey').placeholder), /••••.*已保存/);
+  const saveButton = deepFind(tree, (el) => el.props?.type === 'submit')!;
+  assert.equal(saveButton.props?.disabled, true);
+  click('移除密钥');
   await submit();
   assert.deepEqual(mutate.mock.calls.at(-1)![0], [{ op: 'unset', path: ['apiKey'] }]);
 });
 
-test('client caps the connection check at three seconds and never saves on timeout', async () => {
+test('the client outlives the server budget so a late result never dangles', async () => {
   vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
   const controller = new AbortController();
   const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal);
@@ -416,10 +453,13 @@ test('client caps the connection check at three seconds and never saves on timeo
   await (tree.props!.onSubmit as (e: { preventDefault(): void }) => Promise<void>)({
     preventDefault() {},
   });
+  // The client budget (CHECK_TIMEOUT_MS + cleanup window) must strictly exceed
+  // the server's, so the host can always answer or clean up inside our signal.
   assert.ok(
-    timeout.mock.calls.some((call) => call[0] === 3000),
-    'the check is capped at three seconds',
+    timeout.mock.calls.some((call) => call[0] === CLIENT_TIMEOUT_MS),
+    'the check uses the client-side budget',
   );
+  assert.ok(CLIENT_TIMEOUT_MS > CHECK_TIMEOUT_MS, 'client budget exceeds the server budget');
   assert.match(JSON.stringify(tree), /连接验证超时/);
   assert.equal(mutate.mock.calls.length, 0);
 });
@@ -427,15 +467,23 @@ test('client caps the connection check at three seconds and never saves on timeo
 test('Desktop stages cloud activation in the validated settings save and prompts to restart', async () => {
   vi.stubGlobal('dshDesktop', { protocolVersion: 1 });
   vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
-  const check = vi.fn(async () => Response.json({ ok: true }));
+  const check = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ ok: true }));
   vi.stubGlobal('fetch', check);
-  const mutate = vi.fn(async () => true);
-  const { renderBundle, setRerender, resetHooks, refresh, emitRemote, dispose } = mountComponent({
+  const snapshot: Snapshot = {
     status: 'ready',
     value: { desktopStorageStatus: { current: 'local', restartRequired: false } },
     revision: 7,
     writable: true,
-  }, mutate);
+  };
+  const mutate = vi.fn(async () => {
+    snapshot.revision = 8;
+    snapshot.value = { desktopStorageStatus: { current: 'local', restartRequired: true } };
+    return true;
+  });
+  const { renderBundle, setRerender, resetHooks, refresh, emitRemote, dispose } = mountComponent(
+    snapshot,
+    mutate,
+  );
   let tree = renderBundle();
   setRerender(() => {
     resetHooks();
@@ -450,9 +498,13 @@ test('Desktop stages cloud activation in the validated settings save and prompts
   const submit = () => (tree.props!.onSubmit as (event: { preventDefault(): void }) => Promise<void>)({
     preventDefault() {},
   });
+  const restartNotice = () => deepFind(tree, el => el.props?.['data-restart-pending'] === '');
+  assert.equal(restartNotice(), undefined);
+  assert.doesNotMatch(JSON.stringify(tree), /当前仍使用|重启后的存储方式/);
   edit('spaceId', 'test-space');
   edit('endpoint', 'https://memory.example');
   edit('apiKey', 'fixture');
+  assert.equal(restartNotice(), undefined);
   await submit();
   assert.equal(check.mock.calls.length, 1);
   assert.deepEqual(mutate.mock.calls[0], [[
@@ -461,10 +513,42 @@ test('Desktop stages cloud activation in the validated settings save and prompts
     { op: 'set', path: ['apiKey'], value: 'fixture' },
     { op: 'set', path: ['desktopSessionStorage'], value: 'agentarts' },
   ], 7]);
-  assert.match(JSON.stringify(tree), /完全退出并重新打开 DSH Desktop/);
+  assert.deepEqual(JSON.parse(String(check.mock.calls[0]![1].body)), {
+    spaceId: 'test-space', endpoint: 'https://memory.example', apiKey: 'fixture', desktopSessionStorage: 'agentarts',
+  });
+  const notice = restartNotice();
+  assert.equal(notice?.props?.role, 'status');
+  assert.ok(deepFind(notice, el => el.type === 'warning-icon'));
+  assert.match(JSON.stringify(notice), /当前仍使用本地存储。请完全退出并重新打开 DSH Desktop/);
+  const storage = deepFind(tree, el => el.props?.name === 'desktopSessionStorage');
+  assert.equal(storage?.props?.['aria-describedby'], notice?.props?.id);
+  assert.equal(JSON.stringify(tree).match(/完全退出并重新打开 DSH Desktop/g)?.length, 1);
   emitRemote('settings/document-updated', 'dsh-agentarts-memory', 8);
   assert.equal(refresh.mock.calls.length, 0);
+  snapshot.revision = 9;
+  snapshot.value = { desktopStorageStatus: { current: 'agentarts', restartRequired: false } };
+  resetHooks();
+  tree = renderBundle();
+  assert.equal(restartNotice(), undefined);
+  assert.doesNotMatch(JSON.stringify(tree), /当前仍使用|完全退出并重新打开 DSH Desktop/);
   dispose();
+});
+
+test('Desktop shows one localized restart notice when reopening settings with changes pending', () => {
+  const { renderBundle } = mountComponent({
+    status: 'ready',
+    value: {
+      desktopSessionStorage: 'local',
+      desktopStorageStatus: { current: 'agentarts', restartRequired: true },
+    },
+    writable: true,
+  });
+  const page = renderBundle('en');
+  const notice = deepFind(page, el => el.props?.['data-restart-pending'] === '');
+  assert.match(JSON.stringify(notice), /AgentArts is still in use. Fully quit and reopen DSH Desktop/);
+  const label = deepFind(page, el => el.type === 'label' && el.children[0] === 'Storage');
+  assert.ok(label);
+  assert.doesNotMatch(JSON.stringify(page), /Storage after restart|Currently using/);
 });
 
 test('IAM explains its launch requirements and omits API-key inputs', () => {
@@ -499,13 +583,52 @@ test('buildOps emits one ordered set per touched field, nested paths included', 
       { op: 'set', path: ['memory', 'enabled'], value: false },
     ],
   );
-  // A field cleared back to empty is an explicit set of '' (unset semantics).
-  assert.deepEqual(buildOps({ apiKeyEnv: '' }), [{ op: 'set', path: ['apiKeyEnv'], value: '' }]);
+  // Clearing an unset reference back to empty is a no-op, not an explicit ''.
+  assert.deepEqual(buildOps({ apiKeyEnv: '' }), []);
+  // Clearing a SET reference to empty is an explicit '' (unset semantics).
+  assert.deepEqual(buildOps({ apiKeyEnv: '' }, { apiKeyEnv: 'REF' }), [
+    { op: 'set', path: ['apiKeyEnv'], value: '' },
+  ]);
+  // Re-typing the stored value is a no-op: the save must not rewrite it.
+  assert.deepEqual(buildOps({ spaceId: 'same', endpoint: 'https://e.example' }, {
+    spaceId: 'same', endpoint: 'https://e.example',
+  }), []);
   const all = buildOps({ apiKeyEnv: 'REF', apiKey: 'k', spaceId: 's' });
   assert.deepEqual(
     all.map((op) => op.path.join('.')),
     ['spaceId', 'apiKey', 'apiKeyEnv'],
     'field order follows FIELDS',
+  );
+});
+
+// A control hidden by the final authType or identity mode never submits: its
+// draft (or staged removal) waits until the user makes it visible again.
+test('buildOps drops drafts of fields hidden by the final authType or identity mode', () => {
+  const { registration, require } = loadRegistration();
+  const { buildOps } = registration.factory(require) as Exports;
+  // Typing a key, then switching to IAM: the hidden draft is not submitted.
+  assert.deepEqual(buildOps({ apiKey: 'typed-secret', authType: 'IAM' }), [
+    { op: 'set', path: ['authType'], value: 'IAM' },
+  ]);
+  // A staged key removal under IAM is not submitted either: an unset would
+  // drop the stored key while its control is hidden.
+  assert.deepEqual(buildOps({ apiKey: '', authType: 'IAM' }, { apiKey: 'stored' }), [
+    { op: 'set', path: ['authType'], value: 'IAM' },
+  ]);
+  // The same for a credential reference draft and a hidden actorId.
+  assert.deepEqual(buildOps({ apiKeyEnv: 'REF', authType: 'IAM' }), [
+    { op: 'set', path: ['authType'], value: 'IAM' },
+  ]);
+  assert.deepEqual(buildOps({ actorId: 'someone', 'identity.mode': 'provider' }), [
+    { op: 'set', path: ['identity', 'mode'], value: 'provider' },
+  ]);
+  // Switching back to API_KEY restores the hidden drafts for submission.
+  assert.deepEqual(
+    buildOps({ apiKey: 'typed-secret', authType: 'API_KEY' }, { authType: 'IAM' }),
+    [
+      { op: 'set', path: ['authType'], value: 'API_KEY' },
+      { op: 'set', path: ['apiKey'], value: 'typed-secret' },
+    ],
   );
 });
 
@@ -615,7 +738,7 @@ test('a save checks the draft before one revision-fenced mutation', async () => 
   assert.equal(mutateCalls.length, 1);
   assert.equal(mutateCalls[0]![1], 7, 'revision fenced');
   assert.deepEqual(mutateCalls[0]![0], [{ op: 'set', path: ['spaceId'], value: 's2' }]);
-  assert.match(JSON.stringify(tree), /已验证会话列表可读，设置已保存/);
+  assert.match(JSON.stringify(tree), /设置已保存/);
 });
 
 test('failed checks keep the draft, never mutate and never display raw errors', async () => {
@@ -662,7 +785,8 @@ test('failed checks keep the draft, never mutate and never display raw errors', 
 
 test('a hot-loaded client refreshes a session list that already settled', async () => {
   vi.useFakeTimers();
-  const { refresh, dispose } = mountComponent(undefined, undefined, false, { listPhase: 'ready' });
+  const refresh = vi.fn(async () => {});
+  const { dispose } = mountComponent(undefined, undefined, false, { sessions: { refresh } });
   await vi.advanceTimersByTimeAsync(0);
   assert.equal(refresh.mock.calls.length, 1, 'ready list is reloaded once');
   await vi.advanceTimersByTimeAsync(5_000);
@@ -670,33 +794,18 @@ test('a hot-loaded client refreshes a session list that already settled', async 
   dispose();
 });
 
-test('plugin changes and this plugin settings save reload the session list', async () => {
+test('only installation starts a handoff watch, saved settings do not remount the service', async () => {
   vi.useFakeTimers();
   const { refresh, emitRemote, dispose } = mountComponent();
-  assert.equal(
-    refresh.mock.calls.length,
-    1,
-    'the hot-load requests a reload even over a still-pending initial pull',
-  );
-
-  emitRemote('settings/document-updated', 'other-plugin', 1);
-  await vi.advanceTimersByTimeAsync(0);
-  assert.equal(refresh.mock.calls.length, 1, 'another namespace does not reload sessions');
-
   emitRemote('settings/document-updated', 'dsh-agentarts-memory', 2);
-  await vi.advanceTimersByTimeAsync(0);
-  assert.equal(refresh.mock.calls.length, 2, 'config save refreshes immediately');
-  await vi.advanceTimersByTimeAsync(1_200);
-  assert.equal(refresh.mock.calls.length, 3, 'delayed retry covers asynchronous persistence wiring');
-
+  await vi.advanceTimersByTimeAsync(1500);
+  assert.equal(refresh.mock.calls.length, 1);
   emitRemote('plugin-manager/changed', { reason: 'install' });
   await vi.advanceTimersByTimeAsync(0);
-  assert.equal(refresh.mock.calls.length, 4, 'install/enable announces the replacement backend');
-
+  assert.equal(refresh.mock.calls.length, 2);
   dispose();
   emitRemote('plugin-manager/changed', { reason: 'remove' });
-  await vi.advanceTimersByTimeAsync(0);
-  assert.equal(refresh.mock.calls.length, 4, 'disposed client stops listening');
+  assert.equal(refresh.mock.calls.length, 2);
 });
 
 test('a failed host session-list refresh is contained', async () => {
@@ -705,26 +814,18 @@ test('a failed host session-list refresh is contained', async () => {
   refresh.mockRejectedValueOnce(new Error('offline'));
   emitRemote('plugin-manager/changed', { reason: 'install' });
   await vi.advanceTimersByTimeAsync(0);
-  // One joined call rejected (the hot-load reload), the change event ran one
-  // more pull, and neither rejected refresh escapes the effect.
+  // The mount pull, then the install-triggered pull after the readiness probe
+  // resolves (both with the one rejected refresh contained).
+  await vi.advanceTimersByTimeAsync(500);
   assert.equal(refresh.mock.calls.length, 2);
   dispose();
 });
 
-// ---------------------------------------------------------------------------
-// PR #59 round 9: DSH 0.4.0-rc.1's SessionManager.refreshList() reuses an
-// in-flight pull (`listInflight`), and a first save's persistence handoff can
-// outlast the fixed wiring retry (the host waits up to 10s for the previous
-// sessionPersistence to release). The reload must therefore track the NEED
-// for a pull — joining the current one and pulling again once it settles —
-// and watch the plugin's own readiness before its final reload.
-// ---------------------------------------------------------------------------
-
-/** A DSH-shaped list manager: refresh() joins an in-flight pull and each pull
- * resolves after `delayMs`, serving the backend that was live when it started. */
+/** A DSH-shaped session manager: refresh() merges concurrent callers into one
+ * in-flight pull that answers with the backend live when that pull started.
+ * That is the real merge semantics the client's reload loop must survive. */
 function singleFlightManager(delayMs: number) {
   const state = {
-    /** Backend each started pull will serve. */
     backend: 'A',
     sessions: [] as string[],
     started: 0,
@@ -737,7 +838,7 @@ function singleFlightManager(delayMs: number) {
       state.started += 1;
       state.inflight = new Promise<void>((resolve) => {
         setTimeout(() => {
-          state.sessions = backend === 'A' ? ['a-session'] : ['b-session'];
+          state.sessions = backend === 'A' ? ['a-session'] : backend === 'B' ? ['b-session'] : ['c-session'];
           state.inflight = null;
           resolve();
         }, delayMs);
@@ -748,27 +849,118 @@ function singleFlightManager(delayMs: number) {
   return { state, manager };
 }
 
-test('a space switch during a long list pull reloads after the stale pull settles', async () => {
+test.each(['web', 'desktop'])('a credential change during a pending %s list pulls the new scope once', async host => {
   vi.useFakeTimers();
-  const { state, manager } = singleFlightManager(1_800);
-  // The Workspaces list is already loading against A when the client mounts.
+  if (host === 'desktop') vi.stubGlobal('dshDesktop', {});
+  const { state, manager } = singleFlightManager(1800);
   void manager.refresh();
-  const { emitRemote, dispose } = mountComponent(undefined, undefined, false, {
-    sessions: manager,
-  });
-  await vi.advanceTimersByTimeAsync(10);
-  // The save lands while A's 1.8s pull is still pending.
+  const { update } = mountComponent(undefined, undefined, false, { sessions: manager });
   state.backend = 'B';
-  emitRemote('settings/document-updated', 'dsh-agentarts-memory', 1);
-  await vi.advanceTimersByTimeAsync(1_200);
-  // The wiring retry joined the pending pull: still no independent request.
-  assert.equal(state.started, 1, 'refresh() during a pending pull never starts a second one');
-  await vi.advanceTimersByTimeAsync(600);
-  // The stale pull settled; the tracked need triggers exactly one new pull.
-  assert.equal(state.started, 2, 'the need collapses into one independent reload');
-  await vi.advanceTimersByTimeAsync(1_800 + 12_000);
-  assert.deepEqual(state.sessions, ['b-session'], 'the final list holds only the new backend');
-  dispose();
+  update({ authenticationGeneration: 1 });
+  // Web's mount pull merges into the stale one; its settle is the barrier.
+  // Desktop has no mount pull: the change's own barrier call merges into it.
+  // Either way exactly one fresh pull follows (merging in-flight is proven
+  // by the total: the manager only starts one pull per settle).
+  await vi.advanceTimersByTimeAsync(1800 * 3);
+  assert.equal(state.started, 2);
+  assert.deepEqual(state.sessions, ['b-session']);
+  // A same-generation save (restartPending flip) triggers no further pull.
+  update({ authenticationGeneration: 1, restartRequired: true });
+  await vi.advanceTimersByTimeAsync(1800 * 3);
+  assert.equal(state.started, 2);
+});
+
+// The DSH manager merges callers even while list.phase reports 'ready': an
+// external refresh() started before the generation change (with the old
+// backend), the plugin loop was idle when it started, and the plugin's own
+// first refresh() merges into it and resolves with the old backend's result.
+// The loop's barrier merges into that stale pull; the fresh pull after it
+// settled is the one that serves the new backend.
+test.each(['web', 'desktop'])('a %s generation change over an external pull on a ready list still reloads', async host => {
+  vi.useFakeTimers();
+  if (host === 'desktop') vi.stubGlobal('dshDesktop', {});
+  const { state, manager } = singleFlightManager(1800);
+  // External pull with the old backend, over a list that already reports ready.
+  void manager.refresh();
+  const { update } = mountComponent(undefined, undefined, false, { sessions: manager });
+  assert.equal(state.started, 1, 'the mount reload merged into the external pull');
+  state.backend = 'B';
+  update({ authenticationGeneration: 1 });
+  await vi.advanceTimersByTimeAsync(1800 * 3);
+  assert.equal(state.started, 2, 'the merged stale pull plus exactly one new pull');
+  assert.deepEqual(state.sessions, ['b-session']);
+});
+
+test('a generation bump while the reload pull itself runs still lands one newer pull', async () => {
+  vi.useFakeTimers();
+  const { state, manager } = singleFlightManager(1800);
+  const { update } = mountComponent(undefined, undefined, false, { sessions: manager });
+  state.backend = 'B';
+  update({ authenticationGeneration: 1 });
+  state.backend = 'C';
+  update({ authenticationGeneration: 2 });
+  await vi.advanceTimersByTimeAsync(1800 * 4);
+  assert.deepEqual(state.sessions, ['c-session']);
+  // Both concurrent changes coalesce into the single fresh pull that starts
+  // after them; the loop does not repeat the barrier for the second one.
+  assert.equal(state.started, 2);
+});
+
+// Independent generation changes, each arriving after the previous drain
+// finished: an idle change costs its barrier plus fresh pull, and the fresh
+// pull always serves the backend switched before it began.
+test('successive independent generation changes each cost exactly one pull', async () => {
+  vi.useFakeTimers();
+  const { state, manager } = singleFlightManager(1800);
+  const { update } = mountComponent(undefined, undefined, false, { sessions: manager });
+  state.backend = 'B';
+  update({ authenticationGeneration: 1 });
+  await vi.advanceTimersByTimeAsync(1800 * 2);
+  // The mount pull absorbed the first change; one fresh pull followed it.
+  assert.equal(state.started, 2);
+  assert.deepEqual(state.sessions, ['b-session']);
+  state.backend = 'C';
+  update({ authenticationGeneration: 2 });
+  await vi.advanceTimersByTimeAsync(1800 * 2);
+  // From idle the change runs a barrier (nothing in flight) plus a fresh pull.
+  assert.equal(state.started, 4);
+  assert.deepEqual(state.sessions, ['c-session']);
+  state.backend = 'A';
+  update({ authenticationGeneration: 3 });
+  await vi.advanceTimersByTimeAsync(1800 * 2);
+  assert.equal(state.started, 6);
+  assert.deepEqual(state.sessions, ['a-session']);
+});
+
+// DSH's ClientSessions.refresh() delegates through `this` (service.ts:
+// `refresh() { return this.manager.refreshList() }`), so the loop must keep
+// the receiver when it borrows the method.
+test('the loop keeps the receiver of a this-dependent host refresh', async () => {
+  vi.useFakeTimers();
+  const manager = {
+    pulls: 0,
+    inflight: null as Promise<void> | null,
+    sessions: [] as string[],
+    async refresh(): Promise<void> {
+      if (this.inflight !== null) return this.inflight;
+      // Losing the receiver makes this undefined and the counter NaN.
+      this.pulls += 1;
+      this.inflight = new Promise<void>((resolve) => {
+        setTimeout(() => {
+          this.sessions = this.pulls > 1 ? ['new-backend'] : ['old-backend'];
+          this.inflight = null;
+          resolve();
+        }, 100);
+      });
+      return this.inflight;
+    },
+  };
+  const { update } = mountComponent(undefined, undefined, false, { sessions: manager });
+  update({ authenticationGeneration: 1 });
+  await vi.advanceTimersByTimeAsync(500);
+  // The running mount pull absorbs the request; one fresh pull follows it.
+  assert.equal(manager.pulls, 2);
+  assert.deepEqual(manager.sessions, ['new-backend'], 'refresh ran with its manager as receiver');
 });
 
 test('a hot load over a pending stale pull reloads once the plugin reports ready', async () => {
@@ -790,141 +982,194 @@ test('a hot load over a pending stale pull reloads once the plugin reports ready
   dispose();
 });
 
-test('a persistence handoff later than the wiring retry still reloads the list', async () => {
+test.each([1600, 9900, 11000])('install handoff at %i ms is bounded by the last readiness probe', async delay => {
   vi.useFakeTimers();
-  let ready = false;
-  let sessions: string[] = [];
-  let pulls = 0;
-  const manager = {
-    refresh: (): Promise<void> => {
-      pulls += 1;
-      return new Promise<void>((resolve) => {
-        setTimeout(() => {
-          sessions = ready ? ['b-session'] : [];
-          resolve();
-        }, 50);
+  const start = Date.now();
+  const status = vi.fn(async () => Response.json({ ready: Date.now() - start >= delay }));
+  vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
+  vi.stubGlobal('fetch', status);
+  const { refresh, emitRemote } = mountComponent();
+  await vi.advanceTimersByTimeAsync(5000);
+  emitRemote('settings/document-updated', 'dsh-agentarts-memory', 1);
+  await vi.advanceTimersByTimeAsync(10000);
+  assert.equal(refresh.mock.calls.length, delay <= 10000 ? 2 : 1);
+  assert.ok(status.mock.calls.length <= 41);
+});
+
+test('Web shows the saved restart state until the operator restores the active target', () => {
+  const snapshot: Snapshot = { status: 'ready', value: { restartRequired: true }, writable: true };
+  const { renderBundle, resetHooks, update } = mountComponent(snapshot);
+  assert.match(JSON.stringify(renderBundle()), /重启 DSH 后生效/);
+  update({ restartRequired: false });
+  resetHooks();
+  assert.doesNotMatch(JSON.stringify(renderBundle()), /重启 DSH 后生效/);
+});
+
+function settingsPage(value: Record<string, unknown>, savedKey = false) {
+  vi.stubGlobal('dshDesktop', {});
+  vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
+  const send = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ ok: true }));
+  vi.stubGlobal('fetch', send);
+  const mutate = vi.fn<Form['mutate']>(async () => true);
+  const { renderBundle, setRerender, resetHooks } = mountComponent(
+    { status: 'ready', value, revision: 2, writable: true }, mutate, savedKey,
+  );
+  let tree = renderBundle();
+  setRerender(() => {
+    resetHooks();
+    tree = renderBundle();
+  });
+  return {
+    send, mutate, tree: () => tree,
+    field: (predicate: (el: Element) => boolean) => deepFind(tree, predicate)!.props!,
+    edit: (name: string, value: string) => {
+      const input = deepFind(tree, el => el.props?.name === name)!;
+      (input.props!.onChange as (event: { currentTarget: { value: string } }) => void)({
+        currentTarget: { value },
       });
     },
+    submit: () => (tree.props!.onSubmit as (event: { preventDefault(): void }) => Promise<void>)({ preventDefault() {} }),
   };
-  const statusProbes: number[] = [];
-  vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
-  vi.stubGlobal('fetch', async (url: string) => {
-    if (!String(url).endsWith('/api/dsh-agentarts-memory/status'))
-      return new Response(null, { status: 404 });
-    statusProbes.push(Date.now());
-    return Response.json({ ok: true, ready });
+}
+
+test.each(['agentarts', undefined])('a policy save skips validation and storage selection (storage %s)', async storage => {
+  const page = settingsPage({
+    desktopSessionStorage: storage,
+    desktopStorageStatus: { current: 'agentarts', restartRequired: false },
   });
-  const { emitRemote, dispose } = mountComponent(undefined, undefined, false, {
-    sessions: manager,
-  });
-  await vi.advanceTimersByTimeAsync(10);
-  emitRemote('settings/document-updated', 'dsh-agentarts-memory', 1);
-  // Both the immediate and the 1.2s retry pull land before the handoff.
-  await vi.advanceTimersByTimeAsync(1_250);
-  assert.equal(pulls >= 2, true, 'the early pulls already completed');
-  assert.deepEqual(sessions, []);
-  // The previous sessionPersistence releases at 1.6s — after both early pulls.
-  setTimeout(() => {
-    ready = true;
-  }, 1_600 - Date.now());
-  await vi.advanceTimersByTimeAsync(12_000);
-  assert.deepEqual(sessions, ['b-session'], 'the readiness watch reloads after the handoff');
-  const probesAtEnd = statusProbes.length;
-  assert.ok(probesAtEnd > 0 && probesAtEnd < 60, 'polling stayed bounded');
-  await vi.advanceTimersByTimeAsync(5_000);
-  assert.equal(statusProbes.length, probesAtEnd, 'polling stopped once ready');
-  dispose();
+  const checkbox = page.field(el => el.type === 'input' && el.props?.type === 'checkbox');
+  (checkbox.onChange as (event: { currentTarget: { checked: boolean } }) => void)({ currentTarget: { checked: true } });
+  await page.submit();
+  assert.equal(page.send.mock.calls.length, 0);
+  assert.deepEqual(page.mutate.mock.calls[0]![0], [
+    { op: 'set', path: ['extract', 'types'], value: ['user/message', 'assistant/message', 'tool/call', 'tool/result'] },
+  ]);
 });
 
-test('a save inside a running readiness watch renews its deadline', async () => {
-  vi.useFakeTimers();
-  // The fake clock is epoch-based: record a base so scheduled flips and
-  // probe stamps stay in fake-relative milliseconds.
-  const base = Date.now();
-  let ready = false;
-  let sessions: string[] = [];
-  const manager = {
-    refresh: (): Promise<void> =>
-      new Promise<void>((resolve) => {
-        setTimeout(() => {
-          sessions = ready ? ['b-session'] : [];
-          resolve();
-        }, 50);
-      }),
-  };
-  const statusProbes: number[] = [];
-  vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
-  vi.stubGlobal('fetch', async (url: string) => {
-    if (!String(url).endsWith('/api/dsh-agentarts-memory/status'))
-      return new Response(null, { status: 404 });
-    statusProbes.push(Date.now() - base);
-    return Response.json({ ok: true, ready });
-  });
-  // Mount over an unconfigured plugin: the mount-time watch opens its own
-  // 10s window against a not-yet-ready backend.
-  const { emitRemote, dispose } = mountComponent(undefined, undefined, false, {
-    sessions: manager,
-  });
-  // The user saves 5s in — the handoff may take up to 10s from HERE.
-  await vi.advanceTimersByTimeAsync(5_000);
-  emitRemote('settings/document-updated', 'dsh-agentarts-memory', 1);
-  // The plugin's persistence lands 6s after the save: 11s after mount, past
-  // the mount-time round's original 10s deadline.
-  setTimeout(() => {
-    ready = true;
-  }, 6_000);
-  await vi.advanceTimersByTimeAsync(12_000);
-  assert.deepEqual(sessions, ['b-session'], 'the renewed watch reloads after the late handoff');
-  assert.ok(
-    statusProbes.some((at) => at >= 11_000),
-    'probing continued past the mount-time deadline',
-  );
-  dispose();
+test.each([
+  // Editing authentication fields on a local-storage target saves them to the
+  // profile only: local storage never uses them, so neither the validated-live
+  // nor the "immediate" claim may appear.
+  ['an authentication edit on a local target explains local staging', { apiKey: 'new-key' }, /本地存储不使用这些认证设置/, /立即生效/],
+  ['a policy save on a local target stays a local-policy hint', { 'extract.enabled': false }, /已保存到本地配置/, /立即生效/],
+] as const)('%s', (_name, draft, must, mustNot) => {
+  const page = settingsPage({
+    desktopSessionStorage: 'local',
+    desktopStorageStatus: { current: 'local', restartRequired: false },
+    spaceId: 's1',
+    endpoint: 'https://memory.example',
+  }, true);
+  for (const [key, value] of Object.entries(draft)) {
+    // `extract.enabled` is the Switch control; the rest are text inputs.
+    if (key === 'extract.enabled') {
+      const control = page.field(el => el.type === 'switch');
+      (control.onChange as (checked: boolean) => void)(value as boolean);
+      continue;
+    }
+    const input = page.field(el => el.props?.name === key);
+    (input.onChange as (event: { currentTarget: { value: string } }) => void)({
+      currentTarget: { value: value as string },
+    });
+  }
+  const text = JSON.stringify(page.tree());
+  assert.match(text, must);
+  assert.doesNotMatch(text, mustNot);
 });
 
-test('a handoff inside the last poll gap is caught by the final deadline probe', async () => {
-  vi.useFakeTimers();
-  const base = Date.now();
-  let ready = false;
-  let sessions: string[] = [];
-  const manager = {
-    refresh: (): Promise<void> =>
-      new Promise<void>((resolve) => {
-        setTimeout(() => {
-          sessions = ready ? ['b-session'] : [];
-          resolve();
-        }, 50);
-      }),
-  };
-  const statusProbes: number[] = [];
+test('an identity-mode switch on local storage warns about the restart, not immediate effects', () => {
+  const page = settingsPage({
+    desktopSessionStorage: 'local',
+    desktopStorageStatus: { current: 'local', restartRequired: false },
+  });
+  const select = page.field(el => el.props?.name === 'identity.mode');
+  (select.onChange as (event: { currentTarget: { value: string } }) => void)({ currentTarget: { value: 'provider' } });
+  const text = JSON.stringify(page.tree());
+  assert.match(text, /重启 DSH 后生效/);
+  assert.doesNotMatch(text, /立即生效/);
+});
+
+test('an unset apiKey crosses the check wire as an explicit empty clear', async () => {
+  const page = settingsPage({ spaceId: 's1', endpoint: 'https://memory.example' }, true);
+  const remove = page.field(el => el.type === 'button' && el.children[0] === '移除密钥');
+  (remove.onClick as () => void)();
+  await page.submit();
+  assert.equal(page.send.mock.calls[0]![1].body, JSON.stringify({ apiKey: '' }));
+  assert.deepEqual(page.mutate.mock.calls[0]![0], [{ op: 'unset', path: ['apiKey'] }]);
+});
+
+test('a hidden key draft never reaches the check wire or the settings document', async () => {
+  // Type a key, then switch to IAM before saving: the hidden draft must not
+  // cross the owner-only check route nor be written by the mutation.
+  const page = settingsPage({ spaceId: 's1', endpoint: 'https://memory.example' }, true);
+  page.edit('apiKey', 'hidden-secret');
+  page.edit('authType', 'IAM');
+  await page.submit();
+  const checkCall = page.send.mock.calls.find((call) =>
+    String(call[0]).endsWith('/api/dsh-agentarts-memory/check'),
+  )!;
+  assert.ok(checkCall, 'the save checked the (authType-only) changes');
+  assert.doesNotMatch(String(checkCall[1].body), /hidden-secret/);
+  assert.deepEqual(page.mutate.mock.calls[0]![0], [{ op: 'set', path: ['authType'], value: 'IAM' }]);
+});
+
+test('switching to local storage can be saved offline', async () => {
+  const page = settingsPage({
+    desktopSessionStorage: 'agentarts',
+    desktopStorageStatus: { current: 'agentarts', restartRequired: false },
+  });
+  const select = page.field(el => el.props?.name === 'desktopSessionStorage');
+  (select.onChange as (event: { currentTarget: { value: string } }) => void)({ currentTarget: { value: 'local' } });
+  await page.submit();
+  assert.equal(page.send.mock.calls.length, 0);
+  assert.deepEqual(page.mutate.mock.calls[0]![0], [
+    { op: 'set', path: ['desktopSessionStorage'], value: 'local' },
+  ]);
+});
+
+test('cleanupFailed shows the verified probe id and hides an arbitrary server string', async () => {
   vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
-  vi.stubGlobal('fetch', async (url: string) => {
-    if (!String(url).endsWith('/api/dsh-agentarts-memory/status'))
-      return new Response(null, { status: 404 });
-    statusProbes.push(Date.now() - base);
-    return Response.json({ ok: true, ready });
+  const send = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ ok: true, ready: true }))
+    .mockResolvedValueOnce(
+      Response.json({
+        error: 'cleanupFailed',
+        sessionId: 'dsh-check-123e4567-e89b-12d3-a456-426614174000',
+      }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({ error: 'cleanupFailed', sessionId: '<script>alert(1)</script>' }),
+    );
+  vi.stubGlobal('fetch', send);
+  const mutate = vi.fn();
+  const { renderBundle, setRerender, resetHooks } = mountComponent(undefined, mutate);
+  let tree = renderBundle();
+  setRerender(() => {
+    resetHooks();
+    tree = renderBundle();
   });
-  // The mount-time round runs its full window against an unconfigured
-  // plugin and expires unused.
-  const { emitRemote, dispose } = mountComponent(undefined, undefined, false, {
-    sessions: manager,
-  });
-  await vi.advanceTimersByTimeAsync(11_000);
-  // An independent round starts with the save.
-  emitRemote('settings/document-updated', 'dsh-agentarts-memory', 1);
-  // The old service releases 9.9s after the save: the last in-window probe
-  // (9.75s) still saw pending, and the release falls inside the final poll
-  // gap before the round's 10s deadline.
-  setTimeout(() => {
-    ready = true;
-  }, 9_900);
-  await vi.advanceTimersByTimeAsync(12_000);
-  assert.deepEqual(sessions, ['b-session'], 'the final probe reloads after the gap handoff');
-  assert.ok(
-    statusProbes.some((at) => at >= 20_900 + 100),
-    'one probe ran after the round deadline',
-  );
-  dispose();
+  const edit = (name: string, value: string) => {
+    const input = deepFind(tree, (el) => el.props?.name === name)!;
+    (input.props!.onChange as (event: { currentTarget: { value: string } }) => void)({
+      currentTarget: { value },
+    });
+  };
+  const submit = () =>
+    (tree.props!.onSubmit as (event: { preventDefault(): void }) => Promise<void>)({
+      preventDefault() {},
+    });
+  edit('spaceId', 'space');
+  edit('endpoint', 'https://memory.example');
+  await submit();
+  assert.match(JSON.stringify(tree), /无法确认临时会话已删除/);
+  assert.match(JSON.stringify(tree), /dsh-check-123e4567-e89b-12d3-a456-426614174000/);
+  // The draft survives a failed validation.
+  assert.equal(mutate.mock.calls.length, 0);
+  edit('endpoint', 'https://other.example');
+  await submit();
+  assert.match(JSON.stringify(tree), /无法确认临时会话已删除/);
+  assert.doesNotMatch(JSON.stringify(tree), /<script>/);
+  assert.doesNotMatch(JSON.stringify(tree), /alert\(1\)/);
 });
 
 test('disposing the client cancels the readiness watch', async () => {

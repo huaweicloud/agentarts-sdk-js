@@ -30,14 +30,16 @@ export const PREFERENCE_HEADER =
  * texts look.
  */
 const LANGUAGE_PREFERENCE =
-  /^\s*(?:(?:请)?(?:默认)?(?:回复|回答|输出)\s*(?:请)?(?:使用|用)?|(?:请)?(?:默认)?(?:使用|用)|(?:reply|respond|answer)\s+(?:in\s+)?)\s*(中文|汉语|简体中文|繁体中文|chinese|英文|英语|english|日文|日语|japanese|法文|法语|french|德文|德语|german)\s*(?:回复|回答|输出|作答|please)?[。.!！]?\s*$/i;
+  /^\s*(?:(?:请)?(?:默认)?(?:回复|回答|输出)\s*(?:请)?(?:使用|用)?|(?:请)?(?:默认)?(?:使用|用)|(?:reply|respond|answer)\s+(?:in\s+)?)\s*(中文|汉语|简体中文|簡體中文|繁体中文|繁體中文|chinese|英文|英语|english|日文|日语|japanese|法文|法语|french|德文|德语|german)\s*(?:回复|回答|输出|作答|please)?[。.!！]?\s*$/i;
 
 /** The language a preference text fixes, normalized across aliases. */
 const LANGUAGE_ALIASES: Record<string, string> = {
   中文: 'zh',
   汉语: 'zh',
-  简体中文: 'zh',
-  繁体中文: 'zh',
+  简体中文: 'zh-Hans',
+  簡體中文: 'zh-Hans',
+  繁体中文: 'zh-Hant',
+  繁體中文: 'zh-Hant',
   chinese: 'zh',
   英文: 'en',
   英语: 'en',
@@ -77,6 +79,8 @@ export function preferenceConflict(
   const a = languageOf(first.content);
   const b = languageOf(second.content);
   if (a === undefined || b === undefined || a === b) return undefined;
+  // Generic Chinese permits either script. Two explicit script choices conflict.
+  if ((a === 'zh' && b.startsWith('zh-')) || (b === 'zh' && a.startsWith('zh-'))) return undefined;
   const at = first.version ?? '';
   const bt = second.version ?? '';
   if (at !== '' && bt !== '' && at !== bt) return at > bt ? 'keep-first' : 'keep-second';

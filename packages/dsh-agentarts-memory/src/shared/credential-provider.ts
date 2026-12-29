@@ -17,12 +17,7 @@ export interface Credentials {
 
 /** Constructor options of {@link CredentialProvider}. */
 export interface CredentialProviderOptions {
-  /**
-   * Fixed authentication mode, or a live reader consulted on every request
-   * so an edit to the volatile `authType` setting reaches the next request
-   * without a plugin restart.
-   */
-  authType?: 'API_KEY' | 'IAM' | (() => 'API_KEY' | 'IAM');
+  authType?: 'API_KEY' | 'IAM';
   apiKey?: string;
   /**
    * Resolves the API key per request through the credential-reference seam
@@ -51,7 +46,7 @@ function nonemptyString(value: unknown): string {
 
 /** API-Key or IAM credentials for the AgentArts memory data plane. */
 export class CredentialProvider {
-  #authType: () => 'API_KEY' | 'IAM';
+  readonly #authType: 'API_KEY' | 'IAM';
   #apiKey?: string;
   #resolveApiKey?: () => string | undefined | Promise<string | undefined>;
   #metadataCredentials?: Credentials;
@@ -69,23 +64,16 @@ export class CredentialProvider {
   }: CredentialProviderOptions = {}) {
     this.#fetchMetadata = fetchMetadata;
     this.#now = now;
-    if (typeof authType === 'function') {
-      // A live reader governs each request; an invalid value falls back to
-      // API_KEY instead of failing every request after a bad edit.
-      this.#authType = () => (authType() === 'IAM' ? 'IAM' : 'API_KEY');
-    } else if (authType === 'IAM' || authType === 'API_KEY') {
-      this.#authType = () => authType;
-    } else {
+    if (authType !== 'IAM' && authType !== 'API_KEY')
       throw new Error('Session persistence authType must be API_KEY or IAM');
-    }
-
+    this.#authType = authType;
     this.#apiKey = apiKey?.trim() || undefined;
     this.#resolveApiKey = resolveApiKey;
   }
 
   async getCredentials(signal?: AbortSignal): Promise<Credentials> {
     signal?.throwIfAborted();
-    if (this.#authType() === 'IAM') return this.#getIamCredentials(signal);
+    if (this.#authType === 'IAM') return this.#getIamCredentials(signal);
     if (this.#apiKey !== undefined) return { authType: 'API_KEY', apiKey: this.#apiKey };
     // Per-request resolution: a rotated key reaches the next request with no
     // restart; an absent key is a request-time failure, never a fallthrough

@@ -54,6 +54,17 @@ export interface ListMessagesOptions {
   recovery?: boolean;
 }
 
+type CredentialSource = { getCredentials(signal?: AbortSignal): Promise<Credentials> };
+
+interface RequestOptions {
+  body?: RequestBody;
+  signal?: AbortSignal;
+  singleAttempt?: boolean;
+  retryAppend?: boolean;
+  pin?: Partial<PinnedConnection>;
+  checkIdentity?: () => void;
+}
+
 export type MemoryTarget = { endpoint: URL; space: string };
 
 /**
@@ -68,6 +79,20 @@ export type MemoryTarget = { endpoint: URL; space: string };
 export interface PinnedConnection {
   target: MemoryTarget;
   authentication: readonly string[];
+}
+
+export function sameConnection(
+  a: PinnedConnection | undefined,
+  b: PinnedConnection | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.target.endpoint.origin === b.target.endpoint.origin &&
+    a.target.space === b.target.space &&
+    a.authentication.length === b.authentication.length &&
+    a.authentication.every((value, index) => value === b.authentication[index])
+  );
 }
 
 /** Signs requests with V11-HMAC-SHA256 using fixed credentials. */
@@ -176,8 +201,7 @@ function requestError(error: MemoryAPIException, retryAfter: string | null): Ses
   if (retryAfter !== null && retryAfter !== undefined) {
     const seconds = Number(retryAfter);
     const until = Number.isFinite(seconds) ? Date.now() + seconds * 1000 : Date.parse(retryAfter);
-    if (Number.isFinite(until))
-      (failure as SessionStoreError & { retryAt?: number }).retryAt = until;
+    if (Number.isFinite(until)) failure.retryAt = until;
   }
   return failure;
 }
@@ -221,9 +245,20 @@ export function resolveMemoryEndpoint(value: string | undefined): URL {
 
 /** The AgentArts memory data-plane client used by the session journal. */
 export class AgentArtsMemoryClient {
+  #generation = 0;
+
+  get authenticationGeneration(): number {
+    return this.#generation;
+  }
+
+  replaceCredentials(provider: CredentialSource): void {
+    this.#credentialProvider = provider;
+    this.#generation++;
+  }
+
   #endpointOf: () => URL;
   #spaceOf: () => string;
-  #credentialProvider: { getCredentials(signal?: AbortSignal): Promise<Credentials> };
+  #credentialProvider: CredentialSource;
 
   /**
    * The endpoint and Space are accepted as fixed values or as live readers:
@@ -234,54 +269,44 @@ export class AgentArtsMemoryClient {
   constructor(
     endpoint: URL | (() => URL),
     space: string | (() => string),
-    credentialProvider: { getCredentials(signal?: AbortSignal): Promise<Credentials> },
-    private readonly authenticationSelection: () => readonly string[] = () => [],
+    credentialProvider: CredentialSource,
+    private readonly currentSelection?: () => readonly string[],
   ) {
     this.#endpointOf = typeof endpoint === 'function' ? endpoint : () => endpoint;
     this.#spaceOf = typeof space === 'function' ? space : () => space;
     this.#credentialProvider = credentialProvider;
   }
 
-  // Consumers can scope durable bootstrap records without reading credentials.
   get storageNamespace(): string {
-    return this.#origin + this.#spacePath;
+    return AgentArtsMemoryClient.namespaceOf(this.currentTarget());
   }
 
-  get #origin(): string {
-    return this.#endpointOf().origin;
-  }
-
-  get #spacePath(): string {
-    return '/v1/core/spaces/' + pathSegment(this.#spaceOf());
-  }
-
-  createSession(session: RequestBody, connection?: PinnedConnection): Promise<any> {
+  createSession(
+    session: RequestBody,
+    connection?: PinnedConnection,
+    signal?: AbortSignal,
+  ): Promise<any> {
     if (session.id !== undefined && session.id !== '') pathSegment(session.id as string);
-    return this.#request('POST', '/sessions', session, false, undefined, undefined, connection);
+    return this.#request('POST', '/sessions', { body: session, signal, pin: connection });
   }
 
   getSession(id: string, signal?: AbortSignal, connection?: PinnedConnection): Promise<any> {
-    return this.#request(
-      'GET',
-      sessionPath(id),
-      undefined,
-      false,
-      signal,
-      undefined,
-      connection,
-    );
+    return this.#request('GET', sessionPath(id), { signal, pin: connection });
   }
 
-  listSessions({ limit, offset, signal, singleAttempt }: ListSessionsOptions = {}): Promise<ListPage<any>> {
+  listSessions(
+    { limit, offset, signal, singleAttempt }: ListSessionsOptions = {},
+    connection?: PinnedConnection,
+  ): Promise<ListPage<any>> {
     const query = new URLSearchParams();
     if (limit !== undefined) query.set('limit', String(limit));
     if (offset !== undefined) query.set('offset', String(offset));
     const path = query.size ? '/sessions?' + query : '/sessions';
-    return this.#request('GET', path, undefined, false, signal, singleAttempt ? 1 : undefined);
+    return this.#request('GET', path, { signal, singleAttempt, pin: connection });
   }
 
-  deleteSession(id: string, connection?: PinnedConnection): Promise<void> {
-    return this.#request('DELETE', sessionPath(id), undefined, false, undefined, undefined, connection);
+  deleteSession(id: string, connection?: PinnedConnection, signal?: AbortSignal): Promise<void> {
+    return this.#request('DELETE', sessionPath(id), { signal, pin: connection });
   }
 
   listMessages(
@@ -295,27 +320,17 @@ export class AgentArtsMemoryClient {
       offset: String(offset),
       limit: String(limit),
     });
-    return this.#request(
-      'GET',
-      messagesPath(id) + '?' + query,
-      undefined,
-      false,
+    return this.#request('GET', messagesPath(id) + '?' + query, {
       signal,
-      recovery ? 1 : MAX_ATTEMPTS,
-      connection,
-    );
+      singleAttempt: recovery,
+      pin: connection,
+    });
   }
 
   getMessage(id: string, messageId: string, connection?: PinnedConnection): Promise<any> {
-    return this.#request(
-      'GET',
-      messagesPath(id) + '/' + pathSegment(messageId),
-      undefined,
-      false,
-      undefined,
-      undefined,
-      connection,
-    );
+    return this.#request('GET', messagesPath(id) + '/' + pathSegment(messageId), {
+      pin: connection,
+    });
   }
 
   appendMessages(
@@ -323,42 +338,28 @@ export class AgentArtsMemoryClient {
     body: RequestBody,
     checkIdentity?: () => void,
     connection?: PinnedConnection,
+    signal?: AbortSignal,
   ): Promise<any> {
-    return this.#request(
-      'POST',
-      messagesPath(id),
+    return this.#request('POST', messagesPath(id), {
       body,
-      true,
-      undefined,
-      MAX_ATTEMPTS,
-      connection,
+      signal,
+      retryAppend: true,
+      pin: connection,
       checkIdentity,
-    );
+    });
   }
 
-  /**
-   * Semantic memory search over the space (data plane, single attempt).
-   *
-   * The memory features call this with their own deadline and degrade on
-   * failure, so no retry budget is spent here — unlike the journal's writes.
-   *
-   * @param body - search request body (`MemorySearchFilter` shape)
-   * @param signal - cancellation carrying the caller's deadline
-   * @param target - optionally pin this request to one backend (endpoint +
-   *   space) captured when the caller captured its cooldown/cache namespace.
-   *   A live settings switch mid-flight would otherwise send the request to
-   *   whichever backend the credential await resolves under, while the
-   *   caller attributes the outcome to the old one. If the live backend moved
-   *   before this request is dispatched, the send is refused with
-   *   {@link MemoryNamespaceSwitchError} — a dedicated non-transient error,
-   *   never a network failure. Without a pin, the request captures its own.
-   */
+  /** Recall and tool callers own the deadline. Search never retries. */
   searchMemories(
     body: RequestBody,
     signal?: AbortSignal,
     target?: MemoryTarget | null,
   ): Promise<any> {
-    return this.#request('POST', '/memories/search', body, false, signal, 1, { target });
+    return this.#request('POST', '/memories/search', {
+      body,
+      signal,
+      pin: target ? { target } : undefined,
+    });
   }
 
   /**
@@ -367,6 +368,10 @@ export class AgentArtsMemoryClient {
    */
   currentTarget(): MemoryTarget {
     return { endpoint: this.#endpointOf(), space: this.#spaceOf() };
+  }
+
+  private authenticationSelection(): readonly string[] {
+    return [String(this.#generation), ...(this.currentSelection?.() ?? [])];
   }
 
   /**
@@ -399,13 +404,9 @@ export class AgentArtsMemoryClient {
   async #request(
     method: string,
     path: string,
-    body?: RequestBody,
-    retry = false,
-    signal?: AbortSignal,
-    maxAttempts: number = MAX_ATTEMPTS,
-    pin?: { target?: MemoryTarget | null; authentication?: readonly string[] | null },
-    checkIdentity?: () => void,
+    { body, signal, singleAttempt, retryAppend, pin, checkIdentity }: RequestOptions = {},
   ): Promise<any> {
+    const maxAttempts = singleAttempt ? 1 : MAX_ATTEMPTS;
     const bytes = body === undefined ? undefined : JSON.stringify(body);
     const pinnedTarget = pin?.target ?? this.currentTarget();
     const origin = pinnedTarget.endpoint.origin;
@@ -414,20 +415,14 @@ export class AgentArtsMemoryClient {
     const authentication = pin?.authentication ?? this.authenticationSelection();
     const checkDispatch = () => {
       signal?.throwIfAborted();
-      let currentNamespace: string | undefined;
+      let current: PinnedConnection | undefined;
       try {
-        currentNamespace = this.storageNamespace;
+        current = this.captureConnection();
       } catch {
         // The new settings may be incomplete or invalid.
       }
-      const currentAuth = this.authenticationSelection();
-      if (
-        namespace !== currentNamespace ||
-        authentication.length !== currentAuth.length ||
-        authentication.some((value, index) => value !== currentAuth[index])
-      ) {
+      if (!sameConnection({ target: pinnedTarget, authentication }, current))
         throw new MemoryNamespaceSwitchError();
-      }
       checkIdentity?.();
     };
     // Retry only what repeating cannot corrupt: idempotent reads, and message
@@ -435,7 +430,7 @@ export class AgentArtsMemoryClient {
     // replayed — an ambiguous outcome there must stay ambiguous.
     const safe =
       method === 'GET' ||
-      (retry &&
+      (retryAppend &&
         typeof body?.idempotency_key === 'string' &&
         (body.idempotency_key as string).trim().length > 0);
     for (let attempt = 0; ; attempt++) {
@@ -454,7 +449,7 @@ export class AgentArtsMemoryClient {
         }
         // Honor Retry-After in seconds or as a date; a demand past 30s ends the
         // round so the queue's later flush can retry instead of blocking here.
-        const retryAt = (error as SessionStoreError & { retryAt?: number }).retryAt;
+        const retryAt = error.retryAt;
         const seconds = Math.max(jitteredBackoff(attempt), ((retryAt ?? 0) - Date.now()) / 1000);
         if (seconds > 30) throw error;
         try {
@@ -482,6 +477,7 @@ export class AgentArtsMemoryClient {
     try {
       // Use the wire payload to preserve seq, skip_extract and native message parts.
       const result = await service._makeRequest(method, path, { data: bytes });
+      if (method === 'GET') checkDispatch();
       return service.response?.status === 204 ? undefined : result;
     } catch (error) {
       signal?.throwIfAborted();

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import {
   SessionPersistence,
@@ -31,12 +32,18 @@ import { HarnessError } from '@deepseek-ai/dsh-llm';
 import {
   harnessMetadata,
   SessionSeedPendingError,
+  type CreateSeed,
   type DshEventBody,
+  type SessionHead,
   type JournalRecord,
   type SessionJournal,
 } from './journal.js';
-import { SessionIdentityError } from '../shared/identity.js';
-import type { PinnedConnection } from '../shared/agentarts-memory-client.js';
+import type { DshEvent } from './message-codec.js';
+import { RotationBusyError, type AppendQueue } from './append-queue.js';
+import { SessionStoreError } from '../shared/session-store-error.js';
+import { identityKey, SessionIdentityError, type MemoryIdentity } from '../shared/identity.js';
+import { MemoryNamespaceSwitchError, sameConnection, type PinnedConnection } from '../shared/agentarts-memory-client.js';
+import type { OriginVerdict } from '../memory/tool-origin.js';
 
 function persistenceError(id: string, error: unknown): unknown {
   if ((error as { kind?: string })?.kind === 'missing_fork_prefix') {
@@ -47,9 +54,20 @@ function persistenceError(id: string, error: unknown): unknown {
   }
   if ((error as { kind?: string })?.kind === 'already_exists')
     return new SessionAlreadyExistsError(SessionId(id));
-  if ((error as { kind?: string })?.kind === 'not_found')
-    return new SessionPersistenceNotFoundError(SessionId(id));
+  if ((error as { kind?: string; forkParent?: string })?.kind === 'not_found') {
+    // A fork parent that does not exist is a not-found pointing at the parent
+    // id; a plain not-found of the child keeps the child id.
+    return new SessionPersistenceNotFoundError(
+      SessionId((error as { forkParent?: string }).forkParent ?? id),
+    );
+  }
   return error;
+}
+
+function failureCategory(error: unknown): string {
+  if (error instanceof SessionStoreError)
+    return error.status ? `${error.kind} (HTTP ${error.status})` : error.kind;
+  return 'session error';
 }
 
 function records(events: readonly SessionEvent[]): JournalRecord[] {
@@ -61,6 +79,124 @@ function records(events: readonly SessionEvent[]): JournalRecord[] {
   }));
 }
 
+/**
+ * Normalize and validate the two `parentSource` generations DSH hosts send.
+ *
+ * DSH ≤ 0.3.x passes `events`: the complete child log from seq 0 (built by
+ * `buildForkSeed`, marker and in-memory turn closers included), where `endSeq`
+ * only bounds the persisted prefix the backend shares with the parent, so it
+ * may be smaller than the inherited cut. DSH 0.4 passes `continuation`: only
+ * the child's own events from seq `endSeq`; the parent prefix is read from
+ * the parent's stored log, and the inherited cut must equal `endSeq`. Both
+ * arrays are snapshotted so the caller cannot mutate them mid-create.
+ *
+ * @throws {HarnessError} with `SESSION_FORK_INHERITED_COUNT_MISMATCH` (before
+ *   the parent is read) when the 0.4 continuation shape breaks the
+ *   seeded-cut/unseeded-zero contract, or the continuation is not contiguous
+ *   from `endSeq`.
+ * @throws {RangeError} for an invalid `endSeq` or a shape with neither field.
+ */
+function normalizeForkSource(
+  id: string,
+  header: SessionHeader,
+  inherited: number,
+  parent: NonNullable<SessionPersistenceCreateOptions['parentSource']>,
+): {
+  sessionId: SessionId;
+  endSeq: SessionLogOffset;
+  /** Legacy input: the complete child log from seq 0, detached; continuation input: undefined. */
+  complete: readonly SessionEvent[] | undefined;
+  /** The child's own rows, already detached from the caller. */
+  own: readonly SessionEvent[];
+  /** Validate the assembled complete log after the parent prefix is read (continuation input). */
+  validateAssembled: boolean;
+} {
+  const legacy = parent as {
+    events?: readonly SessionEvent[];
+    continuation?: readonly SessionEvent[];
+  };
+  const validSeq = Number.isSafeInteger(parent.endSeq) && parent.endSeq >= 0;
+  if (legacy.events !== undefined) {
+    // Complete history: the persisted prefix bound and the inherited cut may
+    // legitimately differ (DSH 0.3's min(at+1, persistedEventCount)); the
+    // whole log is validated below, so only the bound itself is checked here.
+    if (!validSeq || parent.endSeq! > legacy.events.length) {
+      throw new RangeError('Invalid fork prefix');
+    }
+    const events = materializeAppendBatch(legacy.events);
+    return {
+      sessionId: parent.sessionId,
+      endSeq: SessionLogOffset(parent.endSeq!),
+      complete: events,
+      own: events.slice(parent.endSeq!),
+      validateAssembled: false,
+    };
+  }
+  if (legacy.continuation !== undefined) {
+    if (!validSeq) throw new RangeError('Invalid fork prefix');
+    const continuation = materializeAppendBatch(legacy.continuation);
+    // The 0.4 storage contract, checked before the parent is read: a seeded
+    // child's inherited cut equals endSeq; an unseeded child inherits nothing;
+    // the child's own events continue contiguously from endSeq.
+    if (header.isSeeded && inherited !== parent.endSeq) {
+      throw new HarnessError(
+        `session "${id}": fork inherits ${String(inherited)} events but shares ${String(parent.endSeq)} with its parent`,
+        SESSION_FORK_INHERITED_COUNT_MISMATCH,
+      );
+    }
+    if (!header.isSeeded && inherited !== 0) {
+      throw new HarnessError(
+        `session "${id}": unseeded fork inherits ${String(inherited)} events`,
+        SESSION_FORK_INHERITED_COUNT_MISMATCH,
+      );
+    }
+    assertContiguous(SessionId(id), continuation, parent.endSeq!);
+    return {
+      sessionId: parent.sessionId,
+      endSeq: SessionLogOffset(parent.endSeq!),
+      complete: undefined,
+      own: continuation,
+      validateAssembled: true,
+    };
+  }
+  throw new RangeError('Invalid fork source: neither events nor continuation');
+}
+
+/** SESSION_FORK_INHERITED_COUNT_MISMATCH, mirroring the DSH 0.4 storage contract. */
+const SESSION_FORK_INHERITED_COUNT_MISMATCH = 'SESSION_FORK_INHERITED_COUNT_MISMATCH';
+
+/**
+ * Validate a complete session log through the host. DSH 0.2.3 moved session
+ * construction out of dsh-session and exports log validation there;
+ * checkSessionLog is resolved at runtime: a static named import would make
+ * this module fail to load on DSH 0.2.2, which does not export it yet.
+ * File-level, not a private method: Cordis proxies the service, and a `#`
+ * private method fails with a TypeError through the proxy.
+ */
+function checkSessionLogThroughHost(
+  meta: SessionHeader,
+  events: readonly SessionEvent[],
+  inherited: number,
+): void {
+  const SessionCtor = (
+    dshSessionExports as { Session?: { create(...args: unknown[]): unknown } }
+  ).Session;
+  const checkLog = (
+    dshSessionExports as unknown as {
+      checkSessionLog?: (
+        id: unknown,
+        header: unknown,
+        events: readonly unknown[],
+        inherited: unknown,
+        mode: string,
+      ) => void;
+    }
+  ).checkSessionLog;
+  if (SessionCtor) SessionCtor.create(meta.id, events, meta, inherited);
+  else if (checkLog) checkLog(meta.id, meta, events, inherited, 'snapshot');
+  else throw new Error('No session log validator available in @deepseek-ai/dsh-session');
+}
+
 /** The AgentArts-backed implementation of the DSH session persistence interface. */
 export class DshSessionPersistence extends SessionPersistence {
   journal: SessionJournal;
@@ -68,6 +204,7 @@ export class DshSessionPersistence extends SessionPersistence {
   handles = new Set<DshSessionHandle>();
   writers = new Map<string, DshSessionHandle | null>();
   disposing = false;
+  openingReaders = 0;
 
   constructor(ctx: any, journal: SessionJournal) {
     super(ctx);
@@ -79,7 +216,7 @@ export class DshSessionPersistence extends SessionPersistence {
         handle
           .appendLive(event)
           .catch((error: unknown) =>
-            ctx.logger.error(`Session persistence failed for ${session.id}: ${error}`),
+            ctx.logger.error(`Session persistence failed for ${session.id}: ${failureCategory(error)}`),
           );
       }
     });
@@ -92,7 +229,7 @@ export class DshSessionPersistence extends SessionPersistence {
         handle
           .close()
           .catch((error: unknown) =>
-            ctx.logger.error(`Session close failed for ${session.id}: ${error}`),
+            ctx.logger.error(`Session close failed for ${session.id}: ${failureCategory(error)}`),
           );
       }
     });
@@ -115,51 +252,51 @@ export class DshSessionPersistence extends SessionPersistence {
     assertVersion(meta);
     const inherited = SessionLogOffset(options.inheritedEventCount ?? 0);
     const parent = options.parentSource;
+    const source = parent
+      ? normalizeForkSource(meta.id, meta, inherited, parent)
+      : undefined;
     const deferredSeed = meta.isSeeded && !parent;
-    const events = parent ? materializeAppendBatch(parent.events) : [];
-    if (!deferredSeed) {
-      // DSH 0.2.3 moved session construction out of dsh-session and exports log validation there.
-      // checkSessionLog is resolved at runtime: a static named import would make this module
-      // fail to load on DSH 0.2.2, which does not export it yet.
-      const SessionCtor = (
-        dshSessionExports as { Session?: { create(...args: unknown[]): unknown } }
-      ).Session;
-      const checkLog = (
-        dshSessionExports as unknown as {
-          checkSessionLog?: (
-            id: unknown,
-            header: unknown,
-            events: readonly unknown[],
-            inherited: unknown,
-            mode: string,
-          ) => void;
-        }
-      ).checkSessionLog;
-      if (SessionCtor) SessionCtor.create(meta.id, events, meta, inherited);
-      else if (checkLog) checkLog(meta.id, meta, events, inherited, 'snapshot');
-      else throw new Error('No session log validator available in @deepseek-ai/dsh-session');
+    // Legacy input already carries the complete child log, so it is validated
+    // here; continuation input is validated on the assembled log inside
+    // journal.create, after the parent prefix is read. A plain create keeps
+    // the empty-log check.
+    if (!deferredSeed && !source?.validateAssembled) {
+      checkSessionLogThroughHost(meta, source?.complete ?? [], inherited);
     }
-    const seed: Record<string, unknown> = { inherited_event_count: inherited };
+    const seed: CreateSeed = { inherited_event_count: inherited };
     if (deferredSeed) seed.initial_event_count = inherited + 1;
-    if (parent) {
-      if (
-        !Number.isSafeInteger(parent.endSeq) ||
-        parent.endSeq < 0 ||
-        parent.endSeq > events.length
-      ) {
-        throw new RangeError('Invalid fork prefix');
+    if (source) {
+      // Only the child's own rows travel in the seed: journal.create copies
+      // the parent prefix itself — no event is written twice.
+      seed.parent_session_id = source.sessionId;
+      seed.parent_end_seq = source.endSeq;
+      seed.records = records(source.own);
+      if (source.validateAssembled) {
+        // journal.create hands the assembled journal records; each record's
+        // `payload` is the flat DSH session event the host validator wants.
+        seed.validateLog = (events: DshEvent[]) =>
+          checkSessionLogThroughHost(
+            meta,
+            events.map((event) => event.payload as unknown as SessionEvent),
+            inherited,
+          );
       }
-      Object.assign(seed, {
-        parent_session_id: parent.sessionId,
-        parent_end_seq: parent.endSeq,
-        records: records(events.slice(parent.endSeq)),
-      });
     }
     return this.openWriter(
       meta.id,
       () =>
         this.journal.create(meta.id, 'dsh/v1', meta as unknown as Record<string, unknown>, seed, {
           signal: options.signal,
+          // DSH 0.4 fork contract: this process's open parent writer stores
+          // its accepted events before the parent's stored log is read. A
+          // writer closed but still retiring is also waited for: close itself
+          // drains the queue.
+          waitForParent: source
+            ? async (parentId: string) => {
+                const writer = this.writers.get(parentId);
+                if (writer) await writer.waitForDurability();
+              }
+            : undefined,
         }),
       deferredSeed,
     );
@@ -172,21 +309,27 @@ export class DshSessionPersistence extends SessionPersistence {
   ): Promise<DshSessionHandle> {
     options.signal?.throwIfAborted();
     if (access === 'write') return this.openWriter(id, () => this.journal.open(id, options.signal));
-    const head = await this.journal.head(id, options.signal, { allowMissing: true });
-    if (head === undefined) throw new SessionPersistenceNotFoundError(id);
-    return this.track(id, head);
+    this.openingReaders++;
+    try {
+      const connection = this.journal.captureConnection();
+      const head = await this.journal.head(id, options.signal, { allowMissing: true, connection });
+      if (head === undefined) throw new SessionPersistenceNotFoundError(id);
+      return this.track(id, head, undefined, false, connection);
+    } finally {
+      this.openingReaders--;
+    }
   }
 
   async openWriter(
     id: SessionId,
-    acquire: () => Promise<{ id: string; session: any; close(): Promise<void> }>,
+    acquire: () => Promise<AppendQueue>,
     deferredSeed = false,
   ): Promise<DshSessionHandle> {
     if (this.disposing) throw new Error('DSH session persistence is closing');
     if (this.writers.has(id)) throw new SessionAlreadyOwnedError(id);
     // Reserve before the first await and retain ownership until close has drained.
     this.writers.set(id, null);
-    let writer: { id: string; session: any; close(): Promise<void> } | undefined;
+    let writer: AppendQueue | undefined;
     try {
       writer = await acquire();
       return this.track(id, writer.session, writer, deferredSeed);
@@ -198,7 +341,8 @@ export class DshSessionPersistence extends SessionPersistence {
     }
   }
 
-  track(id: SessionId, head: any, writer?: any, deferredSeed = false): DshSessionHandle {
+  track(id: SessionId, head: SessionHead, writer?: AppendQueue, deferredSeed = false,
+        connection = writer?.connection): DshSessionHandle {
     if (this.disposing) throw new Error('DSH session persistence is closing');
     const runtime = harnessMetadata(head, { allowPendingSeed: deferredSeed });
     if (runtime.format !== 'dsh/v1') throw new Error('Unsupported DSH session format');
@@ -211,6 +355,7 @@ export class DshSessionPersistence extends SessionPersistence {
       runtime,
       writer,
       deferredSeed,
+      connection,
       (closed) => {
         this.handles.delete(closed);
         if (this.writers.get(id) === closed) this.writers.delete(id);
@@ -221,13 +366,62 @@ export class DshSessionPersistence extends SessionPersistence {
     return handle;
   }
 
+  /** A validation is usable only for these handles and these exact write positions. */
+  async prepareAccess(candidate: SessionJournal, signal: AbortSignal) {
+    const handles = [...this.handles];
+    const available = () => !this.disposing && !this.openingReaders &&
+      ![...this.writers.values()].includes(null) && handles.length === this.handles.size &&
+      handles.every(handle => this.handles.has(handle) && !handle.closed && !handle.deferredSeed);
+    if (!available()) throw new RotationBusyError();
+    const snapshots = new Map<DshSessionHandle, number>();
+    const queues: Awaited<ReturnType<AppendQueue['prepareRotation']>>[] = [];
+    const bindings = new Map<string, MemoryIdentity>();
+    const policy = this.journal.identities!;
+    for (const handle of handles) {
+      signal.throwIfAborted();
+      const identity = await policy.resolveWriter(handle.id);
+      const queue = await handle.writer?.prepareRotation(candidate, signal);
+      const head = queue?.head ?? await candidate.head(handle.id, signal, { identity, verifyAccess: true });
+      const meta = harnessMetadata(head);
+      if (head.next_seq < handle.lastCount || !isDeepStrictEqual(meta.header, handle.header)) {
+        throw new Error('Session ownership or history changed');
+      }
+      if (queue) queues.push(queue);
+      snapshots.set(handle, handle.lastCount);
+      bindings.set(handle.id, identity);
+    }
+    return {
+      identities: new Map([...bindings.values()].map(owner => [identityKey(owner), owner])),
+      async confirm() {
+        for (const [id, owner] of bindings) {
+          signal.throwIfAborted();
+          if (!await policy.confirmBinding(id, owner)) throw new Error('Session binding changed');
+        }
+      },
+      stable: () => available() && queues.every(queue => queue.stable()) &&
+        handles.every(handle => handle.lastCount === snapshots.get(handle)),
+      resume: () => {
+        for (const queue of queues) queue.resume();
+      },
+    };
+  }
+
   async stat(
     id: SessionId,
     options: { signal?: AbortSignal } = {},
   ): Promise<SessionPersistenceSnapshot | undefined> {
-    options.signal?.throwIfAborted();
+    return this.snapshot(id, options.signal, this.journal.captureConnection());
+  }
+
+  private async snapshot(
+    id: SessionId,
+    signal: AbortSignal | undefined,
+    connection: PinnedConnection | undefined,
+    listed?: SessionHead,
+  ): Promise<SessionPersistenceSnapshot | undefined> {
+    signal?.throwIfAborted();
     try {
-      const head = await this.journal.head(id, options.signal, { allowMissing: true });
+      const head = await this.journal.head(id, signal, { allowMissing: true, listed, connection });
       if (head === undefined) return undefined;
       return {
         header: harnessMetadata(head).header as unknown as SessionHeader,
@@ -249,29 +443,34 @@ export class DshSessionPersistence extends SessionPersistence {
     options: { signal?: AbortSignal } = {},
   ): Promise<readonly SessionPersistenceSnapshot[]> {
     const entries: SessionPersistenceSnapshot[] = [];
-    try {
-      for await (const item of this.journal.listSessions({ signal: options.signal })) {
-        const snapshot = await this.stat(SessionId(item.id), options);
-        if (snapshot) entries.push(snapshot);
+    const { signal } = options;
+    const connection = this.journal.captureConnection();
+    // List responses already carry the header on most backends. Only the
+    // message counts still need a per-session request. Bound the fan-out.
+    const batch: SessionHead[] = [];
+    const collect = async () => {
+      const results = await Promise.allSettled(batch.splice(0).map(item =>
+        this.snapshot(SessionId(item.id), signal, connection, item),
+      ));
+      signal?.throwIfAborted();
+      for (const result of results) {
+        if (result.status === 'rejected') throw result.reason;
+        if (result.value) entries.push(result.value);
       }
+    };
+    try {
+      for await (const item of this.journal.listSessions({ signal, connection })) {
+        batch.push(item);
+        if (batch.length === 4) await collect();
+      }
+      if (batch.length) await collect();
     } catch (error) {
-      if (options.signal?.aborted) throw error;
-      // The host's workspace activates against this listing and propagates
-      // any failure, which would leave the whole session stack — every
-      // "new session" included — dead over a remote credential or
-      // connectivity fault. Degrade to the rows read so far and report the
-      // fault loudly instead: creation, stat and append stay honest, so the
-      // same fault still surfaces on the next real operation. A later
-      // unknown-session lookup re-lists on demand and recovers the index.
-      // `this.ctx` (not a private field): cordis re-prototypes service
-      // instances, and private brands do not survive that.
-      this.ctx.logger.error(
-        `AgentArts session listing failed; the stored-session index is incomplete ` +
-          `until the next successful listing: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      return entries;
+      signal?.throwIfAborted();
+      if (error instanceof MemoryNamespaceSwitchError) return [];
+      // Directory refresh must not stop the workspace from creating sessions.
+      this.ctx.logger.error('AgentArts session listing failed. The stored-session index is incomplete.');
     }
-    return entries;
+    return sameConnection(connection, this.journal.captureConnection()) ? entries : [];
   }
 
   async flush(): Promise<void> {
@@ -284,10 +483,23 @@ export class DshSessionPersistence extends SessionPersistence {
       .map((r) => (r as PromiseRejectedResult).reason);
     if (errors.length) throw new AggregateError(errors, 'DSH session flush failed');
   }
-}
 
-// Runtime feature detection of `dsh-session.Session`, which newer builds export
-// only as a runtime value (the type declaration exports it as a type).
+  /** This backend never removes a stored session; the workspace's delete flow needs the declaration. */
+  capabilities(): { delete: false } {
+    return { delete: false };
+  }
+
+  reserveDeletion(id: SessionId): Promise<never> {
+    // No remote DELETE exists for an AgentArts memory Session, so refuse
+    // explicitly instead of letting a DSH 0.4 workspace hit a TypeError.
+    return Promise.reject(
+      new HarnessError(
+        `Session "${id}" cannot be deleted: AgentArts memory Sessions are not deletable through this backend`,
+        'SESSION_DELETE_UNSUPPORTED',
+      ),
+    );
+  }
+}
 
 class DshSessionHandle implements SessionHandle {
   journal: SessionJournal;
@@ -296,19 +508,8 @@ class DshSessionHandle implements SessionHandle {
   header: SessionHeader;
   inheritedEventCount: SessionLogOffset;
   access: SessionAccess;
-  writer?: any;
+  writer?: AppendQueue;
   deferredSeed: boolean;
-  /**
-   * The connection the Session was created under, carried out of the creation
-   * itself (the writer queue's `connection`), NOT re-read here: the handle is
-   * constructed after the create response returns, and the live connection
-   * may already have moved to another Space. A deferred seed and its failure
-   * cleanup belong to the creation backend: both are pinned to it, so a
-   * settings switch cannot write the seed to — or delete the same ID from —
-   * a different Space or endpoint. TypeScript-private only: the runtime
-   * property must survive host-side prototype surgery on handles.
-   */
-  private seedConnection: PinnedConnection | undefined;
   closed = false;
   retiring?: Promise<void>;
   lastCount: number;
@@ -316,21 +517,21 @@ class DshSessionHandle implements SessionHandle {
   constructor(
     journal: SessionJournal,
     id: SessionId,
-    head: any,
-    runtime: any,
-    writer: any,
+    head: SessionHead,
+    runtime: ReturnType<typeof harnessMetadata>,
+    writer: AppendQueue | undefined,
     deferredSeed: boolean,
+    private connection: PinnedConnection | undefined,
     release: (closed: DshSessionHandle) => void,
   ) {
     this.journal = journal;
     this.release = release;
     this.id = id;
-    this.header = runtime.header;
+    this.header = runtime.header as unknown as SessionHeader;
     this.inheritedEventCount = SessionLogOffset(runtime.inherited_event_count ?? 0);
     this.access = writer ? 'write' : 'read';
     this.writer = writer;
     this.deferredSeed = deferredSeed;
-    this.seedConnection = deferredSeed ? (writer?.connection as PinnedConnection | undefined) : undefined;
     this.lastCount = head.next_seq;
   }
 
@@ -362,7 +563,7 @@ class DshSessionHandle implements SessionHandle {
     // connection live when the read started: a settings switch mid-pagination
     // would otherwise serve page 1 from one Space and page 2 from another,
     // splicing two backends into one history under one contiguity check.
-    const connection = this.journal.captureConnection();
+    const connection = this.journal.captureConnection(this.connection);
     const head = await this.journal.head(this.id, options.signal, { connection });
     harnessMetadata(head);
     if (head.next_seq < this.lastCount) throw new Error('Session log regressed');
@@ -400,7 +601,7 @@ class DshSessionHandle implements SessionHandle {
    * origins resolve through one bounded committed-range lookup that the queue
    * drives and waits for like any pending write.
    */
-  #classify(batch: SessionEvent[]): string[] {
+  #classify(batch: SessionEvent[]): OriginVerdict[] {
     const origin = this.journal.toolOrigin;
     if (!origin) return batch.map(() => 'foreign');
     return batch.map((event) =>
@@ -426,31 +627,22 @@ class DshSessionHandle implements SessionHandle {
       assertContiguous(this.id, batch, batch[0].seq);
     } catch (error) {
       // Record synchronous listener failures before a same-turn flush can run.
-      if (live) this.writer.fail(error);
+      if (live) this.writer!.fail(error);
       throw persistenceError(this.id, error);
     }
     if (this.deferredSeed) return this.#appendSeed(batch, options);
     let pending: Promise<{ events: unknown[] }>;
     try {
-      // Everything before the enqueue is synchronous, so the batch reserves
-      // the queue's capacity and snapshots the identity at event reception —
-      // an origin lookup can no longer delay either (and its wait cannot
-      // bypass the 2048-record / 16 MiB backlog limits). Rows the whitelist
-      // never selects need no remote verdict at all.
-      const classified = this.#classify(batch);
-      const verdicts = this.journal.extractFor('tool/result')
-        ? classified
-        : classified.map((verdict) => (verdict === 'unknown' ? 'foreign' : verdict));
-      pending = this.writer.append(
+      pending = this.writer!.append(
         records(batch),
         batch[0].seq,
         undefined,
         options.signal,
         allowExtraction,
-        verdicts,
+        this.#classify(batch),
       );
     } catch (error) {
-      if (live) this.writer.fail(error);
+      if (live) this.writer!.fail(error);
       throw persistenceError(this.id, error);
     }
     try {
@@ -473,11 +665,11 @@ class DshSessionHandle implements SessionHandle {
       // The whole inherited history is one durable operation, so a flush taken
       // mid-seed waits for every batch instead of the first one that landed.
       // It stays on the backend the Session was created under.
-      await this.writer.appendAll(
-        [...this.journal.batches(records(batch), this.writer.identity)],
+      await this.writer!.appendAll(
+        [...this.journal.batches(records(batch), this.writer!.identity)],
         batch[0].seq,
         options.signal,
-        this.seedConnection,
+        this.connection,
       );
     } catch (error) {
       await this.retire(error);
@@ -529,7 +721,7 @@ class DshSessionHandle implements SessionHandle {
       // Check after draining: a seed that committed must never be removed.
       // The cleanup stays pinned to the backend the Session was created under.
       if (this.deferredSeed)
-        await this.journal.removeSeed(this.id, failure, this.seedConnection);
+        await this.journal.removeSeed(this.id, failure, this.connection);
       if (failure !== undefined) throw persistenceError(this.id, failure);
     } finally {
       this.release(this);

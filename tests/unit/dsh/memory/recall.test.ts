@@ -274,6 +274,8 @@ test('selectPreferences treats zh aliases as the same language, not a conflict',
     }) as MemoryHit;
   assert.equal(preferenceConflict(pref('回复用简体中文'), pref('reply in english')), 'drop-both');
   assert.equal(preferenceConflict(pref('回复用简体中文'), pref('请用中文回复')), undefined);
+  assert.equal(preferenceConflict(pref('回复用简体中文'), pref('回复用繁體中文')), 'drop-both');
+  assert.equal(preferenceConflict(pref('回复用繁体中文'), pref('回复用繁體中文')), undefined);
 });
 
 test('selectPreferences dedupes by id and ignores non-preference strategies', () => {

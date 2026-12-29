@@ -219,17 +219,13 @@ test('single selection flags mixed batches per type', async () => {
     },
   } as DshEvent['payload'];
   await queue.append([asRecord(userText(0)), asRecord(assistant), asRecord(toolCall(2))], 0);
-  const rows = store.rows as Array<{ skip_extract: boolean; meta: string }>;
+  const rows = store.rows as Array<{ skip_extract: boolean; parts: Array<{ type: string }> }>;
   assert.deepEqual(
     rows.map((row) => row.skip_extract),
     [true, false, true],
     'the selected type extracts inside a mixed batch; others stay skipped',
   );
-  assert.equal(
-    JSON.parse(rows[2]!.meta).harness.extract,
-    undefined,
-    'unselected tool events carry no extraction copy',
-  );
+  assert.deepEqual(rows[2]!.parts.map((part) => part.type), ['tool_call', 'data']);
   await queue.close();
 });
 

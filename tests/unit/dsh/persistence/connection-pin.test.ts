@@ -427,12 +427,9 @@ test('a paginated read refuses after a mid-read switch instead of splicing two s
     (error: unknown) => error,
   )) as SessionStoreError;
   assert.equal(readFailure.code, 'MEMORY_CONNECTION_CHANGED');
-  // The open probe runs unpinned; from the read's own head probe on, every
-  // request is pinned to A. The follow-up page was refused at dispatch — it
-  // was never served, by A or by B — so B's same-ID rows cannot enter the
-  // history under one contiguity check.
+  // Both open and read pin their entire operation, including the count probe.
   assert.deepEqual(pages, [
-    { offset: 0, pinned: undefined, served: true },
+    { offset: 0, pinned: 'space-A', served: true },
     { offset: 0, pinned: 'space-A', served: true },
     { offset: 0, pinned: 'space-A', served: true },
     { offset: 100, pinned: 'space-A', served: false },
@@ -481,4 +478,20 @@ test('an append whose connection capture fails keeps the handle writable after t
     store.calls.some((call) => call.method === 'append' && call.sessionId === 'budget'),
     'the corrected handle delivered the message',
   );
+});
+
+test('an already opened writer and reader reject a different target with the same session id', async t => {
+  const store = switchingStore();
+  const { persistence, dispose } = await mountPersistence(store);
+  t.onTestFinished(dispose);
+  const created = await persistence.create({ ...header, isSeeded: false } as never);
+  await created.close();
+  const writer = await persistence.open(id as never, 'write');
+  const reader = await persistence.open(id as never, 'read');
+  store.preexisting(id, 'space-B', 'other');
+  store.switchTo({ endpoint: 'http://backend-a', space: 'space-B' });
+  await assert.rejects(writer.append([seededEvents()[0]!]), { code: 'MEMORY_CONNECTION_CHANGED' });
+  await assert.rejects(reader.read(), { code: 'MEMORY_CONNECTION_CHANGED' });
+  assert.deepEqual(store.rowsOf(id, 'space-B'), [{ seq: 1, owner: 'other' }]);
+  await Promise.all([reader.close(), writer.close()]);
 });

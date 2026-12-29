@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { mountPersistence } from './mount.js';
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence';
+import { HarnessError } from '@deepseek-ai/dsh-llm';
 
+import { DshSessionPersistence } from '../../../../packages/dsh-agentarts-memory/src/persistence/session-persistence.js';
 import { SessionSeedPendingError } from '../../../../packages/dsh-agentarts-memory/src/persistence/journal.js';
 import { SessionStoreError } from '../../../../packages/dsh-agentarts-memory/src/shared/session-store-error.js';
 
@@ -129,4 +131,33 @@ test('stat mirrors read open missing and failure semantics', async (t) => {
       actual instanceof SessionStoreError && actual.code === 'AgentArts.01020005',
     'a Messages read failure must not hide the session from listings',
   );
+});
+
+test('deletion is declared unsupported and its reservation refuses without a cloud DELETE', async (t) => {
+  let deletes = 0;
+  const { persistence, dispose } = await mountPersistence({
+    async getSession() {
+      return session();
+    },
+    async listMessages() {
+      return { total: 0, offset: 0, items: [] };
+    },
+    async deleteSession() {
+      deletes++;
+    },
+  });
+  t.onTestFinished(dispose);
+  // The concrete backend type: the service proxy is typed as the abstract base.
+  const backend = persistence as DshSessionPersistence;
+  // The capability a DSH 0.4 workspace consults before its delete flow.
+  assert.deepEqual(backend.capabilities(), { delete: false });
+  await assert.rejects(
+    backend.reserveDeletion(id as never),
+    (actual: unknown) =>
+      actual instanceof HarnessError &&
+      actual.message.includes(id) &&
+      (actual as HarnessError & { code?: string }).code === 'SESSION_DELETE_UNSUPPORTED',
+    'the reservation names the session and the stable refusal code',
+  );
+  assert.equal(deletes, 0, 'no remote DELETE request was issued');
 });

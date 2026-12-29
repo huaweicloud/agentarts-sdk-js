@@ -4,7 +4,7 @@
 # Configure extraction and recall in Advanced settings or preset them here.
 # The API key is a credential reference by default (HUAWEICLOUD_SDK_MEMORY_API_KEY);
 # a literal key goes in the 设置 page, not in files.
-# Changing spaceId or actorId switches the data scope - see README.
+# Restart DSH to apply storage or identity changes. Use Settings for validated credential rotation.
 # For IAM and per-session identity configuration, see README.md.
 - id: session-persistence-jsonl
   disabled: !!js |

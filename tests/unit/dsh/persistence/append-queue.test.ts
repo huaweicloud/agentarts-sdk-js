@@ -1,9 +1,5 @@
 import { test, vi } from 'vitest';
-import { createRecallMessage } from '../../../../packages/dsh-agentarts-memory/src/memory/recall.js';
-import { memoryRef } from '../../../../packages/dsh-agentarts-memory/src/memory/context.js';
 import assert from 'node:assert/strict';
-import { Context } from '@deepseek-ai/cordis';
-import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
 
 import {
   SessionJournal,
@@ -11,11 +7,29 @@ import {
 } from '../../../../packages/dsh-agentarts-memory/src/persistence/journal.js';
 import {
   dshCodec,
-  createDshCodec,
   type DshEvent,
 } from '../../../../packages/dsh-agentarts-memory/src/persistence/message-codec.js';
-import { DshSessionPersistence } from '../../../../packages/dsh-agentarts-memory/src/persistence/session-persistence.js';
-import { SessionIdentities } from '../../../../packages/dsh-agentarts-memory/src/shared/identity.js';
+import {
+  conflict,
+  deferred,
+  header,
+  id,
+  lengths,
+  LIMIT,
+  memoryStore,
+  mount,
+  other,
+  reason,
+  openQueue,
+  outcome,
+  rowIds,
+  sent,
+  turn,
+  unavailable,
+  KEY,
+  type Payload,
+  type StoreLine,
+} from './append-fixture.js';
 import { SessionStoreError } from '../../../../packages/dsh-agentarts-memory/src/shared/session-store-error.js';
 
 // Guards for the per-Session write queue: one request in flight, the idle
@@ -25,20 +39,7 @@ import { SessionStoreError } from '../../../../packages/dsh-agentarts-memory/src
 // result reports, keeps and holds for the next explicit flush. Full port from
 // the reviewed session-persistence plugin suite.
 
-const id = 'queue-session';
-const other = 'queue-session-other';
-const LIMIT = 2 * 1024 * 1024;
-const KEY = '00000000-0000-4000-8000-000000000000';
-const header = { id, version: SESSION_FORMAT_VERSION, createdAt: 1000, isSeeded: false };
-
-const unavailable = (): SessionStoreError =>
-  new SessionStoreError('unavailable', 'HTTP 503', { status: 503 });
-const conflict = (): SessionStoreError =>
-  new SessionStoreError('conflict', 'position conflict', {
-    code: 'SESSION_MESSAGE_POSITION_CONFLICT',
-  });
-
-type Payload = DshEvent['payload'];
+// One `turn/start` record helper pair: the queue tests address records by seq.
 const event = (seq: number, data: Record<string, unknown> = { turn: seq }): Payload =>
   ({ type: 'turn/start', seq, time: 1000 + seq, data }) as Payload;
 const record = (seq: number, data?: Record<string, unknown>): DshEvent =>
@@ -51,25 +52,6 @@ const record = (seq: number, data?: Record<string, unknown>): DshEvent =>
 const records = (...seqs: number[]): DshEvent[] => seqs.map((seq) => record(seq)!);
 const range = (length: number): number[] => Array.from({ length }, (_, seq) => seq);
 
-// The outcome of a promise, once it has settled.
-function outcome(promise: Promise<unknown>): { settled: boolean; status?: string } {
-  const state = { settled: false, status: undefined as string | undefined };
-  promise.then(
-    () => {
-      state.settled = true;
-      state.status = 'resolved';
-    },
-    () => {
-      state.settled = true;
-      state.status = 'rejected';
-    },
-  );
-  return state;
-}
-
-const turn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
-const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-
 // The body messageBatch builds, measured even where messageBatch refuses it.
 const bodyBytes = (journal: SessionJournal, batch: DshEvent[], start = 0): number =>
   Buffer.byteLength(
@@ -80,223 +62,6 @@ const bodyBytes = (journal: SessionJournal, batch: DshEvent[], start = 0): numbe
     }),
     'utf8',
   );
-
-function deferred<T = void>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((accept) => {
-    resolve = accept;
-  });
-  return { promise, resolve };
-}
-
-interface StoreLine {
-  rows: Array<Record<string, unknown>>;
-  calls: Array<{
-    prev_seq: number;
-    tail: number;
-    key?: string;
-    messages: Array<Record<string, unknown>>;
-    bytes: number;
-    overlap: boolean;
-  }>;
-  hooks: Array<
-    | ((
-        body: { prev_seq: number; messages: Array<Record<string, unknown>> },
-        rows: Array<Record<string, unknown>>,
-      ) => Promise<void>)
-    | undefined
-  >;
-  readHooks: Array<() => Promise<void>>;
-  active: number;
-  before?: (
-    body: { prev_seq: number; messages: Array<Record<string, unknown>> },
-    rows: Array<Record<string, unknown>>,
-  ) => Promise<void>;
-}
-
-// A fake Messages data plane with one line per Session: stored message rows,
-// one scripted hook per write and per range read, and a record of every write
-// with its body size.
-function memoryStore({ header: stored }: { header?: Record<string, unknown> } = {}): MemoryStore & {
-  line(sessionId: string): StoreLine;
-  listMessages: MemoryStore['listMessages'];
-} {
-  const lines = new Map<string, StoreLine>();
-  const line = (sessionId: string): StoreLine => {
-    if (!lines.has(sessionId)) {
-      lines.set(sessionId, { rows: [], calls: [], hooks: [], readHooks: [], active: 0 });
-    }
-    return lines.get(sessionId)!;
-  };
-  // Sessions remember the identity their creation carried, so provider-mode
-  // ownership checks can read it back through getSession.
-  const created = new Map<string, Record<string, unknown>>();
-  const store = {
-    line,
-    async createSession(body: Record<string, unknown>) {
-      created.set(String(body.id), body);
-      return body;
-    },
-    async getSession(sessionId: string) {
-      const known = created.get(sessionId);
-      return {
-        id: sessionId,
-        ...(known?.actor_id !== undefined ? { actor_id: known.actor_id } : {}),
-        ...(known?.assistant_id !== undefined ? { assistant_id: known.assistant_id } : {}),
-        meta: {
-          harness: {
-            format: 'dsh/v1',
-            storage: 'messages/v1',
-            header: { createdAt: 1000, ...stored, id: sessionId },
-            initial_event_count: 0,
-          },
-        },
-      };
-    },
-    async listMessages(
-      sessionId: string,
-      { offset = 0, limit = 100 }: { offset?: number; limit?: number } = {},
-    ) {
-      await line(sessionId).readHooks.shift()?.();
-      const { rows } = line(sessionId);
-      return { total: rows.length, offset, items: rows.slice(offset, offset + limit) };
-    },
-    async appendMessages(
-      sessionId: string,
-      body: {
-        prev_seq: number;
-        idempotency_key?: string;
-        messages: Array<Record<string, unknown>>;
-      },
-    ) {
-      const current = line(sessionId);
-      current.calls.push({
-        prev_seq: body.prev_seq,
-        tail: current.rows.length,
-        key: body.idempotency_key,
-        messages: body.messages,
-        bytes: Buffer.byteLength(JSON.stringify(body)),
-        overlap: current.active > 0,
-      });
-      current.active++;
-      try {
-        await current.hooks.shift()?.(body, current.rows);
-        await current.before?.(body, current.rows);
-        // Like the data plane, refuse a batch that does not continue the tail.
-        if (body.prev_seq !== current.rows.length) throw conflict();
-        const appended = body.messages.map((message, at) => ({
-          ...message,
-          seq: body.prev_seq + at + 1,
-        }));
-        current.rows.push(...appended);
-        return { count: appended.length, messages: appended };
-      } finally {
-        current.active--;
-      }
-    },
-    async deleteSession() {},
-    async listSessions() {
-      return { items: [] };
-    },
-    async getMessage() {
-      return undefined;
-    },
-  };
-  return store as unknown as MemoryStore & {
-    line(sessionId: string): StoreLine;
-    listMessages: MemoryStore['listMessages'];
-  };
-}
-
-const openQueue = (
-  store: MemoryStore,
-  sessionId = id,
-  options: Record<string, unknown> = { appendDebounceMs: 0 },
-) => new SessionJournal(store, dshCodec, options).open(sessionId);
-
-// Message fixtures for the extraction toggle. `userText` is a codec-level
-// payload; the `live*` events are full envelopes that `validateStoredEvents`
-// accepts, so a mounted handle can carry them too.
-const userText = (
-  seq: number,
-  text = '你好',
-  source: Record<string, unknown> = { kind: 'user' },
-): Payload =>
-  ({
-    type: 'user/message',
-    seq,
-    time: 1000 + seq,
-    surfaceOp: 'append',
-    data: { source, content: [{ type: 'text', text }] },
-  }) as Payload;
-const liveUser = (
-  seq: number,
-  text = '你好',
-  source: Record<string, unknown> = { kind: 'user' },
-): Payload =>
-  ({
-    type: 'user/message',
-    seq,
-    time: 1000 + seq,
-    surfaceOp: 'append',
-    data: { id: 'm' + seq, role: 'user', source, content: [{ type: 'text', text }] },
-  }) as Payload;
-const liveAssistant = (seq: number, text = '回答'): Payload =>
-  ({
-    type: 'assistant/message',
-    seq,
-    time: 1000 + seq,
-    surfaceOp: 'append',
-    data: {
-      message: {
-        id: 'a' + seq,
-        role: 'assistant',
-        source: { kind: 'model', provider: 'p', model: 'm' },
-        content: [{ type: 'text', text }],
-      },
-    },
-  }) as Payload;
-const liveToolCall = (seq: number, callId = 'c' + seq, name = 'run', args = '{}'): Payload =>
-  ({
-    type: 'tool/call',
-    seq,
-    time: 1000 + seq,
-    data: { callId, name, arguments: args },
-  }) as Payload;
-const liveToolResult = (seq: number, callId = 'c' + (seq - 1), text = 'done'): Payload =>
-  ({
-    type: 'tool/result',
-    seq,
-    time: 1000 + seq,
-    surfaceOp: 'append',
-    data: {
-      message: {
-        id: 'r' + seq,
-        role: 'tool',
-        source: { kind: 'tool', callId },
-        content: [{ type: 'text', text }],
-        toolCallId: callId,
-      },
-    },
-  }) as Payload;
-const asRecord = (payload: Payload): DshEvent =>
-  ({
-    id: 'dsh:' + payload.seq,
-    type: payload.type,
-    timestamp: new Date(payload.time).toISOString(),
-    payload,
-  }) as DshEvent;
-const rowFlags = (line: StoreLine): boolean[] =>
-  line.rows.map((row) => row.skip_extract as boolean);
-
-const rowIds = (line: StoreLine): Array<string | undefined> =>
-  line.rows.map((row) => row.id as string | undefined);
-const lengths = (line: StoreLine): number[] => line.calls.map((call) => call.messages.length);
-const sent = (line: StoreLine): Array<[number, number]> =>
-  line.calls.map((call) => [call.prev_seq, call.messages.length] as [number, number]);
-
-const reason = (error: unknown): unknown =>
-  error instanceof AggregateError ? error.errors[0] : error;
 
 // Reach a paused queue: the only write so far, [0, 2], failed as `unavailable`
 // and stays retained with its key.
@@ -312,28 +77,6 @@ async function paused(store: MemoryStore & { line(sessionId: string): StoreLine 
   assert.equal(store.line(id).calls.length, 1, 'a failed write is not retried on its own');
   assert.equal(queue.failure, undefined, 'a transient failure does not retire the line');
   return queue;
-}
-
-/** The mounted surface the tests drive: loose on purpose, the listeners are untyped. */
-interface TestContext {
-  emit(event: string, ...args: unknown[]): void;
-  parallel(event: string, ...args: unknown[]): Promise<unknown[]>;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  sessionPersistence: any;
-}
-
-async function mount(
-  t: { onTestFinished(fn: () => unknown): void },
-  store: MemoryStore,
-  options: Record<string, unknown> = {},
-): Promise<TestContext> {
-  const ctx = new Context();
-  t.onTestFinished(() => ctx.fiber.dispose());
-  await ctx.plugin(
-    DshSessionPersistence,
-    new SessionJournal(store, dshCodec, { appendDebounceMs: 0, ...options }),
-  );
-  return ctx as unknown as TestContext;
 }
 
 // One `turn/start` record whose `data.x` has a fixed UTF-16 length and whose
@@ -1645,6 +1388,29 @@ test('a later codec failure cannot orphan an earlier append promise', async () =
   assert.equal(settled, true);
 });
 
+test('a live extraction switch that throws retires the line like a send failure', async () => {
+  const store = memoryStore();
+  let boom = false;
+  const journal = new SessionJournal(store, dshCodec, {
+    extractEnabled: () => {
+      if (boom) throw new Error('broken volatile switch');
+      return false;
+    },
+    appendDebounceMs: 0,
+  });
+  const queue = await journal.open(id);
+  // The switch breaks between the healthy prefix and this append: the entry
+  // has already reserved capacity, so the failure must still reach its
+  // promise and the line's terminal answer instead of hanging.
+  await queue.append(records(0)!);
+  boom = true;
+  await assert.rejects(queue.append(records(1)!), /broken volatile switch/);
+  await assert.rejects(queue.append(records(2)!, 2), /broken volatile switch/);
+  await assert.rejects(queue.flush(), /broken volatile switch/);
+  await assert.rejects(queue.close(), /broken volatile switch/);
+  assert.deepEqual(rowIds(store.line(id)), ['hmsg-0'], 'nothing is sent past the failure');
+});
+
 test('flush respects Retry-After across HTTP retry rounds', async () => {
   const store = memoryStore();
   const line = store.line(id);
@@ -1795,250 +1561,6 @@ test('completed requests release queue capacity', async () => {
   assert.equal(queue.next, 4096);
 });
 
-// ------------------------------------------------------- extraction toggle
-
-test('an extract-enabled queue flags eligible dialogue rows and keeps others skipped', async () => {
-  const store = memoryStore();
-  const queue = await new SessionJournal(store, dshCodec, {
-    extractEnabled: true,
-    appendDebounceMs: 0,
-  }).open(id);
-  const mixed = [
-    { type: 'text', text: '请查天气' },
-    { type: 'tool-call', id: 'c1', name: 'run', arguments: '{}' },
-  ];
-  await queue.append(
-    [
-      record(0)!,
-      asRecord(userText(1)),
-      asRecord(userText(2, '你好', { kind: 'system' })),
-      asRecord({ ...userText(3), data: { source: { kind: 'user' }, content: mixed } }),
-    ],
-    0,
-  );
-  const line = store.line(id);
-  assert.deepEqual(
-    rowFlags(line),
-    [true, false, true, true],
-    'only the plain user text row is extractable, mixed rows stay skipped',
-  );
-  assert.deepEqual(
-    line.rows.map((row) => JSON.parse(row.meta as string).harness.visibility),
-    ['runtime', 'dialogue', 'runtime', 'dialogue'],
-  );
-  assert.equal(queue.next, 4);
-  await queue.close();
-});
-
-test('the default toggle keeps eligible dialogue rows skipped', async () => {
-  const store = memoryStore();
-  const queue = await openQueue(store);
-  await queue.append([asRecord(userText(0))], 0);
-  assert.deepEqual(rowFlags(store.line(id)), [true]);
-  await queue.close();
-});
-
-test('a receipt that rewrites skip_extract cannot confirm the batch', async () => {
-  const store = memoryStore();
-  const queue = await new SessionJournal(store, dshCodec, {
-    extractEnabled: true,
-    appendDebounceMs: 0,
-  }).open(id);
-  store.line(id).hooks.push(async (body) => {
-    (body.messages[0] as { skip_extract: boolean }).skip_extract = true;
-  });
-  await assert.rejects(
-    queue.append([asRecord(userText(0))], 0),
-    /skip_extract/,
-    'a flag mismatch fails the append',
-  );
-  assert.deepEqual(
-    rowFlags(store.line(id)),
-    [true],
-    'the flipped row is stored but never confirmed',
-  );
-  assert.equal(queue.next, 0);
-  await assert.rejects(queue.flush(), /skip_extract/, 'the mismatch stays a permanent failure');
-});
-
-test('seed history copied at initialization stays skip_extract=true with extraction on', async () => {
-  const store = memoryStore();
-  const journal = new SessionJournal(store, dshCodec, {
-    extractEnabled: true,
-    appendDebounceMs: 0,
-  });
-  const queue = await journal.create(
-    id,
-    'dsh/v1',
-    { id, createdAt: 1000 },
-    {
-      records: [asRecord(userText(0)), record(1)!],
-    },
-  );
-  await queue.close();
-  assert.deepEqual(
-    rowFlags(store.line(id)),
-    [true, true],
-    'copied initialization history is never extractable',
-  );
-});
-
-test('extraction follows the toggle per instance, and an off instance still reads false rows', async (t) => {
-  const store = memoryStore({ header });
-  const ctx = await mount(t, store, { extractEnabled: true });
-  const persistence = ctx.sessionPersistence;
-  const handle = await persistence.create(header as never);
-  ctx.emit('session/event', { id }, liveUser(0));
-  ctx.emit('session/event', { id }, liveAssistant(1));
-  ctx.emit('session/event', { id }, liveUser(2, '你好', { kind: 'system' }));
-  ctx.emit('session/event', { id }, liveToolCall(3));
-  ctx.emit('session/event', { id }, liveToolResult(4));
-  await handle.flush();
-  assert.deepEqual(rowFlags(store.line(id)), [false, false, true, false, false]);
-
-  // A toggle-off instance reads the same log without recomputing the flags.
-  const events = await new SessionJournal(store, dshCodec).records(id, 0);
-  assert.deepEqual(
-    events.map((item) => [item.seq, item.payload.type]),
-    [
-      [0, 'user/message'],
-      [1, 'assistant/message'],
-      [2, 'user/message'],
-      [3, 'tool/call'],
-      [4, 'tool/result'],
-    ],
-  );
-  assert.equal(
-    (events[1]!.payload.data.message as { content: Array<{ text: string }> }).content[0]!.text,
-    '回答',
-    'the projected assistant text restores from the stored rows',
-  );
-  assert.equal(
-    (events[4]!.payload.data.message as { content: Array<{ text: string }> }).content[0]!.text,
-    'done',
-  );
-  assert.deepEqual(
-    (await handle.read()).events.map((item: { seq: number }) => item.seq),
-    [0, 1, 2, 3, 4],
-  );
-
-  // Fork copies stay skipped; the fork's own new events follow the toggle.
-  const fork = await persistence.forkSession(id, 'fork-session');
-  assert.deepEqual(rowFlags(store.line('fork-session')), [true, true, true, true, true]);
-  await fork.append([liveToolCall(5)] as never);
-  assert.deepEqual(rowFlags(store.line('fork-session')), [true, true, true, true, true, false]);
-  assert.equal(fork.writer!.next, 6, 'the fork tail advanced past its copied history');
-  await handle.close();
-  await fork.close();
-});
-
-test('standalone tool events are authoritative over mixed assistant rows', async () => {
-  const store = memoryStore();
-  const queue = await new SessionJournal(store, dshCodec, {
-    extractEnabled: true,
-    appendDebounceMs: 0,
-  }).open(id);
-  await queue.append(
-    [
-      asRecord(liveToolCall(0)),
-      asRecord(liveToolResult(1)),
-      asRecord({
-        type: 'assistant/message',
-        seq: 2,
-        time: 1002,
-        surfaceOp: 'append',
-        data: {
-          message: {
-            id: 'a2',
-            role: 'assistant',
-            source: { kind: 'model', provider: 'p', model: 'm' },
-            content: [
-              { type: 'text', text: '调用了工具' },
-              { type: 'tool-call', id: 'c0', name: 'run', arguments: '{}' },
-            ],
-          },
-        },
-      }),
-    ],
-    0,
-  );
-  const rows = store.line(id).rows;
-  assert.deepEqual(
-    rows.map((row) => row.skip_extract),
-    [false, false, true],
-    'tool events extract; the assistant row carrying the same call stays skipped',
-  );
-  assert.deepEqual(
-    rows.slice(0, 2).map((row) => JSON.parse(row.meta as string).harness.extract),
-    ['tool-call', 'tool-result'],
-  );
-  assert.deepEqual(
-    (rows[0]!.parts as Array<{ type: string }>).map((part) => part.type),
-    ['text', 'tool_call', 'data'],
-  );
-  assert.equal(
-    (rows[1]!.parts as Array<{ text: string }>)[0]!.text,
-    '[dsh:tool-result id=c0]\ndone',
-  );
-  const events = await new SessionJournal(store, dshCodec).records(id, 0);
-  assert.deepEqual(
-    events.map((item) => item.payload.type),
-    ['tool/call', 'tool/result', 'assistant/message'],
-  );
-  assert.equal(
-    (events[1]!.payload.data.message as { content: Array<{ text: string }> }).content[0]!.text,
-    'done',
-    'history reads restore the full result without the copy',
-  );
-  await queue.close();
-});
-
-test('the type whitelist selects independently and skips unselected events', async () => {
-  const store = memoryStore();
-  const queue = await new SessionJournal(store, dshCodec, {
-    extractEnabled: true,
-    extractTypes: ['tool/call'],
-    appendDebounceMs: 0,
-  }).open(id);
-  await queue.append(
-    [asRecord(liveToolCall(0)), asRecord(liveToolResult(1)), asRecord(userText(2))],
-    0,
-  );
-  const rows = store.line(id).rows;
-  assert.deepEqual(
-    rows.map((row) => row.skip_extract),
-    [false, true, true],
-    'only the selected type extracts',
-  );
-  assert.equal(
-    JSON.parse(rows[1]!.meta as string).harness.extract,
-    undefined,
-    'unselected events carry no extraction copy',
-  );
-  await queue.close();
-});
-
-test('an empty whitelist keeps every row skipped without copies', async () => {
-  const store = memoryStore();
-  const queue = await new SessionJournal(store, dshCodec, {
-    extractEnabled: true,
-    extractTypes: [],
-    appendDebounceMs: 0,
-  }).open(id);
-  await queue.append([asRecord(userText(0)), asRecord(liveToolCall(1))], 0);
-  const rows = store.line(id).rows;
-  assert.deepEqual(
-    rows.map((row) => row.skip_extract),
-    [true, true],
-  );
-  assert.deepEqual(
-    (rows[1]!.parts as Array<{ type: string }>).map((part) => part.type),
-    ['tool_call', 'data'],
-    'unselected tool events stay exactly as without extraction',
-  );
-  await queue.close();
-});
-
 // ---------------------------------------------------- idle batching window
 
 test('an idle line waits out the batching window and sends the trickle together', async () => {
@@ -2105,92 +1627,4 @@ test('a close drains a running window immediately, sending the trickle as one ba
   } finally {
     vi.useRealTimers();
   }
-});
-
-test('live extraction checks the exact session actor before batching', async (t) => {
-  const store = memoryStore({ header });
-  const ctx = new Context();
-  t.onTestFinished(() => ctx.fiber.dispose());
-  const session = { id };
-  // The mock memoryIdentity binding flips per event, exactly like a host
-  // revoking or re-pointing a session between turns.
-  let actor: string | null = 'owner';
-  const identities = new SessionIdentities({
-    mode: 'provider',
-    actorId: 'ignored-in-provider-mode',
-    assistantId: 'bot',
-    provider: {
-      resolve: async (sessionId: string) =>
-        sessionId === id && actor !== null ? { actorId: actor, assistantId: 'bot' } : undefined,
-    },
-  });
-  await ctx.plugin(
-    DshSessionPersistence,
-    new SessionJournal(store, createDshCodec(), {
-      extractEnabled: true,
-      identity: identities,
-      appendDebounceMs: 0,
-    }),
-  );
-  const mounted = ctx as unknown as TestContext;
-  const handle = await mounted.sessionPersistence.create(header);
-  actor = 'different';
-  mounted.emit('session/event', session, liveUser(0));
-  actor = null;
-  mounted.emit('session/event', session, liveToolCall(1));
-  actor = 'owner';
-  mounted.emit('session/event', session, liveUser(2));
-  await handle.flush();
-  assert.deepEqual(rowFlags(store.line(id)), [true, true, false]);
-  assert.deepEqual(rowIds(store.line(id)), ['hmsg-0', 'hmsg-1', 'hmsg-2']);
-  // The rows keep the writer's fixed identity regardless of the flips above.
-  for (const row of store.line(id).rows) {
-    assert.equal(row.actor_id, 'owner');
-    assert.equal(row.assistant_id, 'bot');
-  }
-});
-
-test('a recalled block survives live DSH validation and replay without becoming user input', async (t) => {
-  const store = memoryStore({ header });
-  const ctx = await mount(t, store, { extractEnabled: true });
-  const handle = await ctx.sessionPersistence.create(header);
-  const recalled = createRecallMessage(
-    '[AgentArts memory]\n- [0.90] (semantic) a remembered fact',
-    [
-      memoryRef(
-        {
-          id: 'm1',
-          version: '2026-12-26T00:00:00.000000000Z',
-          score: 0.9,
-          strategyType: 'semantic',
-          content: 'a remembered fact',
-        },
-        0,
-        20,
-      ),
-    ],
-  );
-  ctx.emit('session/event', { id }, { ...liveUser(0), data: recalled });
-  ctx.emit('session/event', { id }, liveUser(1, '[AgentArts memory] literal user text'));
-  await handle.flush();
-  assert.deepEqual(rowFlags(store.line(id)), [true, false]);
-  const { events } = await handle.read();
-  assert.deepEqual(events[0].data, recalled);
-});
-
-test('provider mode never confirms a foreign actor in a receipt or its recovery page', async () => {
-  const store = memoryStore({ header });
-  const identity = new SessionIdentities({
-    mode: 'provider',
-    actorId: 'ignored',
-    assistantId: 'bot',
-    provider: { resolve: async () => ({ actorId: 'owner' }) },
-  });
-  const journal = new SessionJournal(store, createDshCodec(), { identity, appendDebounceMs: 0 });
-  const writer = await journal.create(id, 'dsh/v1', header);
-  store.line(id).hooks.push(async (body) => {
-    body.messages[0]!.actor_id = 'wrong';
-  });
-  await assert.rejects(writer.append(records(0)), { code: 'SESSION_MESSAGE_POSITION_CONFLICT' });
-  await assert.rejects(writer.close(), { code: 'SESSION_MESSAGE_POSITION_CONFLICT' });
 });
