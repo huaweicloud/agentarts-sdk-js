@@ -143,6 +143,24 @@ export function trimHistoryEvents(
   return runs.slice(start).flat();
 }
 
+/** Number of run segments in a flat history; a leading fragment counts as one. */
+export function historyRunCount(events: readonly Event[]): number {
+  return historyRuns(events).length;
+}
+
+/**
+ * Keep only the newest `keep` complete runs, dropping any leading fragment.
+ * Storage enforces its own node/size budget on the whole record, which the
+ * retention limits cannot anticipate; the writer retries with fewer runs and
+ * always retains the newest one.
+ */
+export function limitHistoryRuns(events: readonly Event[], keep: number): Event[] {
+  const runs = historyRuns(events);
+  let start = Math.max(0, runs.length - Math.max(1, keep));
+  while (runs.length - start > 1 && runs[start]![0]?.type !== EventType.RUN_STARTED) start++;
+  return runs.slice(start).flat();
+}
+
 function invalidHistory(): never {
   throw new ProtocolHttpError(500, 'INVALID_HISTORY', 'Invalid history result');
 }

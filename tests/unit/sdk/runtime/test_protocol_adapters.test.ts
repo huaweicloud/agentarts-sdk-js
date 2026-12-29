@@ -416,6 +416,26 @@ it('deduplicates A2A messages and rejects reusing AG-UI run ids with different i
   expect((await post(url, '/ag-ui', changed)).status).toBe(409);
 });
 
+it('AGUI text profile returns the active run identifiers on conflict', async () => {
+  const blocked = deferred();
+  const started = deferred();
+  const { url } = await setup(async (_input, context) => {
+    context.emitText('working');
+    started.resolve();
+    await blocked.promise;
+  });
+  const body = aguiInput();
+  const running = await post(url, '/ag-ui', body);
+  await started.promise;
+  const conflict = await post(url, '/ag-ui', body);
+  expect(conflict.status).toBe(409);
+  expect(await conflict.json()).toMatchObject({
+    error: 'RUN_ALREADY_ACTIVE', threadId: 'thread-1', runId: 'run-1',
+  });
+  blocked.resolve();
+  await frames(running);
+});
+
 it('A2A streaming disconnect does not cancel execution; explicit cancel waits for cleanup', async () => {
   const cleaning = deferred(),
     finish = deferred();

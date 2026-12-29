@@ -1,5 +1,13 @@
 # @huaweicloud/agentarts-sdk
 
+## 0.0.21
+
+### Patch Changes
+
+- agui
+- Updated dependencies
+  - @huaweicloud/huaweicloud-sdk-agentidentity@0.0.13
+
 ## 0.0.20
 
 ### Patch Changes

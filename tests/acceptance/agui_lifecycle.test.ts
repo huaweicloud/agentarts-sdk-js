@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
-import { AgentArtsRuntimeApp } from 'agentarts-sdk/sdk/runtime';
+import { AgentArtsRuntimeApp, MemoryProtocolStorage } from 'agentarts-sdk/sdk/runtime';
 import {
   EventType, createAguiAgent, type AguiAgentOptions,
 } from '../../packages/agentarts-protocol-agui/src/index.js';
@@ -147,6 +147,12 @@ it('attaches a reconnecting request to a detached run without executing again', 
   expect(conflict.status).toBe(409);
   expect(await conflict.json()).toMatchObject({ error: 'RUN_CONFLICT' });
 
+  const next = await post(base, input('thread', 'run-2', 'hello'));
+  expect(next.status).toBe(409);
+  expect(await next.json()).toMatchObject({
+    error: 'RUN_ALREADY_ACTIVE', threadId: 'thread', runId: 'run-1',
+  });
+
   const attached = await post(base, body);
   const attachedEvents = frames(attached);
   release();
@@ -251,7 +257,15 @@ it('keeps disconnect cancellation and active-run rejection as the default', asyn
   await begun;
   const duplicate = await post(base, body);
   expect(duplicate.status).toBe(409);
-  expect(await duplicate.json()).toMatchObject({ error: 'RUN_ALREADY_ACTIVE' });
+  expect(await duplicate.json()).toMatchObject({
+    error: 'RUN_ALREADY_ACTIVE', threadId: 'thread', runId: 'run-1',
+  });
+
+  const next = await post(base, input('thread', 'run-2', 'hello'));
+  expect(next.status).toBe(409);
+  expect(await next.json()).toMatchObject({
+    error: 'RUN_ALREADY_ACTIVE', threadId: 'thread', runId: 'run-1',
+  });
 
   abort.abort();
   await vi.waitFor(() => expect(failed).toBe(true), { timeout: 5000 });
@@ -263,6 +277,36 @@ it('keeps disconnect cancellation and active-run rejection as the default', asyn
     outcome: { type: 'cancelled' },
   });
   expect(executions).toBe(1);
+});
+
+it('returns active run identifiers when another instance owns the thread', async () => {
+  const storage = new MemoryProtocolStorage();
+  const options = { storage, namespace: 'shared-thread' };
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const begun = new Promise<void>((resolve) => { started = resolve; });
+  const execute: AguiAgentOptions['execute'] = async (_input, context) => {
+    context.emitText('working');
+    started();
+    await Promise.race([
+      gate,
+      new Promise<void>((resolve) => context.signal.addEventListener('abort', () => resolve(), { once: true })),
+    ]);
+  };
+  const first = await aguiServer(execute, options);
+  const second = await aguiServer(execute, options);
+
+  const running = await post(first.base, input('thread', 'run-1', 'hello'));
+  await begun;
+  const conflict = await post(second.base, input('thread', 'run-2', 'hello'));
+  expect(conflict.status).toBe(409);
+  expect(await conflict.json()).toMatchObject({
+    error: 'RUN_ALREADY_ACTIVE', threadId: 'thread', runId: 'run-1',
+  });
+
+  release();
+  await running.text();
 });
 
 it('stops an active run with the managed-chat-compatible envelope', async () => {

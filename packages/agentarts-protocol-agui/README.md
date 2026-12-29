@@ -35,6 +35,15 @@ keeps its historical `messages` field, but each entry is an AG-UI event object
 `RUN_FINISHED`, and so on). A client can reduce the returned events with the
 same AG-UI reducer it uses for live runs.
 
+The built-in log adds a message-only `input` projection to each recorded
+`RUN_STARTED`, so the AG-UI reducer can restore user messages while replaying
+history. The live stream is unchanged. The projection contains `threadId`,
+`runId`, the run input's `messages`, and empty `tools`/`context`; it omits
+`state`, `resume` and `forwardedProps`. Reducers merge `RUN_STARTED.input.messages`
+by message id, so clients that send the full conversation again do not see
+duplicates. Providers returned by `readHistory` should include equivalent input
+messages when history consumers need the user turns.
+
 ```http
 GET /ag-ui/history?threadId=<id>&pageIdx=1&pageSize=20
 Authorization: Bearer <token>
@@ -43,7 +52,19 @@ Authorization: Bearer <token>
 ```json
 {
   "messages": [
-    { "type": "RUN_STARTED", "threadId": "...", "runId": "...", "protocolVersion": "1.0" },
+    {
+      "type": "RUN_STARTED",
+      "threadId": "...",
+      "runId": "...",
+      "protocolVersion": "1.0",
+      "input": {
+        "threadId": "...",
+        "runId": "...",
+        "messages": [{ "id": "...", "role": "user", "content": "..." }],
+        "tools": [],
+        "context": []
+      }
+    },
     { "type": "TEXT_MESSAGE_START", "messageId": "...", "role": "assistant" },
     { "type": "TEXT_MESSAGE_CONTENT", "messageId": "...", "delta": "..." },
     { "type": "TEXT_MESSAGE_END", "messageId": "..." },
@@ -75,7 +96,12 @@ Authorization: Bearer <token>
 - One event log is one storage record. `maxHistoryMessages` (default 1000, the
   number of event entries) and `maxHistoryBytes` (default 2 MiB) drop the oldest
   complete runs when the log outgrows its budget; 0 keeps every entry. The newest
-  run, including its terminal event, is always kept.
+  run, including its terminal event, is always kept. The recorded `RUN_STARTED`
+  input projection counts toward these budgets; clients resending the whole
+  conversation make trimming happen sooner. Storage also enforces its own node
+  and size budget on the whole record; when a write is rejected there, the
+  oldest runs are shed until it fits (down to only the newest run), so history
+  keeps recording new runs instead of freezing.
 - Pass `readHistory` (or its alias `history`) to read authoritative history from
   another service, such as a host session store. The callback receives the
   validated query and the verified identity/session context and returns either a
@@ -161,6 +187,17 @@ run and replay its retained events from the start, then continue streaming. A
 full AG-UI input must still match the original normalized fingerprint;
 `replayByRunId` allows a `{ threadId, runId }` attach target with its relaxed
 fingerprint check. Attaching never calls `execute` again.
+
+When a request cannot join the active run (attachment is disabled, or it uses a
+different `runId`), the conflict response identifies that run:
+
+```json
+{ "error": "RUN_ALREADY_ACTIVE", "threadId": "t-1", "runId": "r-1" }
+```
+
+The caller can pass these identifiers to `POST {path}/stop` to cancel it. The
+legacy text adapter returns the same identifiers for an active
+`threadId`+`runId` request.
 
 The live event window keeps up to 8192 events; its byte limit is the greater of
 `maxOutputBytes` and 512 KiB. If an attaching client falls behind that window,
