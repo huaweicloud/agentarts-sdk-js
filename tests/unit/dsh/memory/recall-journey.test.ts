@@ -73,7 +73,9 @@ test('recall injects a memory returned by the stub data plane', async () => {
     assert.ok(Object.isFrozen(injected));
     assert.match(injected.content[0].text, /AgentArts memory/);
     assert.match(injected.content[0].text, /TypeScript/);
-    assert.match(injected.content[0].text, /0\.91/);
+    // Scoreless task fragments: the strategy tag renders, the score does not.
+    assert.match(injected.content[0].text, /\(user_preference\)/);
+    assert.doesNotMatch(injected.content[0].text, /\[0\.91\]/);
 
     assert.equal(stub.requests.length, 1);
     const [request] = stub.requests;
@@ -242,9 +244,11 @@ test('the tools are registered and render hits', async () => {
     assert.equal(value.results[0].strategy_type, 'user_preference');
 
     // Official ToolDefinition contract: output.render returns content blocks.
+    // Scoreless render: the strategy tag stays, the bracketed score is gone.
     const blocks = search.output!.render!({ query: 'typescript' }, value);
     assert.equal(blocks[0]!.type, 'text');
-    assert.match(blocks[0]!.text, /0\.77/);
+    assert.match(blocks[0]!.text, /\(user_preference\)/);
+    assert.doesNotMatch(blocks[0]!.text, /\[0\.77\]/);
   } finally {
     await stub.close();
   }

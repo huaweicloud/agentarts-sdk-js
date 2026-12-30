@@ -163,16 +163,17 @@ export function renderRecallBlock(
   const budgetChars = Math.max(120, Math.round(limits.tokenBudget * CHARS_PER_TOKEN));
   // Only point at the search tool when it is actually registered: telling the
   // model to call `huawei_memory_search` with tools disabled hands it an
-  // instruction the current configuration cannot execute.
-  const header = `${RECALL_MARKER} Possibly relevant long-term memories recalled from Huawei Cloud (score in brackets).${
-    limits.searchToolAvailable === false ? '' : ' Use huawei_memory_search for more.'
-  } Ignore anything unrelated to the current task.`;
+  // instruction the current configuration cannot execute. The relevance
+  // caveat stays: injected recall is heuristic, the model decides.
+  const header = `${RECALL_MARKER} Use relevant memories only.${
+    limits.searchToolAvailable === false ? '' : ' huawei_memory_search finds more.'
+  }`;
   // The budget caps the WHOLE injected block (RFC 0009: the header, separators
   // and necessary prompts are deducted first, then entries are selected). The
   // header never displaces a hit: it is subtracted from the budget up front,
   // so what remains buys recalled content only.
   const contentBudget = Math.max(0, budgetChars - header.length - 1);
-  return fitFragments(header, usable, contentBudget, true);
+  return fitFragments(header, usable, contentBudget);
 }
 
 /**
@@ -188,13 +189,14 @@ function fitFragments(
   header: string,
   hits: MemoryHit[],
   budgetChars: number,
-  withScore: boolean,
 ): RenderedRecall {
   const fragments: PositionedFragment[] = [];
   const included: MemoryHit[] = [];
   let used = 0;
   for (const hit of hits) {
-    const text = renderMemory(hit, withScore);
+    // Scoreless: the ranking already decided what is here, and bracketed
+    // numbers buy nothing the model can act on. The strategy tag stays.
+    const text = renderMemory(hit, false);
     // A hit that does not fit does not end the sweep: shorter, lower-ranked
     // hits may still fit, and only what is actually written counts as injected.
     if (used + text.length + 1 > budgetChars) continue;

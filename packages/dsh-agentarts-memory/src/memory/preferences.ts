@@ -18,10 +18,12 @@ export const CHARS_PER_TOKEN = 3;
 /** Candidates the preference read asks the service for (RFC 0005). */
 export const PREFERENCE_TOP_K = 10;
 
-/** Header of the standing-preferences section of an injected message. */
-export const PREFERENCE_HEADER =
-  'Standing user preferences recalled from long-term memory. ' +
-  'Apply them unless the user says otherwise in this turn.';
+/**
+ * Header of the standing-preferences section of an injected message. The
+ * current-turn override is the load-bearing clause: a standing preference
+ * never outranks what the user asks for right now.
+ */
+export const PREFERENCE_HEADER = 'Standing user preferences. Current requests take precedence.';
 
 /**
  * Reply-language preferences: the one family whose values are provably
@@ -155,8 +157,10 @@ export interface RenderedPreference {
 }
 
 /**
- * Render the standing-preferences section. Score prefixes are omitted: the
- * condition-only search carries no meaningful score.
+ * Render the standing-preferences section. Every line renders bare: the
+ * section header already says these are user preferences, so a per-line
+ * `(user_preference)` label repeated under the same header is noise — the
+ * strategyType still rides the refs' presentation metadata.
  *
  * @param hits - preference candidates
  * @param limits - token budget for the section
@@ -176,9 +180,13 @@ export function renderPreferenceBlock(
   const included: MemoryHit[] = [];
   let used = 0;
   for (const hit of selected) {
-    const text = `- (${hit.strategyType || 'user_preference'}) ${hit.content}`;
+    const text = `- ${hit.content}`;
     if (used + text.length + 1 > contentBudget) continue;
-    fragments.push({ text, hit });
+    // The ref's strategyType falls back to user_preference for strategyless
+    // hits: a bare line carries no label, so without this the client's
+    // fallback would project these as the generic "memory" class. Only the
+    // ref changes — `included` keeps the original hit objects untouched.
+    fragments.push({ text, hit: { ...hit, strategyType: hit.strategyType || 'user_preference' } });
     included.push(hit);
     used += text.length + 1;
   }

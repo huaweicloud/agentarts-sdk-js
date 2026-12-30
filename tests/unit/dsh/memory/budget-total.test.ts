@@ -141,8 +141,11 @@ test('both lanes at full budget still respect the single total (RFC 0009)', asyn
           {
             record: {
               id: 't1',
-              // Oversized: never fits what the preference lane leaves.
-              content: '任务记录：' + '历史任务细节超出任务区额度，'.repeat(85),
+              // 100 repeats ≈ 1418 chars: fits the task lane's standalone
+              // share of the total (≈1740 content chars), but never what the
+              // preference section leaves (≈1367) — so it drops only because
+              // the two lanes share ONE budget, and it is skipped whole.
+              content: '任务记录：' + '历史任务细节超出任务区额度，'.repeat(100),
               strategy_type: 'semantic',
             },
             score: 0.91,

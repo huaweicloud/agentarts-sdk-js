@@ -191,7 +191,10 @@ test('the model-facing render is byte-identical with or without dates', async ()
     const withDates = search.output!.render!(args, value);
     const withoutDates = search.output!.render!(Object.freeze({ query: 'other' }), value);
     assert.deepEqual(withoutDates, withDates);
-    assert.match(withDates[0]!.text, /0\.77/);
+    // Scoreless fragment: the strategy tag renders, the 0.77 score does not,
+    // and no wire date leaks into the model-facing text.
+    assert.match(withDates[0]!.text, /\(user_preference\)/);
+    assert.doesNotMatch(withDates[0]!.text, /0\.77/);
     assert.doesNotMatch(withDates[0]!.text, /2026/);
   } finally {
     await stub.close();

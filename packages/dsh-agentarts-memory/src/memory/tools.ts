@@ -113,6 +113,9 @@ function renderSearchOutput(
   }) => Pick<MemoryHit, 'createdAt' | 'updatedAt'> | undefined,
 ): { text: string; refs: MemoryRef[] } {
   const { hits, skipped } = searchOutput(value);
+  // The exact count is the point: "3 matching memories are already in the
+  // current context" tells the model the search matched and everything it
+  // found is visible, distinct from the no-match text below.
   const notice = skipped
     ? `${skipped} matching ${skipped === 1 ? 'memory is' : 'memories are'} already in the current context.`
     : '';
@@ -125,7 +128,7 @@ function renderSearchOutput(
     : hits;
   return renderFragments(
     notice,
-    dated.map((hit) => ({ text: renderMemory(hit), hit })),
+    dated.map((hit) => ({ text: renderMemory(hit, false), hit })),
   );
 }
 

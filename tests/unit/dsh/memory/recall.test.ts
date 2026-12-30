@@ -47,8 +47,10 @@ test('renderRecallBlock drops hits under minScore and orders by score', () => {
   );
   const lines = block.split('\n');
   assert.match(lines[0]!, /AgentArts memory/);
-  assert.match(lines[1]!, /0\.90.*user_preference.*high/);
-  assert.match(lines[2]!, /0\.50.*episodic.*mid/);
+  // Scoreless render: the strategy tag stays, the bracketed number is gone.
+  assert.match(lines[1]!, /- \(user_preference\) high/);
+  assert.doesNotMatch(lines[1]!, /\[/);
+  assert.match(lines[2]!, /- \(episodic\) mid/);
   assert.equal(lines.length, 3, 'low-score hit must be dropped');
   assert.deepEqual(
     included.map((hit) => hit.content),
@@ -128,7 +130,7 @@ test('renderRecallBlock returns positioned refs matching the emitted text (RFC 0
   for (const ref of refs) {
     assert.equal(ref.block, 0);
     assert.ok(ref.start >= 0 && ref.end <= text.length && ref.start < ref.end);
-    assert.ok(text.slice(ref.start, ref.end).startsWith('- ['));
+    assert.ok(text.slice(ref.start, ref.end).startsWith('- ('));
   }
   assert.ok(text.slice(refs[0]!.start, refs[0]!.end).includes('multi\nline fact'));
   assert.equal(refs[0]!.end + 1, refs[1]!.start, 'fragments are contiguous lines');
@@ -325,8 +327,12 @@ test('renderPreferenceBlock omits score prefixes and fits the token budget', () 
     block.length <= 150 * CHARS_PER_TOKEN,
     `whole section ${block.length} chars exceeds budget`,
   );
-  assert.match(block.split('\n')[1]!, /- \(user_preference\)/);
+  // Bare lines under the preferences header: no per-line strategy label
+  // (the header says what these are), no score.
+  assert.match(block.split('\n')[1]!, /^- [^[(]/);
   assert.doesNotMatch(block, /\[0\.90\]/);
   assert.ok(included.length > 1 && included.length < many.length, 'expected truncation');
   assert.equal(included.length, refs.length);
+  // The strategy tag still rides the refs' presentation metadata.
+  assert.equal(refs[0]!.presentation!.strategyType, 'user_preference');
 });
