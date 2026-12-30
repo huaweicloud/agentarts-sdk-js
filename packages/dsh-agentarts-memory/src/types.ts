@@ -32,6 +32,7 @@ export interface ToolRenderBlock {
 export interface ToolDefinition {
   name: string;
   description: string;
+  host?: 'independent';
   parameters: Record<string, unknown>;
   output?: {
     schema: Record<string, unknown>;

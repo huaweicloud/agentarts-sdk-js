@@ -42,7 +42,7 @@
         memory:
           enabled: true
           timeoutMs: 5000
-          rerank: true               # overridden by AGENTARTS_MEMORY_RERANK
+          rerank: false              # default off; true or AGENTARTS_MEMORY_RERANK enables
           recall:
             mode: tool               # auto | tool | off (default: tool)
             timeoutMs: 1000          # search deadline in front of the model

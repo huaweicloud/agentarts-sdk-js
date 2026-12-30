@@ -31,9 +31,11 @@ import { HarnessError } from '@deepseek-ai/dsh-llm';
 
 import {
   harnessMetadata,
+  SessionHistoryUnavailableError,
   SessionSeedPendingError,
   type CreateSeed,
   type DshEventBody,
+  type HistoryReadAccess,
   type SessionHead,
   type JournalRecord,
   type SessionJournal,
@@ -197,6 +199,75 @@ function checkSessionLogThroughHost(
   else throw new Error('No session log validator available in @deepseek-ai/dsh-session');
 }
 
+/** Workspace registry/entity surface needed to restore a resumed session's group. */
+interface WorkspaceLike {
+  id?: string;
+  attachSession(sessionId: string): Promise<void>;
+}
+
+interface WorkspaceRegistryLike {
+  resolveBySession?(sessionId: string): unknown;
+  findByMainDirectory?(path: string): Promise<readonly WorkspaceLike[]>;
+}
+
+/** Payload of the host's `agent/created` event. */
+interface AgentCreatedPayload {
+  agent?: {
+    id?: string;
+    session?: {
+      id?: string;
+      header?: { id?: string; cwd?: string };
+    };
+  };
+  source?: string;
+}
+
+/**
+ * Put a resumed session back under the workspace whose main directory matches
+ * its header cwd.
+ *
+ * Workspace membership is local DSH state and is not part of the session
+ * record stored in AgentArts. A session restored from the cloud therefore
+ * appears in "Ungrouped" even when its original workspace still exists. On
+ * resume (opening or replying to the session), attach it when exactly one
+ * registered workspace starts in the session's directory. Failure is logged
+ * and never blocks the resume.
+ */
+async function reattachResumedSession(
+  ctx: any,
+  agent: AgentCreatedPayload['agent'],
+): Promise<void> {
+  const session = agent?.session;
+  const sessionId =
+    typeof session?.id === 'string'
+      ? session.id
+      : typeof session?.header?.id === 'string'
+        ? session.header.id
+        : '';
+  const cwd = session?.header?.cwd;
+  if (!sessionId || typeof cwd !== 'string' || !cwd) return;
+  try {
+    const registry: WorkspaceRegistryLike | undefined =
+      ctx.get?.('workspaceRegistry') ?? ctx.reflect?.get?.('workspaceRegistry');
+    if (!registry || typeof registry.findByMainDirectory !== 'function') return;
+    if (registry.resolveBySession?.(sessionId) !== undefined) return;
+    const matches = await registry.findByMainDirectory(cwd);
+    if (matches.length !== 1) {
+      if (matches.length > 1) {
+        ctx.logger?.warn?.(
+          `Session ${sessionId} matches ${matches.length} workspaces for '${cwd}'; leaving it ungrouped.`,
+        );
+      }
+      return;
+    }
+    await matches[0]!.attachSession(sessionId);
+  } catch (error) {
+    ctx.logger?.warn?.(
+      `Could not restore workspace grouping for resumed session ${sessionId}: ${String(error)}`,
+    );
+  }
+}
+
 /** The AgentArts-backed implementation of the DSH session persistence interface. */
 export class DshSessionPersistence extends SessionPersistence {
   journal: SessionJournal;
@@ -232,6 +303,10 @@ export class DshSessionPersistence extends SessionPersistence {
             ctx.logger.error(`Session close failed for ${session.id}: ${failureCategory(error)}`),
           );
       }
+    });
+    ctx.on('agent/created', async (payload: AgentCreatedPayload) => {
+      if (payload?.source !== 'resume') return;
+      await reattachResumedSession(ctx, payload.agent);
     });
     ctx.effect(() => async () => {
       this.disposing = true;
@@ -305,16 +380,19 @@ export class DshSessionPersistence extends SessionPersistence {
   async open(
     id: SessionId,
     access: SessionAccess,
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; history?: HistoryReadAccess } = {},
   ): Promise<DshSessionHandle> {
     options.signal?.throwIfAborted();
     if (access === 'write') return this.openWriter(id, () => this.journal.open(id, options.signal));
     this.openingReaders++;
     try {
-      const connection = this.journal.captureConnection();
-      const head = await this.journal.head(id, options.signal, { allowMissing: true, connection });
+      const { history } = options;
+      const connection = history?.connection ?? this.journal.captureConnection();
+      const head = await this.journal.head(id, options.signal, {
+        allowMissing: true, connection, history,
+      });
       if (head === undefined) throw new SessionPersistenceNotFoundError(id);
-      return this.track(id, head, undefined, false, connection);
+      return this.track(id, head, undefined, false, connection, history);
     } finally {
       this.openingReaders--;
     }
@@ -342,7 +420,7 @@ export class DshSessionPersistence extends SessionPersistence {
   }
 
   track(id: SessionId, head: SessionHead, writer?: AppendQueue, deferredSeed = false,
-        connection = writer?.connection): DshSessionHandle {
+        connection = writer?.connection, history?: HistoryReadAccess): DshSessionHandle {
     if (this.disposing) throw new Error('DSH session persistence is closing');
     const runtime = harnessMetadata(head, { allowPendingSeed: deferredSeed });
     if (runtime.format !== 'dsh/v1') throw new Error('Unsupported DSH session format');
@@ -360,6 +438,7 @@ export class DshSessionPersistence extends SessionPersistence {
         this.handles.delete(closed);
         if (this.writers.get(id) === closed) this.writers.delete(id);
       },
+      history,
     );
     this.handles.add(handle);
     if (writer) this.writers.set(id, handle);
@@ -408,9 +487,11 @@ export class DshSessionPersistence extends SessionPersistence {
 
   async stat(
     id: SessionId,
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; history?: HistoryReadAccess } = {},
   ): Promise<SessionPersistenceSnapshot | undefined> {
-    return this.snapshot(id, options.signal, this.journal.captureConnection());
+    const { signal, history } = options;
+    const connection = history?.connection ?? this.journal.captureConnection();
+    return this.snapshot(id, signal, connection, undefined, history);
   }
 
   private async snapshot(
@@ -418,18 +499,30 @@ export class DshSessionPersistence extends SessionPersistence {
     signal: AbortSignal | undefined,
     connection: PinnedConnection | undefined,
     listed?: SessionHead,
+    history?: HistoryReadAccess,
   ): Promise<SessionPersistenceSnapshot | undefined> {
     signal?.throwIfAborted();
     try {
-      const head = await this.journal.head(id, signal, { allowMissing: true, listed, connection });
+      const head = await this.journal.head(id, signal, {
+        allowMissing: true, listed, connection, history,
+      });
       if (head === undefined) return undefined;
+      const header = harnessMetadata(head).header as unknown as SessionHeader;
+      if (history) {
+        try {
+          assertVersion(header);
+        } catch {
+          throw new SessionHistoryUnavailableError();
+        }
+      }
       return {
-        header: harnessMetadata(head).header as unknown as SessionHeader,
+        header,
         revision: SessionPersistenceRevision(head.revision),
         eventCount: head.next_seq,
       };
     } catch (error) {
-      if (error instanceof SessionSeedPendingError || error instanceof SessionIdentityError)
+      if (error instanceof SessionSeedPendingError || error instanceof SessionIdentityError ||
+          error instanceof SessionHistoryUnavailableError)
         return undefined;
       throw error;
     }
@@ -523,6 +616,7 @@ class DshSessionHandle implements SessionHandle {
     deferredSeed: boolean,
     private connection: PinnedConnection | undefined,
     release: (closed: DshSessionHandle) => void,
+    private readonly history?: HistoryReadAccess,
   ) {
     this.journal = journal;
     this.release = release;
@@ -554,6 +648,8 @@ class DshSessionHandle implements SessionHandle {
     ) {
       throw new RangeError('Invalid read range');
     }
+    if (this.history && (length === undefined || (length > 0 && offset < this.inheritedEventCount)))
+      throw new SessionHistoryUnavailableError();
     // Cancelling a read must not cancel writes already accepted by the queue.
     // Origin verdicts resolve inside the queue, so a plain flush already
     // covers them.
@@ -563,12 +659,20 @@ class DshSessionHandle implements SessionHandle {
     // connection live when the read started: a settings switch mid-pagination
     // would otherwise serve page 1 from one Space and page 2 from another,
     // splicing two backends into one history under one contiguity check.
-    const connection = this.journal.captureConnection(this.connection);
-    const head = await this.journal.head(this.id, options.signal, { connection });
-    harnessMetadata(head);
+    const connection = this.history?.connection ?? this.journal.captureConnection(this.connection);
+    const head = await this.journal.head(this.id, options.signal, {
+      connection, history: this.history,
+    });
+    const runtime = harnessMetadata(head);
+    if (this.history && (
+      !isDeepStrictEqual(runtime.header, this.header) ||
+      (runtime.inherited_event_count ?? 0) !== this.inheritedEventCount
+    )) throw new SessionHistoryUnavailableError();
     if (head.next_seq < this.lastCount) throw new Error('Session log regressed');
     this.lastCount = head.next_seq;
-    const raw = await this.journal.records(this.id, offset, length, options.signal, head, connection);
+    const raw = await this.journal.records(
+      this.id, offset, length, options.signal, head, connection, this.history,
+    );
     const events = validateStoredEvents(
       this.header,
       raw.map((r) => r.payload as unknown as SessionEvent),

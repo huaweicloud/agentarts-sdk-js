@@ -34,5 +34,6 @@
     "packages/*/src/**/*.ts",
     "packages/agentarts-sdk/examples/**/*.ts",
     "tests/**/*.ts"
-  ]
+  ],
+  "exclude": ["packages/dsh-agentarts-memory/src/client/**"]
 }

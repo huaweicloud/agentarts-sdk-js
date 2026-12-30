@@ -13,6 +13,7 @@ import {
 import {
   SessionIdentities,
   SessionIdentityError,
+  type MemoryIdentity,
 } from '../shared/identity.js';
 import { MemoryToolOrigin, type OriginVerdict } from '../memory/tool-origin.js';
 import { SessionStoreError } from '../shared/session-store-error.js';
@@ -101,6 +102,29 @@ export interface SessionHead {
   [key: string]: unknown;
   next_seq: number;
   revision: string;
+}
+
+/** Additional checks for a model-facing history read in one workspace. */
+export interface HistoryReadAccess {
+  connection: PinnedConnection;
+  identity: MemoryIdentity;
+  cwd: string;
+}
+
+export class SessionHistoryUnavailableError extends Error {
+  constructor() {
+    super('The source session is unavailable for history reads');
+    this.name = 'SessionHistoryUnavailableError';
+  }
+}
+
+interface HeadOptions {
+  allowMissing?: boolean;
+  connection?: PinnedConnection;
+  history?: HistoryReadAccess;
+  identity?: SessionIdentity;
+  listed?: SessionHead;
+  verifyAccess?: boolean;
 }
 
 /** Options of {@link SessionJournal.create}. */
@@ -696,12 +720,12 @@ export class SessionJournal {
   async head(
     id: string,
     signal?: AbortSignal,
-    options?: { identity?: SessionIdentity; connection?: PinnedConnection; verifyAccess?: boolean },
+    options?: HeadOptions & { allowMissing?: false },
   ): Promise<SessionHead>;
   async head(
     id: string,
     signal: AbortSignal | undefined,
-    options: { allowMissing: true; connection?: PinnedConnection; listed?: SessionHead },
+    options: HeadOptions & { allowMissing: true },
   ): Promise<SessionHead | undefined>;
   async head(
     id: string,
@@ -709,12 +733,13 @@ export class SessionJournal {
     {
       allowMissing = false,
       identity,
-      connection = this.captureConnection(),
       listed,
       verifyAccess = false,
-    }: { verifyAccess?: boolean; listed?: SessionHead; allowMissing?: boolean; identity?: SessionIdentity; connection?: PinnedConnection } = {},
+      history,
+      connection = history?.connection ?? this.captureConnection(),
+    }: HeadOptions = {},
   ): Promise<SessionHead | undefined> {
-    const complete = listed?.meta?.harness?.header &&
+    const complete = !history && listed?.meta?.harness?.header &&
       (this.identities?.mode !== 'provider' || (listed.actor_id && listed.assistant_id));
     let session: SessionHead;
     try {
@@ -731,6 +756,36 @@ export class SessionJournal {
       throw error;
     }
     signal?.throwIfAborted();
+    let probeOffset = 0;
+    if (history) {
+      const harness = session?.meta?.harness;
+      const header = harness?.header as {
+        id?: unknown; cwd?: unknown; createdAt?: unknown; isSeeded?: unknown;
+      } | undefined;
+      const inherited = harness?.inherited_event_count ?? (header?.isSeeded ? undefined : 0);
+      if (
+        session?.id !== id ||
+        session.space_id !== history.connection.target.space ||
+        harness?.storage !== MESSAGE_STORAGE ||
+        harness.format !== this.#codec.format ||
+        header?.id !== id ||
+        header.cwd !== history.cwd ||
+        typeof header.createdAt !== 'number' ||
+        !Number.isSafeInteger(header.createdAt) ||
+        header.createdAt < 0 ||
+        typeof header.isSeeded !== 'boolean' ||
+        typeof inherited !== 'number' ||
+        !Number.isSafeInteger(inherited) ||
+        inherited < 0 ||
+        (inherited !== 0 && !header.isSeeded) ||
+        !this.identities
+      ) throw new SessionHistoryUnavailableError();
+      // Even the count probe avoids reading a fork's inherited prefix.
+      probeOffset = inherited;
+      this.identities.assertOwnership(session, history.identity, id, true);
+      if (!(await this.identities.confirmBinding(id, history.identity)))
+        throw new SessionHistoryUnavailableError();
+    }
     if (session?.id !== id) throw new Error('AgentArts returned a different session ID');
     if (session.meta?.harness?.storage !== MESSAGE_STORAGE) {
       throw new Error('Session is not an AgentArts runtime message Session');
@@ -739,14 +794,18 @@ export class SessionJournal {
       throw new Error('Unsupported AgentArts runtime format');
     }
     // Credential rotation requires a positive owner match even in static mode.
-    if (this.identities && (verifyAccess || this.identities.mode === 'provider')) {
+    if (!history && this.identities && (verifyAccess || this.identities.mode === 'provider')) {
       const bound = identity ?? (await this.identities.resolveWriter(id));
       this.identities.assertOwnership(session, bound, id, true);
     }
-    const { total, items } = await this.listMessages(id, 0, 1, signal, verifyAccess, connection);
-    if (items.length !== Math.min(1, total) || (total && items[0]?.seq !== 1))
+    const { total, items } = await this.listMessages(
+      id, probeOffset, 1, signal, verifyAccess, connection,
+    );
+    if (total < probeOffset) throw new SessionHistoryUnavailableError();
+    if (items.length !== Number(total > probeOffset) ||
+        (items.length && items[0]?.seq !== probeOffset + 1))
       throw new Error('Invalid AgentArts message count probe');
-    if (verifyAccess && total && identity) {
+    if (verifyAccess && items.length && identity) {
       this.identities?.assertOwnership(items[0], identity, id, true);
       this.#codec.decodeMessage(items[0]);
     }
@@ -761,6 +820,7 @@ export class SessionJournal {
     signal?: AbortSignal,
     snapshot?: SessionHead,
     connection = this.captureConnection(),
+    history?: HistoryReadAccess,
   ): Promise<DecodedJournalEvent[]> {
     signal?.throwIfAborted();
     if (!Number.isSafeInteger(offset) || offset < 0 ||
@@ -781,10 +841,17 @@ export class SessionJournal {
       const { items, total } = await this.listMessages(id, offset, limit, signal, false, connection);
       if (total < end || !items.length || items.length > limit)
         throw new Error('Missing AgentArts message page');
-      if (this.identities?.mode === 'provider') {
+      if (history || this.identities?.mode === 'provider') {
         for (const row of items) {
-          if (row.actor_id !== undefined || row.assistant_id !== undefined)
-            this.identities.assertOwnership(row, owner, id);
+          if (history && (
+            !row ||
+            (row.space_id !== undefined && row.space_id !== history.connection.target.space) ||
+            (row.session_id !== undefined && row.session_id !== id) ||
+            harnessMeta(row)?.codec !== this.#codec.format
+          )) throw new SessionHistoryUnavailableError();
+          if (row.actor_id !== undefined || row.assistant_id !== undefined ||
+              (history && (row.actorId !== undefined || row.assistantId !== undefined)))
+            this.identities?.assertOwnership(row, history?.identity ?? owner, id, true);
         }
       }
       const receipt = { count: items.length, messages: items };

@@ -40,6 +40,7 @@ import {
 } from './context.js';
 
 import type { ResolvedMemoryConfig } from './memory-config.js';
+import type { RecallProgress, RecallRun } from './recall-progress.js';
 import type { MemoryHit, SearchBodyOptions } from './search-shape.js';
 import { SearchCache } from './search-cache.js';
 import { SearchCooldown } from './search-throttle.js';
@@ -72,6 +73,12 @@ interface PreStepAgent {
 interface PreStepPayload {
   signal?: AbortSignal;
   step: number;
+  /**
+   * Turn number within the session, when the host supplies one. Optional so
+   * older payloads (and the mocks built on them) keep working; without it no
+   * progress is reported, nothing else changes.
+   */
+  turn?: number;
   agent?: PreStepAgent;
 }
 
@@ -211,6 +218,9 @@ function fitFragments(
  * @returns frozen UserMessage
  */
 export function createRecallMessage(text: string, refs: readonly MemoryRef[] = []): RecallMessage {
+  // The recorded refs are cloned frozen — nested `presentation` included, so
+  // a caller holding the injected message can never rewrite metadata a later
+  // dedup or verification pass trusts.
   const message: RecallMessage = {
     id: randomUUID(),
     role: 'user',
@@ -219,7 +229,18 @@ export function createRecallMessage(text: string, refs: readonly MemoryRef[] = [
       kind: 'agentarts-memory',
       form: 'recall',
       ...(refs.length
-        ? { memories: Object.freeze(refs.map((ref) => Object.freeze({ ...ref }))) }
+        ? {
+            memories: Object.freeze(
+              refs.map((ref) =>
+                Object.freeze({
+                  ...ref,
+                  ...(ref.presentation !== undefined
+                    ? { presentation: Object.freeze({ ...ref.presentation }) }
+                    : {}),
+                }),
+              ),
+            ),
+          }
         : {}),
     },
   };
@@ -238,6 +259,9 @@ export function createRecallMessage(text: string, refs: readonly MemoryRef[] = [
  * @param context - shared view of committed recall and search messages
  * @param identities - the plugin's platform-identity policy
  * @param cooldown - the search cooldown shared with the explicit search tool
+ * @param progress - optional live publisher of this turn's search activity;
+ *   reported only for admitted, identity-validated turns, and only when an
+ *   actual cache-miss search begins — it can never delay or fail a recall
  */
 export function applyRecall(
   ctx: CordisContext,
@@ -246,11 +270,14 @@ export function applyRecall(
   context: RecallContext,
   identities: SessionIdentities,
   cooldown: SearchCooldown = new SearchCooldown(),
+  progress?: RecallProgress,
 ): () => void {
   /** Identity + full search options → hits (RFC 0002), behind the TTL cache. */
   const cache = new SearchCache(config.recall.cacheMs);
   // Parked scopes skip the request entirely — recall never waits on a
-  // cooldown, it just goes without memory for one turn.
+  // cooldown, it just goes without memory for one turn. Progress reporting
+  // rides a per-call hook into createSearch: it fires only for genuinely
+  // dispatched searches (admitted, body built), carrying the actual query.
   const request = createSearch(ctx, client, cooldown, 'recall search');
 
   const search = async (
@@ -258,15 +285,24 @@ export function applyRecall(
     options: SearchBodyOptions,
     signal: AbortSignal,
     backend: SearchBackend,
+    run?: RecallRun,
   ): Promise<MemoryHit[]> => {
     signal.throwIfAborted();
     const key = backend.namespace + '\n' + SearchCache.key(identity, options);
     const cached = cache.get<MemoryHit>(key);
     if (cached !== undefined) return cached;
-    const hits = await request(identity, options, signal, backend);
-    assertCurrent(client, backend);
-    cache.set(key, hits);
-    return hits;
+    // Transient progress: an actual cache-miss search, reported once it is
+    // genuinely dispatched (past cooldown admission) with the actual query.
+    // The reporting is synchronous in-memory state, so it can neither delay
+    // the search nor fail the turn.
+    return request(identity, options, signal, backend, {
+      started: (query) => run?.started(query),
+      settled: (query) => run?.settled(query),
+    }).then((hits) => {
+      assertCurrent(client, backend);
+      cache.set(key, hits);
+      return hits;
+    });
   };
 
   /** Preference checked-state, per session, identity and namespace (RFC 0005). */
@@ -348,6 +384,10 @@ export function applyRecall(
     if (decision.kind !== 'enter' || payload.step !== 1 || !decision.messages.length)
       return decision;
 
+    // The progress run, once the turn is real: created only after admission,
+    // session and identity checks pass, and finished on every exit below —
+    // including cancellations and errors — so a watch never outlives the turn.
+    let run: RecallRun | undefined;
     try {
       const { agent } = payload;
       const session = agent?.session;
@@ -369,6 +409,8 @@ export function applyRecall(
       const backend = backendOf(client);
       const identity = await within(identities.searchIdentity(sessionId), retrieval);
       if (!identity || retrieval.aborted) return decision;
+      // Identity-validated turn: from here the progress run is keyed and live.
+      run = progress?.begin(sessionId, payload.turn);
 
       // Search the admitted user input only. Other listeners can redact text
       // or append runtime context that must not become a search query.
@@ -393,7 +435,7 @@ export function applyRecall(
               [],
           };
         }
-        return { due: true, hits: await search(identity, options, retrieval, backend) };
+        return { due: true, hits: await search(identity, options, retrieval, backend, run) };
       };
       const loadTask = async () => {
         let query = composeQuery(userText);
@@ -411,6 +453,7 @@ export function applyRecall(
           },
           retrieval,
           backend,
+          run,
         );
       };
       const [preferenceRead, recalled] = await Promise.all([
@@ -527,6 +570,10 @@ export function applyRecall(
     } catch {
       // Degrade silently: recall is an optimisation, never a dependency.
       return decision;
+    } finally {
+      // Every exit — early return, error, cancellation — ends the turn's
+      // progress, closing the watches that waited on it.
+      run?.finish();
     }
   });
   // The listener is returned, not owned by `ctx.effect`: the caller-owned

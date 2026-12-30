@@ -82,6 +82,15 @@ export const ENV_RERANK = 'AGENTARTS_MEMORY_RERANK';
 export const DEFAULT_ACTOR_ID = 'dsh-user';
 
 /**
+ * Shared rerank default: off. Used both when resolving the config row and
+ * when the wire layer meets an unset `rerank`, so the plugin line always
+ * carries an explicit value — the backend's own default (on) never applies.
+ * The row, `AGENTARTS_MEMORY_RERANK=1/true`, or an explicit caller value
+ * still turns reranking on.
+ */
+export const DEFAULT_RERANK = false;
+
+/**
  * Raw, unvalidated config row shape accepted by {@link resolveConfig}. Fields
  * may arrive as plain values or as schemastery volatile references
  * (`{ get() }`); the resolvers unwrap both, so the declared types stay loose.
@@ -138,7 +147,7 @@ function asNumber(value: unknown, key: keyof typeof MEMORY_LIMITS): number {
  * @param env - environment source
  * @param fallback - value when the variable is absent or not boolean-like
  */
-export function resolveRerank(env: Record<string, string | undefined>, fallback = true): boolean {
+export function resolveRerank(env: Record<string, string | undefined>, fallback = DEFAULT_RERANK): boolean {
   const value = asString(env[ENV_RERANK]).toLowerCase();
   if (value === '1' || value === 'true') return true;
   if (value === '0' || value === 'false') return false;
@@ -181,7 +190,7 @@ export function resolveConfig(
     actorId: asString(env[ENV_USER_ID]) || asString(deployment.actorId) || DEFAULT_ACTOR_ID,
     assistantId: asString(deployment.assistantId) || 'dsh',
     timeoutMs: Math.round(asNumber(r.timeoutMs, 'searchTimeoutMs')),
-    rerank: resolveRerank(env, asBool(r.rerank, true)),
+    rerank: resolveRerank(env, asBool(r.rerank, DEFAULT_RERANK)),
     recall: {
       mode: recallMode,
       // Recall sits on the critical path of a turn, so it gets its own short

@@ -1,10 +1,17 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
+import { Context } from '@deepseek-ai/cordis';
 import { mountPersistence } from './mount.js';
 import { SESSION_FORMAT_VERSION, type SessionEvent } from '@deepseek-ai/dsh-session';
 
-import type { MemoryStore } from '../../../../packages/dsh-agentarts-memory/src/persistence/journal.js';
-import { dshCodec } from '../../../../packages/dsh-agentarts-memory/src/persistence/message-codec.js';
+import {
+  SessionHistoryUnavailableError,
+  SessionJournal,
+  type MemoryStore,
+} from '../../../../packages/dsh-agentarts-memory/src/persistence/journal.js';
+import { DshSessionPersistence } from '../../../../packages/dsh-agentarts-memory/src/persistence/session-persistence.js';
+import { createDshCodec, dshCodec } from '../../../../packages/dsh-agentarts-memory/src/persistence/message-codec.js';
+import { SessionIdentities } from '../../../../packages/dsh-agentarts-memory/src/shared/identity.js';
 
 // Guards for DshSessionHandle.read:
 // - cancellation is re-checked after the pending write flush and is honored by
@@ -25,7 +32,7 @@ function events(count: number): SessionEvent[] {
 }
 
 /** A fake data plane recording every listMessages page request. */
-function plane(eventCount: number) {
+function plane(eventCount: number, codec = dshCodec) {
   const pages: Array<{ offset: number; limit: number }> = [];
   const session = {
     id,
@@ -60,7 +67,7 @@ function plane(eventCount: number) {
       const items = events(eventCount)
         .slice(offset, offset + limit)
         .map((event) => ({
-          ...dshCodec.encodeMessage({ type: event.type, payload: event } as never, event.seq, true),
+          ...codec.encodeMessage({ type: event.type, payload: event } as never, event.seq, true),
           seq: event.seq + 1,
         }));
       return { total: eventCount, offset, items };
@@ -156,6 +163,56 @@ test('a full read still fetches the whole history', async (t) => {
     { offset: 0, limit: 100 },
     { offset: 100, limit: 100 },
     { offset: 200, limit: 50 },
+  ]);
+  await handle.close();
+});
+
+test('the history guard skips fork-prefix probes and refuses a changed session header', async (t) => {
+  const identity = { actorId: 'dsh-user', assistantId: 'dsh' };
+  const codec = createDshCodec(identity);
+  const store = plane(50, codec);
+  const connection = {
+    target: { endpoint: new URL('https://memory.example'), space: 'fixture-space' },
+    authentication: ['0'],
+  };
+  const cwd = '/fixture/workspace';
+  let changed = false;
+  const get = store.getSession.bind(store);
+  store.getSession = async (sessionId, signal, pin) => {
+    assert.equal(pin, connection);
+    const data = await get(sessionId, signal, pin);
+    return {
+      ...data,
+      space_id: connection.target.space,
+      actor_id: identity.actorId,
+      assistant_id: identity.assistantId,
+      meta: {
+        harness: {
+          ...data.meta.harness,
+          inherited_event_count: 30,
+          header: { ...header, cwd, isSeeded: true, createdAt: changed ? 1001 : 1000 },
+        },
+      },
+    };
+  };
+  const ctx = new Context();
+  t.onTestFinished(() => ctx.fiber.dispose());
+  await ctx.plugin(DshSessionPersistence, new SessionJournal(store, codec, {
+    identity: new SessionIdentities({ ...identity, mode: 'static' }),
+  }));
+  const options = { history: { cwd, identity, connection } };
+  const persistence = ctx.sessionPersistence as DshSessionPersistence;
+  const handle = await persistence.open(id as never, 'read', options);
+  assert.equal(handle.inheritedEventCount, 30);
+  await assert.rejects(handle.read(29, 2), SessionHistoryUnavailableError);
+  assert.deepEqual((await handle.read(30, 2)).events.map(({ seq }) => seq), [30, 31]);
+  changed = true;
+  await assert.rejects(handle.read(30, 2), SessionHistoryUnavailableError);
+  assert.deepEqual(store.pages, [
+    { offset: 30, limit: 1 },
+    { offset: 30, limit: 1 },
+    { offset: 30, limit: 2 },
+    { offset: 30, limit: 1 },
   ]);
   await handle.close();
 });

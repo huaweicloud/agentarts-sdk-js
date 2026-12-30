@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import type { BasicCredentials } from '@huaweicloud/huaweicloud-sdk-core';
 // Desktop 0.4.0-rc.1 can reload the SDK's CommonJS modules while the ESM
 // import of this base class is still pending. Evaluate it before the SDK
@@ -61,7 +62,7 @@ interface RequestOptions {
   signal?: AbortSignal;
   singleAttempt?: boolean;
   retryAppend?: boolean;
-  pin?: Partial<PinnedConnection>;
+  pin?: PinnedConnection | { target: MemoryTarget };
   checkIdentity?: () => void;
 }
 
@@ -246,6 +247,9 @@ export function resolveMemoryEndpoint(value: string | undefined): URL {
 /** The AgentArts memory data-plane client used by the session journal. */
 export class AgentArtsMemoryClient {
   #generation = 0;
+  // Credential references and IAM credentials can rotate without replacing
+  // the provider. Keep the actual credentials off the connection object.
+  #readCredentials = new WeakMap<PinnedConnection, Credentials>();
 
   get authenticationGeneration(): number {
     return this.#generation;
@@ -353,12 +357,12 @@ export class AgentArtsMemoryClient {
   searchMemories(
     body: RequestBody,
     signal?: AbortSignal,
-    target?: MemoryTarget | null,
+    target?: MemoryTarget | PinnedConnection | null,
   ): Promise<any> {
     return this.#request('POST', '/memories/search', {
       body,
       signal,
-      pin: target ? { target } : undefined,
+      pin: target ? ('target' in target ? target : { target }) : undefined,
     });
   }
 
@@ -384,6 +388,34 @@ export class AgentArtsMemoryClient {
     return { target: this.currentTarget(), authentication: this.authenticationSelection() };
   }
 
+  async captureReadConnection(signal: AbortSignal): Promise<PinnedConnection> {
+    const connection = this.captureConnection();
+    const credentials = await this.#credentialProvider.getCredentials(signal);
+    signal.throwIfAborted();
+    this.#assertConnection(connection);
+    this.#readCredentials.set(connection, { ...credentials });
+    return connection;
+  }
+
+  async confirmReadConnection(connection: PinnedConnection, signal: AbortSignal): Promise<void> {
+    this.#assertConnection(connection);
+    const credentials = await this.#credentialProvider.getCredentials(signal);
+    signal.throwIfAborted();
+    this.#assertConnection(connection);
+    if (!isDeepStrictEqual(this.#readCredentials.get(connection), credentials))
+      throw new MemoryNamespaceSwitchError();
+  }
+
+  #assertConnection(connection: PinnedConnection): void {
+    let current: PinnedConnection;
+    try {
+      current = this.captureConnection();
+    } catch {
+      throw new MemoryNamespaceSwitchError();
+    }
+    if (!sameConnection(connection, current)) throw new MemoryNamespaceSwitchError();
+  }
+
   /**
    * The cooldown/cache namespace of one backend target, as consumed by the
    * memory features: endpoint origin + the space path.
@@ -406,23 +438,19 @@ export class AgentArtsMemoryClient {
     path: string,
     { body, signal, singleAttempt, retryAppend, pin, checkIdentity }: RequestOptions = {},
   ): Promise<any> {
-    const maxAttempts = singleAttempt ? 1 : MAX_ATTEMPTS;
+    const connection = pin && 'authentication' in pin ? pin : undefined;
+    const readCredentials = connection && this.#readCredentials.get(connection);
+    const maxAttempts = singleAttempt || readCredentials ? 1 : MAX_ATTEMPTS;
     const bytes = body === undefined ? undefined : JSON.stringify(body);
     const pinnedTarget = pin?.target ?? this.currentTarget();
     const origin = pinnedTarget.endpoint.origin;
     const namespace = AgentArtsMemoryClient.namespaceOf(pinnedTarget);
     const requestPath = namespace.slice(origin.length) + path;
-    const authentication = pin?.authentication ?? this.authenticationSelection();
+    const authentication = connection?.authentication ?? this.authenticationSelection();
+    const expected = { target: pinnedTarget, authentication };
     const checkDispatch = () => {
       signal?.throwIfAborted();
-      let current: PinnedConnection | undefined;
-      try {
-        current = this.captureConnection();
-      } catch {
-        // The new settings may be incomplete or invalid.
-      }
-      if (!sameConnection({ target: pinnedTarget, authentication }, current))
-        throw new MemoryNamespaceSwitchError();
+      this.#assertConnection(expected);
       checkIdentity?.();
     };
     // Retry only what repeating cannot corrupt: idempotent reads, and message
@@ -436,7 +464,7 @@ export class AgentArtsMemoryClient {
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
       try {
-        return await this.#requestOnce(method, origin, requestPath, bytes, signal, checkDispatch);
+        return await this.#requestOnce(method, origin, requestPath, bytes, signal, checkDispatch, readCredentials);
       } catch (error) {
         if (
           !(error instanceof SessionStoreError) ||
@@ -469,10 +497,13 @@ export class AgentArtsMemoryClient {
     bytes: string | undefined,
     signal: AbortSignal | undefined,
     checkDispatch: () => void,
+    readCredentials?: Credentials,
   ): Promise<any> {
     checkDispatch();
     const credentials = await this.#credentialProvider.getCredentials(signal);
     checkDispatch();
+    if (readCredentials && !isDeepStrictEqual(readCredentials, credentials))
+      throw new MemoryNamespaceSwitchError();
     const service = new AgentArtsMemoryService(origin, credentials, signal, checkDispatch);
     try {
       // Use the wire payload to preserve seq, skip_extract and native message parts.

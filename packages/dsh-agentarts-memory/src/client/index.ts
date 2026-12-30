@@ -14,6 +14,7 @@ import {
   type DesktopStorageStatus,
 } from '../shared/connection-check.js';
 import { en, zh, type CopyKey, type Translate } from './locales.js';
+import { registerMemoryViews, type MemoryViewContext } from './memory-views.js';
 import { createSessionRefreshLoop } from './session-directory.js';
 import css from './AgentArtsSettings.module.css';
 
@@ -214,7 +215,7 @@ interface ReactSurface {
 
 declare const require: (id: string) => unknown;
 /** The client build embeds the scoped stylesheet inside the module factory. */
-declare const memorySettingsCss: string;
+declare const agentArtsClientCss: string;
 
 interface ConfigSnapshot {
   status: 'loading' | 'ready' | 'unavailable';
@@ -341,12 +342,10 @@ function MemoryRowConfig(props: SettingsProps): unknown {
 
   if (props.view === 'summary') return h('span', null, summaryLine(value, t));
 
-  const stylesheet = h('style', null, memorySettingsCss);
   if (state.status !== 'ready') {
     return h(
       'div',
       { className: css.settings, 'data-agentarts-memory-settings': '' },
-      stylesheet,
       h(
         'p',
         { className: css.hint, role: 'status' },
@@ -719,7 +718,6 @@ function MemoryRowConfig(props: SettingsProps): unknown {
   return h(
     'form',
     { className: css.settings, 'data-agentarts-memory-settings': '', onSubmit: save },
-    stylesheet,
     !state.writable ? h('p', { className: css.notice, role: 'status' }, t('readOnly')) : null,
     desktop
       ? h(
@@ -878,28 +876,38 @@ async function probePersistenceStatus(): Promise<Readiness> {
   }
 }
 
-export function apply(ctx: {
-  slots: {
-    inject: (name: string, register: () => unknown) => unknown;
-    register: (
-      options: { name: string; key: string; locale: string; inject: () => FormProps },
-      component: typeof MemoryRowConfig,
-    ) => unknown;
-  };
-  configForms: { get: (namespace: string) => ConfigForm; describe?(): SettingsMirror };
-  locale: {
-    register: (
-      namespace: string,
-      dictionaries: Record<string, Record<CopyKey, string>>,
-    ) => () => void;
-  };
-  sessions?: ClientSessions;
-  remote?: ClientRemote;
-  effect: (install: () => () => void) => unknown;
-}, config?: { desktopStorageStatus?: { get(): DesktopStorageStatus | undefined } }): void {
+export function apply(
+  ctx: MemoryViewContext & {
+    inject?(services: readonly string[], apply: (scope: MemoryViewContext) => void): unknown;
+    configForms: { get: (namespace: string) => ConfigForm; describe?(): SettingsMirror };
+    locale: {
+      register: (
+        namespace: string,
+        dictionaries: Record<string, Record<CopyKey, string>>,
+      ) => () => void;
+    };
+    sessions?: ClientSessions;
+    remote?: ClientRemote;
+  },
+  config?: { desktopStorageStatus?: { get(): DesktopStorageStatus | undefined } },
+): void {
   ctx.effect(() => ctx.locale.register(LOCALE, { en, zh }));
+  ctx.effect(() => {
+    if (typeof document === 'undefined' || !document.head) return () => {};
+    const stylesheet = document.createElement('style');
+    stylesheet.dataset.agentartsMemoryStyles = '';
+    stylesheet.textContent = agentArtsClientCss;
+    document.head.append(stylesheet);
+    return () => stylesheet.remove();
+  });
   // The bundle slot provides the view, while both contributions use the same live form.
   const form = ctx.configForms.get(ROW_ID);
+  ctx.inject?.(['uiConversation'], (scope) => {
+    registerMemoryViews(scope, {
+      subscribe: form.subscribe.bind(form),
+      getSnapshot: () => recallChoice(form.getSnapshot().value) === 'auto',
+    });
+  });
 
   ctx.effect(() => {
     const desktop = config?.desktopStorageStatus?.get() !== undefined || 'dshDesktop' in globalThis;

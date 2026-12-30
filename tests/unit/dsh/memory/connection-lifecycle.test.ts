@@ -38,9 +38,17 @@ async function mountCheck(config: DshConfig, services: Record<string, unknown> =
         }) {
           assert.ok(
             route.path === '/api/dsh-agentarts-memory/check' ||
-              route.path === '/api/dsh-agentarts-memory/status',
+              route.path === '/api/dsh-agentarts-memory/status' ||
+              route.path === '/api/dsh-agentarts-memory/recall-progress',
           );
-          assert.deepEqual(route.methods, [route.path.endsWith('/status') ? 'GET' : 'POST']);
+          assert.deepEqual(
+            route.methods,
+            [
+              route.path.endsWith('/status') || route.path.endsWith('/recall-progress')
+                ? 'GET'
+                : 'POST',
+            ],
+          );
           assert.equal(route.requestBody, 'buffered');
           handlers.set(route.path, route.fetch);
         },

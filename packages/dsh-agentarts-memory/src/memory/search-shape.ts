@@ -11,12 +11,26 @@
  * @module dsh-agentarts-memory/memory/search-shape
  */
 
+import { DEFAULT_RERANK } from './memory-config.js';
+
 /** One normalized memory search hit. */
 export interface MemoryHit {
   /** Cloud memory record id, empty when absent. */
   id: string;
   /** Canonical UTC record time, when supplied by the service. */
   version?: string;
+  /**
+   * Record creation time in epoch milliseconds, when the wire carried a valid
+   * `created_at`/`createdAt`. Presentation only — the canonical `version`
+   * string remains the ordering identity.
+   */
+  createdAt?: number;
+  /**
+   * Record update time in epoch milliseconds, when the wire carried a valid
+   * `updated_at`/`updatedAt`. Presentation only — the canonical `version`
+   * string remains the ordering identity.
+   */
+  updatedAt?: number;
   /** The memory text. */
   content: string;
   /** Similarity score, 0 when absent. */
@@ -63,8 +77,10 @@ export function buildSearchBody(options: SearchBodyOptions): Record<string, unkn
   if (options.topK !== undefined) body.top_k = options.topK;
   if (options.minScore !== undefined) body.min_score = options.minScore;
   body.only_actived = true;
-  // Operator-controlled via AGENTARTS_MEMORY_RERANK; the backend default is on.
-  body.rerank = options.rerank === undefined ? true : options.rerank;
+  // Operator-controlled via AGENTARTS_MEMORY_RERANK; the plugin default is off
+  // (shared with the config resolver), and the field is always sent explicitly
+  // so the backend's own default (on) never silently applies.
+  body.rerank = options.rerank === undefined ? DEFAULT_RERANK : options.rerank;
   return body;
 }
 
@@ -79,6 +95,20 @@ function recordTime(value: unknown): string | undefined {
   if (!Number.isFinite(seconds)) return;
   const fraction = (match[2] ?? '').slice(0, 9).padEnd(9, '0');
   return new Date(seconds).toISOString().slice(0, 19) + '.' + fraction + 'Z';
+}
+
+/**
+ * One canonical record time as epoch milliseconds, truncated below the
+ * millisecond. Derived from the canonical string — never re-parsed from the
+ * raw wire value — so the epoch always agrees with the version it accompanies;
+ * the canonical string keeps the sub-millisecond digits that order records.
+ *
+ * @param canonical - output of {@link recordTime}
+ */
+function recordEpochMs(canonical: string | undefined): number | undefined {
+  if (canonical === undefined) return;
+  const ms = Math.floor(Date.parse(canonical));
+  return Number.isFinite(ms) ? ms : undefined;
 }
 
 /**
@@ -107,14 +137,20 @@ export function normalizeHit(raw: unknown): MemoryHit {
           ? holderText
           : '';
 
-  const version =
-    recordTime(record.updated_at ?? record.updatedAt) ??
-    recordTime(record.created_at ?? record.createdAt);
+  // The version prefers the update time and falls back to the creation time,
+  // exactly as before; the epoch fields each report only their own wire field.
+  const updated = recordTime(record.updated_at ?? record.updatedAt);
+  const created = recordTime(record.created_at ?? record.createdAt);
+  const version = updated ?? created;
+  const updatedAt = recordEpochMs(updated);
+  const createdAt = recordEpochMs(created);
   const strategy =
     typeof record.strategy_type === 'string' ? record.strategy_type : record.strategyType;
   return {
     id: typeof record.id === 'string' ? record.id.trim() : '',
     ...(version && { version }),
+    ...(updatedAt !== undefined && { updatedAt }),
+    ...(createdAt !== undefined && { createdAt }),
     // Interior whitespace — including newlines — is preserved: RFC 0001 dedups
     // multi-line bodies by position, not by line prefix. Only the ends trim.
     content: content.trim(),

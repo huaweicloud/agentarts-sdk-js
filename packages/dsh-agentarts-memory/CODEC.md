@@ -114,6 +114,8 @@ raw 行数据段超过 10 片（payload JSON 超过约 100 万字符）时，编
 
 每条引用包含 `id`、`version`、`digest` 和 `contentDigest`。版本为记录更新时间或创建时间，按 UTC 排序，保留九位小数，不可用时为空串。`digest` 为完整渲染行的 SHA-256（UTF-8 输入、Base64 输出）；`contentDigest` 为归一化正文（空白折叠）的同一摘要，所有引用都携带——同 ID 且无版本可比时，仅当可见副本的 `contentDigest` 相同才判定重复，正文变化视为新条目。工具结果替换或投影后，即使原元数据仍在，也只采信仍能匹配当前正文的完整行。消息缺少引用仍可回放。
 
+引用可附带 `presentation` 供界面使用。`contentOffset` 以引用的 `start` 为起点，按 UTF-16 单元定位正文。`strategyType`、`createdAt` 和 `updatedAt` 按记录可用字段写入，时间使用 Unix 毫秒。旧引用缺少这些字段仍可读取，去重仍由位置、版本和摘要决定。
+
 去重索引和读取游标不写入日志。恢复与 fork 只从仍在 DSH surface 上的节点重建，跳过被替换的历史和仅供日志使用的事件。
 
 ## skip_extract 判定

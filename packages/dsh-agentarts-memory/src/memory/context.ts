@@ -27,6 +27,28 @@ export interface MemoryRef {
   start: number;
   /** End offset within that block's text. */
   end: number;
+  /**
+   * Presentation metadata for this reference: where the memory body sits
+   * inside the fragment, plus its type and canonical record times. Purely
+   * additive — the dedup/verification path never reads it, so refs persisted
+   * without it (older builds) verify exactly as before. Set only when the
+   * fragment provably ends with the hit's nonblank content, so the offset is
+   * never a guess; carries no content body of its own.
+   */
+  presentation?: {
+    /**
+     * UTF-16 offset from {@link MemoryRef.start} to where the hit's content
+     * begins within the rendered fragment. Relative on purpose: shifting the
+     * ref (embedding below a prefix) keeps it valid.
+     */
+    contentOffset: number;
+    /** The hit's strategy type, absent when the record carried none. */
+    strategyType?: string;
+    /** Record creation time in epoch ms, absent when the wire carried none. */
+    createdAt?: number;
+    /** Record update time in epoch ms, absent when the wire carried none. */
+    updatedAt?: number;
+  };
 }
 
 function digest(text: string): string {
@@ -44,6 +66,26 @@ export function renderMemory(hit: MemoryHit, withScore = true): string {
     : `- ${tag} ${hit.content}`;
 }
 
+/**
+ * Presentation metadata for one rendered fragment: the offset of the hit's
+ * content suffix, plus type and times. Recorded only where it is provably
+ * exact — a fragment that does not end with the hit's nonblank content says
+ * nothing about where (or whether) that content sits, so it gets nothing.
+ * Presentation-only: no content body, so the persisted ref stays a reference.
+ */
+function presentationOf(hit: MemoryHit, rendered: string): Pick<MemoryRef, 'presentation'> {
+  const content = hit.content;
+  if (content.trim() === '' || !rendered.endsWith(content)) return {};
+  return {
+    presentation: {
+      contentOffset: rendered.length - content.length,
+      ...(hit.strategyType !== '' && { strategyType: hit.strategyType }),
+      ...(hit.createdAt !== undefined && { createdAt: hit.createdAt }),
+      ...(hit.updatedAt !== undefined && { updatedAt: hit.updatedAt }),
+    },
+  };
+}
+
 /** The reference for one exact rendered fragment placed at `start` of block `block`. */
 function refFor(hit: MemoryHit, rendered: string, block: number, start: number): MemoryRef {
   return {
@@ -54,6 +96,7 @@ function refFor(hit: MemoryHit, rendered: string, block: number, start: number):
     block,
     start,
     end: start + rendered.length,
+    ...presentationOf(hit, rendered),
   };
 }
 
@@ -99,7 +142,11 @@ export function renderFragments(header: string, fragments: PositionedFragment[])
   return { text: lines.join('\n'), refs };
 }
 
-/** Shift every ref of a render by a prefix length, for embedding below other text. */
+/**
+ * Shift every ref of a render by a prefix length, for embedding below other
+ * text. `presentation.contentOffset` is relative to `start`, so it shifts
+ * with the ref and needs no adjustment of its own.
+ */
 export function offsetRefs(refs: readonly MemoryRef[], offset: number): MemoryRef[] {
   return refs.map((ref) => ({ ...ref, start: ref.start + offset, end: ref.end + offset }));
 }

@@ -51,7 +51,8 @@ test('buildSearchBody matches the SDK filter shape with active-only filtering', 
     top_k: 3,
     min_score: 0.3,
     only_actived: true,
-    rerank: true,
+    // Unset rerank resolves to the shared plugin default: off, sent explicitly.
+    rerank: false,
   });
 });
 
@@ -154,6 +155,8 @@ test('searchMemories sends the Bearer header and the expected body', async () =>
     assert.equal(request!.body.actor_id, 'dsh-user');
     assert.equal(request!.body.top_k, 5);
     assert.equal(request!.body.min_score, 0.35);
+    // The resolved default (off) reaches the wire, not the backend's own default.
+    assert.equal(request!.body.rerank, false);
   } finally {
     await stub.close();
   }
@@ -162,6 +165,11 @@ test('searchMemories sends the Bearer header and the expected body', async () =>
 test('AGENTARTS_MEMORY_RERANK=0 turns reranking off in the search body', () => {
   const body = buildSearchBody({ query: 'q', rerank: false });
   assert.equal(body.rerank, false);
+});
+
+test('an explicit rerank: true is still sent through to the search body', () => {
+  const body = buildSearchBody({ query: 'q', rerank: true });
+  assert.equal(body.rerank, true);
 });
 
 test('deleteMemory issues a DELETE on the record path', async () => {

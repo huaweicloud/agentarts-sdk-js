@@ -66,6 +66,7 @@ function loadRegistration() {
       props: Record<string, unknown> | null,
       ...children: unknown[]
     ) => ({ type, props, children }),
+    useMemo: <S>(factory: () => S): S => factory(),
     useSyncExternalStore: <S>(_subscribe: unknown, getSnapshot: () => S): S => getSnapshot(),
     useState: <S>(initial: S): [S, (value: S | ((previous: S) => S)) => void] => {
       const slot = hooks[hooksIndex] ?? { value: initial };
@@ -1248,4 +1249,97 @@ test('the registration rebuilds reproducibly', () => {
   // No ESM syntax survives into the registration (esbuild's __export helper
   // name is not the keyword).
   assert.doesNotMatch(code, /(?:^|\n)\s*(?:import|export)\s/);
+});
+
+test('the packaged client connects a memory search and the completed-turn footer to DSH slots', () => {
+  vi.stubGlobal('dshDesktop', {});
+  const { registration, require } = loadRegistration();
+  const client = registration.factory(require) as Exports;
+  const entries = new Map<string, (props: unknown) => Element | null>();
+  const definitions = new Set<unknown>();
+  const memory = { key: 'one', content: 'Preserve the original Space binding.' };
+  let groups: readonly (readonly (typeof memory)[])[] = [[memory]];
+  const turnDataSource = vi.fn(() => ({
+    getSnapshot: () => groups,
+    subscribe: () => () => {},
+  }));
+  const binding = vi.fn((id: string) => ({ id }));
+  client.apply({
+    effect: (install: () => unknown) => install(),
+    inject(services: readonly string[], install: (scope: unknown) => unknown) {
+      assert.deepEqual(services, ['uiConversation']);
+      return install(this);
+    },
+    locale: { register: () => () => {}, getSnapshot: () => ({ active: 'zh' }) },
+    configForms: {
+      get: () => ({
+        getSnapshot: () => ({ value: {} }),
+        subscribe: () => () => {},
+        mutate: () => {},
+      }),
+    },
+    sessions: { binding },
+    uiConversation: {
+      events: {
+        register: (definition: unknown) => {
+          definitions.add(definition);
+          return () => {};
+        },
+      },
+      binding: () => ({ target: () => ({ getSnapshot: () => ({ nodes: { turnDataSource } }) }) }),
+    },
+    slots: {
+      inject(_name: string, register: () => unknown) {
+        const effect = register();
+        if (effect && Symbol.iterator in Object(effect)) Array.from(effect as Iterable<unknown>);
+        return () => {};
+      },
+      register(options: { name: string; key?: string }, view: (props: unknown) => Element | null) {
+        entries.set(options.key ?? options.name, view);
+        return () => {};
+      },
+    },
+  });
+  const footer = entries.get('conversation.chat.turnTail');
+  const search = entries.get('agentarts-memory-search-progress');
+  assert.ok(footer && search);
+  assert.equal(entries.has('huawei_memory_search'), false);
+  assert.equal(definitions.size, 3);
+  const progress = [...definitions].find(definition =>
+    (definition as { kind: string }).kind === 'agentarts-memory-recall-progress') as {
+      buildViewNode(context: unknown): { key: string; visibility: string };
+      match: Record<string, (event: unknown) => unknown>;
+    };
+  assert.ok(progress);
+  assert.equal(progress.match['step/start'], undefined);
+  const firstStep = { turn: 3, step: 1 };
+  const update = { id: '3', role: 'update' };
+  const matchChunk = progress.match['assistant/live-chunk']!;
+  assert.equal(matchChunk({ data: { ...firstStep, chunk: { type: 'usage' } } }), null);
+  assert.equal(matchChunk({ data: { ...firstStep, chunk: { type: 'text-delta' } } }), null);
+  assert.deepEqual(matchChunk({ data: { ...firstStep, chunk: { type: 'block-start' } } }), update);
+  for (const event of ['assistant/message', 'tool/call', 'step/end']) {
+    assert.deepEqual(progress.match[event]!({ data: firstStep }), update);
+  }
+  const seat = {
+    key: 'recall:3', id: '3',
+    start: { event: { seq: 4, data: { turn: 3 } }, location: { kind: 'turn' } },
+  };
+  for (const [state, visibility] of [[true, 'visible'], [false, 'hidden']] as const) {
+    const node = progress.buildViewNode({ ...seat, state });
+    assert.equal(node.key, seat.key);
+    assert.equal(node.visibility, visibility);
+  }
+
+  const owner = { turn: { turn: 3 }, sessionId: 'session-one' };
+  assert.deepEqual((footer(owner)?.children[0] as Element)?.props, { memories: [memory], locale: 'zh' });
+  assert.deepEqual(binding.mock.calls[0], ['session-one']);
+  assert.deepEqual(turnDataSource.mock.calls[0], [3, 'agentarts-memory-references']);
+  groups = [];
+  assert.equal(footer(owner), null);
+
+  assert.deepEqual(search({ node: { data: { queries: ['storage switch'] } } })?.props, {
+    queries: ['storage switch'],
+    locale: 'zh',
+  });
 });

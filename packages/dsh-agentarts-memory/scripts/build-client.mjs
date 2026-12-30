@@ -36,7 +36,7 @@ if (!moduleCode || !stylesheet) throw new Error('Expected client JavaScript and 
 mkdirSync(outdir, { recursive: true });
 const id = '@huaweicloud/dsh-agentarts-memory';
 const registration = `window.__ModuleLoader__.load({id:${JSON.stringify(id)},factory:require=>{var module={exports:{}};var exports=module.exports;
-const memorySettingsCss=${JSON.stringify(stylesheet.text)};
+const agentArtsClientCss=${JSON.stringify(stylesheet.text)};
 ${moduleCode.text}
 ;return module.exports;},meta:()=>({})});
 `;

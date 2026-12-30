@@ -23,6 +23,7 @@
 
 import type { Session } from '@deepseek-ai/dsh-session';
 import { renderFragments, renderMemory, type MemoryRef, type RecallContext } from './context.js';
+import type { MemoryHit } from './search-shape.js';
 import { classifyFailure, MemoryError } from './failure.js';
 import { MEMORY_LIMITS, type ResolvedMemoryConfig } from './memory-config.js';
 import type { SessionIdentities } from '../shared/identity.js';
@@ -74,7 +75,7 @@ interface ToolExec {
 }
 
 /** Validated canonical tool output is the input to both DSH projections. */
-function searchOutput(value: unknown) {
+function searchOutput(value: unknown): { hits: MemoryHit[]; skipped: number } {
   const result = value as {
     already_in_context: number;
     results: Array<{
@@ -97,16 +98,34 @@ function searchOutput(value: unknown) {
  * 0001). `render` and `presentationMeta` both go through here, so the refs
  * always name the same ranges the model actually sees — including the
  * plugin-written "already in context" notice, which never becomes a ref.
+ *
+ * `dates` carries the record times of one call's original hits onto the refs
+ * (`presentation.createdAt`/`updatedAt`), matched by canonical result
+ * identity — id, version and content together, so identical text under
+ * distinct records never swaps times. Positions and digests stay canonical.
  */
-function renderSearchOutput(value: unknown): { text: string; refs: MemoryRef[] } {
+function renderSearchOutput(
+  value: unknown,
+  dates?: (hit: {
+    id: string;
+    version?: string;
+    content: string;
+  }) => Pick<MemoryHit, 'createdAt' | 'updatedAt'> | undefined,
+): { text: string; refs: MemoryRef[] } {
   const { hits, skipped } = searchOutput(value);
   const notice = skipped
     ? `${skipped} matching ${skipped === 1 ? 'memory is' : 'memories are'} already in the current context.`
     : '';
   if (!hits.length && !notice) return { text: 'No matching memory found.', refs: [] };
+  const dated = dates
+    ? hits.map((hit) => {
+        const times = dates(hit);
+        return times ? { ...hit, ...times } : hit;
+      })
+    : hits;
   return renderFragments(
     notice,
-    hits.map((hit) => ({ text: renderMemory(hit), hit })),
+    dated.map((hit) => ({ text: renderMemory(hit), hit })),
   );
 }
 
@@ -130,6 +149,29 @@ export function applyTools(
   cooldown: SearchCooldown,
 ): () => void {
   const search = createSearch(ctx, client, cooldown, 'memory search');
+  /**
+   * Record times of one call's original hits, keyed on the exact validated
+   * arguments object DSH hands to `execute`. DSH snapshots and deep-freezes a
+   * fresh arguments object per invocation (tool pipeline `createExecution`)
+   * and passes that same reference to `render` and `presentationMeta`, so the
+   * key is unique per call in both the direct and the PTC dispatch path — no
+   * cross-call leakage between equal-arguments calls, and an entry cannot
+   * outlive its call. Replay (fresh args, or projection from a persisted
+   * value alone) misses and falls back to the canonical dateless refs.
+   */
+  const timesByArgs = new WeakMap<
+    object,
+    Map<string, Pick<MemoryHit, 'createdAt' | 'updatedAt'>>
+  >();
+  /** Map a canonical result hit to its original record times, by full identity. */
+  const timesFor =
+    (args: object) =>
+    (hit: {
+      id: string;
+      version?: string;
+      content: string;
+    }): Pick<MemoryHit, 'createdAt' | 'updatedAt'> | undefined =>
+      timesByArgs.get(args)?.get(JSON.stringify([hit.id, hit.version ?? '', hit.content]));
   const disposers: Array<() => void> = [];
   try {
     registerTool(ctx, disposers, {
@@ -182,11 +224,19 @@ export function applyTools(
           },
         },
         render(_args: unknown, value: unknown) {
+          // Dates are presentation-only (UI), never model text: the canonical
+          // render stays byte-identical whether or not a call's dates exist.
           const { text } = renderSearchOutput(value);
           return [{ type: 'text', text }];
         },
-        presentationMeta(_args: unknown, value: unknown) {
-          return { agentartsMemory: { memories: renderSearchOutput(value).refs } };
+        presentationMeta(args: unknown, value: unknown) {
+          // A projection with the call's own arguments object recovers the
+          // original hits' record times onto the refs; any other caller —
+          // replay, a foreign or re-parsed args object — misses the WeakMap
+          // and still gets correct refs, just without times.
+          const times =
+            args !== null && typeof args === 'object' ? timesFor(args as object) : undefined;
+          return { agentartsMemory: { memories: renderSearchOutput(value, times).refs } };
         },
       },
       async execute(args: unknown, exec: unknown) {
@@ -200,10 +250,7 @@ export function applyTools(
         // Clamp to the advertised limits: 0, negatives or oversized values
         // would otherwise reach the backend and fail there as a 400.
         const topK = Number.isInteger(raw.top_k)
-          ? Math.min(
-              MEMORY_LIMITS.topK.max,
-              Math.max(MEMORY_LIMITS.topK.min, raw.top_k as number),
-            )
+          ? Math.min(MEMORY_LIMITS.topK.max, Math.max(MEMORY_LIMITS.topK.min, raw.top_k as number))
           : undefined;
         const strategyType = typeof raw.strategy_type === 'string' ? raw.strategy_type : undefined;
 
@@ -235,13 +282,18 @@ export function applyTools(
               'No memory identity is bound to this session; refusing to search',
             );
           }
-          const hits = await search(identity, {
-            query,
-            topK: topK ?? config.recall.topK,
-            minScore: config.recall.minScore,
-            strategyType,
-            rerank: config.rerank,
-          }, timeout, backend);
+          const hits = await search(
+            identity,
+            {
+              query,
+              topK: topK ?? config.recall.topK,
+              minScore: config.recall.minScore,
+              strategyType,
+              rerank: config.rerank,
+            },
+            timeout,
+            backend,
+          );
           timeout.throwIfAborted();
           const { total, fresh } = await within(context.select(session, hits), timeout);
           // The query and the session reads above may span an unbind or a
@@ -257,7 +309,7 @@ export function applyTools(
           }
           timeout.throwIfAborted();
           assertCurrent(client, backend);
-          return {
+          const output = {
             total,
             already_in_context: total - fresh.length,
             results: fresh.map((hit) => ({
@@ -268,6 +320,22 @@ export function applyTools(
               id: hit.id,
             })),
           };
+          // The canonical output carries no record times (its JSON schema
+          // forbids extra fields), so the times ride the WeakMap keyed on
+          // this call's arguments object for `presentationMeta` to find. The
+          // inner key is the JSON [id, version, content] tuple — the full
+          // result identity, unambiguous for any field's characters.
+          if (args !== null && typeof args === 'object') {
+            const times = new Map<string, Pick<MemoryHit, 'createdAt' | 'updatedAt'>>();
+            for (const hit of fresh)
+              if (hit.createdAt !== undefined || hit.updatedAt !== undefined)
+                times.set(JSON.stringify([hit.id, hit.version ?? '', hit.content]), {
+                  ...(hit.createdAt !== undefined && { createdAt: hit.createdAt }),
+                  ...(hit.updatedAt !== undefined && { updatedAt: hit.updatedAt }),
+                });
+            timesByArgs.set(args, times);
+          }
+          return output;
         } catch (error) {
           // The host's cancellation goes back to DSH unchanged — the pipeline
           // recognizes the reason identity or the AbortError name, neither of

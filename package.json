@@ -17,7 +17,7 @@
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "test:protocol": "vitest run --config vitest.protocol.config.ts",
     "test:watch": "vitest",
-    "typecheck": "tsc -p tsconfig.check.json --noEmit",
+    "typecheck": "tsc -p tsconfig.check.json --noEmit && tsc -p packages/dsh-agentarts-memory/tsconfig.client.json",
     "format": "prettier --write \"packages/**/src/**/*.ts\" \"tests/**/*.ts\"",
     "cli": "node packages/agentarts-sdk/dist/cli.js"
   },
@@ -35,6 +35,7 @@
     "@langchain/langgraph": "^1.7.5",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@types/node": "^22.20.5",
+    "@types/react": "~19.3.4",
     "@types/ws": "^8.18.1",
     "commander": "^15.1.0",
     "prettier": "^3.10.1",

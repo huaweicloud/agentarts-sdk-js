@@ -4,6 +4,10 @@ import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
 import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
 
 import { Config, apply } from '../../../../packages/dsh-agentarts-memory/src/index.js';
+import {
+  AgentArtsMemoryClient,
+  MemoryNamespaceSwitchError,
+} from '../../../../packages/dsh-agentarts-memory/src/shared/agentarts-memory-client.js';
 import { CredentialProvider } from '../../../../packages/dsh-agentarts-memory/src/shared/credential-provider.js';
 import type { SessionJournal } from '../../../../packages/dsh-agentarts-memory/src/persistence/journal.js';
 import { pluginSource } from '../../../../packages/dsh-agentarts-memory/src/persistence/session-source.js';
@@ -100,6 +104,63 @@ test('IAM rejects invalid metadata and retries without using configured keys', a
   await assert.rejects(provider.getCredentials(), /incomplete or expired/);
   await assert.rejects(provider.getCredentials(), /incomplete or expired/);
   assert.equal((await provider.getCredentials()).securityToken, 'fixture-token');
+});
+
+test('history pins the resolved credential and Space across requests', async (t) => {
+  const dispatcher = getGlobalDispatcher();
+  const mock = new MockAgent();
+  mock.disableNetConnect();
+  setGlobalDispatcher(mock);
+  t.onTestFinished(async () => {
+    setGlobalDispatcher(dispatcher);
+    await mock.close();
+  });
+
+  const endpoint = new URL('https://memory.example');
+  let apiKey = 'history-key';
+  let space = 'original';
+  const client = new AgentArtsMemoryClient(
+    endpoint, () => space, new CredentialProvider({ resolveApiKey: () => apiKey }),
+  );
+  const signal = AbortSignal.timeout(2_000);
+  const connection = await client.captureReadConnection(signal);
+  mock.get(endpoint.origin).intercept({
+    method: 'POST',
+    path: '/v1/core/spaces/original/memories/search',
+    headers: { authorization: 'Bearer history-key' },
+  }).reply(200, { results: [] });
+  await client.searchMemories({ strategy_type: 'summary' }, signal, connection);
+  mock.assertNoPendingInterceptors();
+
+  apiKey = 'rotated-key';
+  await assert.rejects(client.getSession('prior', signal, connection), MemoryNamespaceSwitchError);
+  await assert.rejects(client.confirmReadConnection(connection, signal), MemoryNamespaceSwitchError);
+  assert.equal(client.authenticationGeneration, 0);
+  apiKey = 'history-key';
+  space = 'switched';
+  await assert.rejects(client.getSession('prior', signal, connection), MemoryNamespaceSwitchError);
+});
+
+test('history discards a read when the IAM runtime token refreshes', async () => {
+  let now = Date.UTC(2026, 11, 11);
+  let token = 'initial-token';
+  const client = new AgentArtsMemoryClient(
+    new URL('https://memory.example'),
+    'fixture-space',
+    new CredentialProvider({
+      authType: 'IAM',
+      now: () => now,
+      fetchMetadata: async () => Response.json(metadata(now + 300_000, token)),
+    }),
+  );
+  const signal = AbortSignal.timeout(2_000);
+  const connection = await client.captureReadConnection(signal);
+  await client.confirmReadConnection(connection, signal);
+  now += 240_000;
+  token = 'refreshed-token';
+  await assert.rejects(client.confirmReadConnection(connection, signal), MemoryNamespaceSwitchError);
+  const refreshed = await client.captureReadConnection(signal);
+  await client.confirmReadConnection(refreshed, signal);
 });
 
 test('plugin defaults to Bearer and signs IAM requests with the metadata token', async (t) => {

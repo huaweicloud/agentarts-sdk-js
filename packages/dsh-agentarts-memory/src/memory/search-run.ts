@@ -26,6 +26,19 @@ export function assertCurrent(client: AgentArtsMemoryClient, backend: SearchBack
   }
 }
 
+/**
+ * Optional per-call activity hook for the recall progress view. `started`
+ * fires only after cooldown admission and request-body preparation
+ * succeeded — a skipped or unparsable search reports nothing; `settled` fires
+ * exactly once per attempt, in the `finally`, whatever the outcome. The
+ * query is the actual `options.query` of the dispatched attempt, when one is
+ * present (the preference lane is condition-only).
+ */
+export interface SearchActivityHook {
+  started(query: string | undefined): void;
+  settled(query: string | undefined): void;
+}
+
 export function createSearch(
   ctx: CordisContext,
   client: AgentArtsMemoryClient,
@@ -33,7 +46,13 @@ export function createSearch(
   label: 'memory search' | 'recall search',
 ) {
   const diagnostics = createDiagnosticLogger(ctx, 'dsh-agentarts-memory');
-  return async (identity: MemoryIdentity, options: SearchBodyOptions, signal: AbortSignal, backend: SearchBackend) => {
+  return async (
+    identity: MemoryIdentity,
+    options: SearchBodyOptions,
+    signal: AbortSignal,
+    backend: SearchBackend,
+    hook?: SearchActivityHook,
+  ) => {
     signal.throwIfAborted();
     assertCurrent(client, backend);
     const admission = cooldown.acquire(backend.namespace, identity);
@@ -41,9 +60,17 @@ export function createSearch(
       // A skipped request must never populate the successful-result cache.
       throw new MemoryError(admission.code, 'memory search is paused briefly after a recent failure; continue with current context and retry later');
     }
+    let reported = false;
     let outcome: SearchOutcome = { kind: 'cancelled' };
     try {
       const body = buildSearchBody({ ...options, actorId: identity.actorId, assistantId: identity.assistantId });
+      // Only a genuinely dispatched search is activity: admission passed and
+      // the wire body is built. Cache hits (skipped before here by the
+      // caller) and cooldown skips never reach this line.
+      if (hook) {
+        reported = true;
+        hook.started(options.query);
+      }
       // Credential resolution can outlive the caller's deadline.
       const payload = await within(client.searchMemories(body, signal, backend.target), signal);
       signal.throwIfAborted();
@@ -63,6 +90,7 @@ export function createSearch(
       );
       throw failure;
     } finally {
+      if (reported) hook?.settled(options.query);
       admission.report(outcome);
     }
   };

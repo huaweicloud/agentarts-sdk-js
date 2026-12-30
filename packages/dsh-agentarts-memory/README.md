@@ -139,7 +139,7 @@ dsh --profile tui
 | `HUAWEICLOUD_SDK_MEMORY_API_KEY`       | `apiKey`          | `authType: API_KEY` 时必填；`apiKeyEnv` 引用名（默认此变量）或字面量 `apiKey`，字面量优先    |
 | `HUAWEICLOUD_SDK_REGION`               | —                 | IAM 签名区域，未设置时依次读取 `HUAWEICLOUD_REGION`、`OS_REGION_NAME`，默认 `cn-southwest-2` |
 | `AGENTARTS_MEMORY_USER_ID`             | `actorId`         | 仅在 `static` 模式下指定用户                                                                 |
-| `AGENTARTS_MEMORY_RERANK`              | `memory.rerank`   | 开启或关闭检索重排，默认开启                                                                 |
+| `AGENTARTS_MEMORY_RERANK`              | `memory.rerank`   | 开启或关闭检索重排，默认关闭；设为 `true`/`1` 或配置 `memory.rerank: true` 开启              |
 | `DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED` | `extract.enabled` | 开启或关闭记忆提取，默认开启                                                                 |
 | `DSH_AGENTARTS_MEMORY_EXTRACT_TYPES`   | `extract.types`   | 用英文逗号分隔的事件类型                                                                     |
 
@@ -151,7 +151,7 @@ dsh --profile tui
 
 记忆提取默认开启，记忆库按策略从符合条件的新消息中提取记忆。将 `extract.enabled` 设为 `false` 或设置环境变量 `DSH_AGENTARTS_MEMORY_EXTRACT_ENABLED=false` 可关闭提取。接收事件时确定可提取范围。写入前关闭提取或缩小类型范围会进一步限制提取。重新开启不会放开之前排队的事件。
 
-`extract.types` 可包含 `user/message`、`assistant/message`、`tool/call` 和 `tool/result`。省略时选择用户消息和助手回复，空列表 `[]` 跳过全部类型。未知类型会导致插件启动失败。**工具参数和结果可能包含敏感信息**，选择工具事件时请确认符合记忆库策略。插件自身注册的记忆工具（`huawei_memory_search`、`huawei_memory_save`）的调用与结果始终跳过提取，避免检索输出被再次当作新事实；无法确认工具来源的结果也会保留在日志中并跳过提取。具体条件见 [EXTRACTION.md](EXTRACTION.md)。
+`extract.types` 可包含 `user/message`、`assistant/message`、`tool/call` 和 `tool/result`。省略时选择用户消息和助手回复，空列表 `[]` 跳过全部类型。未知类型会导致插件启动失败。**工具参数和结果可能包含敏感信息**，选择工具事件时请确认符合记忆库策略。插件自身注册的工具（`huawei_memory_search`、`huawei_memory_save`、`huawei_session_history`）的调用与结果始终跳过提取，避免检索输出被再次当作新事实；无法确认工具来源的结果也会保留在日志中并跳过提取。具体条件见 [EXTRACTION.md](EXTRACTION.md)。
 
 ### 检索和召回
 
@@ -164,6 +164,8 @@ dsh --profile tui
 | `off`                | 关闭自动召回和记忆提示，已启用的工具仍可调用                                   |
 
 `memory.tools.enabled` 默认为 `true`。关闭工具后，`auto` 模式仍可自动召回。检索工具 `huawei_memory_search` 返回命中总数 `total`、当前上下文已有的条数 `already_in_context` 和剩余结果 `results`。自动召回和检索都会跳过上下文中已有的同版本记忆；多行记忆按其在消息文本中的位置与摘要校验，被截断或改写的条目允许再次召回。`huawei_memory_save` 返回 `saved: false`，不会保存记忆。
+
+Desktop/Web 的聊天视图在用户消息下方显示「正在回忆」和正在检索的关键词。自动检索快速结束时，界面可能只短暂显示「正在回忆」。回答结束后，实际加入本轮上下文的记忆汇总在回答下方的「本轮引用」中，没有新增引用时省略这行。展开后，每条预览一行，可展开被截断的正文。类型与记录时间按可用字段显示，历史引用随会话回放。
 
 自动召回、偏好读取和检索工具都只向服务端请求活跃记忆（`only_actived=true`）。服务端拒绝该条件时，插件不会放宽过滤后重试。如果你在其他地方停用了记忆，自动召回在缓存过期前仍可能使用旧结果。将 `memory.recall.cacheMs` 设为 `0` 可关闭缓存。插件不会撤回已写入对话的内容。
 
@@ -193,6 +195,16 @@ dsh --profile tui
 | `memory.recall.tokenBudget`           | 600    | 单次召回注入的整体预算（估算 token 数），标题先扣除，余下分给命中内容；最小 120 |
 | `memory.recall.preferenceTokenBudget` | 150    | 偏好区额度（估算 token 数，含区头；受总预算约束，两段合计不超过 tokenBudget），0 关闭偏好加载 |
 | `memory.recall.cacheMs`               | 60000  | 自动召回的查询缓存时间（毫秒），0 表示每次重新查询           |
+
+### 查找 AgentArts 云端会话历史
+
+启用 AgentArts 会话存储和 `memory.tools.enabled` 后，模型可用 `huawei_session_history` 按主题找历史会话，或用已知的会话 ID 点读。两种调用分别为 `{"query":"上次讨论的队列限制"}` 和 `{"session_id":"…","offset":32,"limit":8}`。初次默认读取尾部 8 个事件，每个窗口最多 24 个。返回的序号和前后分页位置指向同一个 DSH 会话。结果展示事件的正文或事件数据，长事件会按输出预算截断。
+
+主题查询用当前连接的凭据搜索活跃的 `summary` 记忆。凭据和服务端策略决定可见范围。默认摘要可按 `session_id` 合并而省略顶层 `actor_id`，所以这条查询只按摘要类型请求候选，接着验证来源 Session 的归属。仅采信同一 Space、明确按单会话隔离的 `record.session_id`。已知 ID 可以直接进入原始事件的读取路径。参见 [搜索记忆](https://support.huaweicloud.com/api-agentarts/SearchCoreSpaceMemories.html) 和 [数据面 IAM 授权](https://support.huaweicloud.com/api-agentarts/Permission6.html)。
+
+历史读取要求来源在当前工作目录内、属于同一 Actor 和 Assistant，且当前凭据可读其 DSH 会话与消息。Session 专用 API Key 即使能查到相关长期记忆，原始消息权限仍限于它绑定的会话。凭据、连接或身份在查询期间变化时，丢弃尚未返回的结果。返回内容来自已校验的原始事件；摘要仅用于定位。fork 只从子会话自身的事件开始返回。参见 [Session Key 权限](https://support.huaweicloud.com/api-agentarts/CreateCoreSpaceSession.html)。
+
+无摘要匹配、来源会话不可读、上游服务失败会分别报告。新会话、未抽取摘要的旧会话或摘要尚未可检索的会话，仍可凭 ID 尝试点读。这条工具调用只使用摘要检索、会话点查和有界消息读取。宿主的侧栏列表与后台索引维护各自按原有入口运行。
 
 ## 按会话设置用户身份
 

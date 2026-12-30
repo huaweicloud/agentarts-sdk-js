@@ -40,7 +40,9 @@ import {
 } from './memory/memory-config.js';
 import { RecallContext } from './memory/context.js';
 import { applyRecall } from './memory/recall.js';
+import { installRecallProgress } from './memory/recall-progress.js';
 import { TOOLS_PROMPT, applyTools, MEMORY_TOOL_NAMES } from './memory/tools.js';
+import { SESSION_HISTORY_TOOL_NAME, applySessionHistoryTool } from './memory/session-history.js';
 import { SearchCooldown } from './memory/search-throttle.js';
 import { MemoryToolOrigin } from './memory/tool-origin.js';
 import { DshSessionPersistence } from './persistence/session-persistence.js';
@@ -318,6 +320,10 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     extractTypes: () => readExtraction().extractTypes,
   });
   const recallContext = new RecallContext();
+  // Lazy: the progress publisher installs only when memory is (or becomes)
+  // enabled, so the master switch registers nothing at all; once installed it
+  // keeps the plugin lifetime regardless of later mode switches.
+  let recallProgress: ReturnType<typeof installRecallProgress> | undefined;
   // Share the cooldown across policy changes and both search entry points.
   const cooldown = new SearchCooldown();
   const recallScope: { dispose?: Dispose | void } = {};
@@ -328,6 +334,10 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     toolsActive = false;
     const memoryConfig = readMemoryConfig();
     if (!memoryConfig.enabled) return;
+    // Outside the inner ctx.effect, installed only for the auto-recall mode
+    // (a tool-only profile needs no progress endpoint): once installed the
+    // service keeps the plugin lifetime across later settings rounds.
+    if (memoryConfig.recall.mode === 'auto') recallProgress ??= installRecallProgress(ctx);
 
     // Nested Cordis registrations outlive the effect unless we dispose them
     // explicitly. One stack collects every registration of this round; a
@@ -341,20 +351,37 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
         if (memoryConfig.tools.enabled) {
           teardown.push(applyTools(ctx, client, memoryConfig, recallContext, identities, cooldown));
           toolsActive = true;
-          journal.toolOrigin ??= new MemoryToolOrigin(MEMORY_TOOL_NAMES, () => toolsActive);
+          const historyTool = applySessionHistoryTool(
+            ctx, client, memoryConfig, identities, journal,
+          );
+          if (historyTool) teardown.push(historyTool);
+          journal.toolOrigin ??= new MemoryToolOrigin(
+            [...MEMORY_TOOL_NAMES, SESSION_HISTORY_TOOL_NAME],
+            () => toolsActive,
+          );
           const systemPrompt = ctx.get?.('systemPrompt') as SystemPromptRegistry | undefined;
           if (memoryConfig.recall.mode !== 'off' && systemPrompt?.section) {
             const section = systemPrompt.section({
               name: 'tool:agentarts_memory',
               order: PROMPT_ORDER,
-              text: toolSectionText(memoryConfig),
+              text: toolSectionText(memoryConfig) + (historyTool
+                ? ' Use huawei_session_history for prior sessions stored in AgentArts. Search by topic or read a known session ID, then use the returned offsets to inspect more events.'
+                : ''),
             });
             if (typeof section === 'function') teardown.push(section as () => void);
           }
         }
         if (memoryConfig.recall.mode === 'auto') {
           teardown.push(
-            applyRecall(ctx, client, memoryConfig, recallContext, identities, cooldown),
+            applyRecall(
+              ctx,
+              client,
+              memoryConfig,
+              recallContext,
+              identities,
+              cooldown,
+              recallProgress,
+            ),
           );
         }
       } catch (error) {

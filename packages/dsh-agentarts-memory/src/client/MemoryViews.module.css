@@ -1,0 +1,37 @@
+/* An empty recall seat must not contribute transcript spacing. */
+:global([data-chat-flow-kind='agentarts-memory-recall-progress']):not(:has(.recallInFlow)) {
+  display: none;
+}
+
+/* The turn/start seat precedes both the submission echo and its durable
+   replacement. Move visible progress past the prompt and keep DSH's running
+   status and queued steering below it. The host still owns DOM order. */
+:global([data-chat-flow-kind='agentarts-memory-recall-progress']):has(.recallInFlow):has(
+    ~ :is([data-submission-echo]:not([data-pending-steering]), [data-chat-flow-kind='user'])
+  ) {
+  order: 1;
+
+  & ~ [data-chat-running],
+  & ~ [data-chat-running] ~ [data-pending-steering] {
+    order: 2;
+  }
+}
+
+.referenceInFlow {
+  user-select: text;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .referenceInFlow {
+    animation: revealReference 120ms ease-out both;
+  }
+}
+
+@keyframes revealReference {
+  from {
+    opacity: 0.72;
+  }
+  to {
+    opacity: 1;
+  }
+}

@@ -22,7 +22,7 @@ test('resolveConfig fills every default', () => {
   assert.equal(config.spaceId, '');
   assert.equal(config.actorId, 'dsh-user');
   assert.equal(config.endpoint, '');
-  assert.equal(config.rerank, true);
+  assert.equal(config.rerank, false);
   assert.deepEqual(
     { ...config.recall },
     {
@@ -109,9 +109,18 @@ test('resolveRerank accepts only the documented boolean spellings', () => {
   assert.equal(resolveRerank({ [ENV_RERANK]: 'TRUE' }), true);
   assert.equal(resolveRerank({ [ENV_RERANK]: '0' }), false);
   assert.equal(resolveRerank({ [ENV_RERANK]: 'False' }), false);
-  assert.equal(resolveRerank({}), true);
+  // The built-in default is off since the review; the env spellings still win.
+  assert.equal(resolveRerank({}), false);
+  assert.equal(resolveRerank({}, true), true);
   assert.equal(resolveRerank({}, false), false);
   assert.equal(resolveRerank({ [ENV_RERANK]: 'yes' }, false), false);
+});
+
+test('rerank defaults to off while an explicit row or environment still wins', () => {
+  assert.equal(resolveConfig({}, {}).rerank, false);
+  assert.equal(resolveConfig({ rerank: true }, {}).rerank, true);
+  assert.equal(resolveConfig({ rerank: true }, { [ENV_RERANK]: '0' }).rerank, false);
+  assert.equal(resolveConfig({ rerank: false }, { [ENV_RERANK]: '1' }).rerank, true);
 });
 
 test('resolveConfig keeps explicit switches and clamps numbers', () => {
