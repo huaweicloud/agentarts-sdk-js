@@ -372,6 +372,125 @@ test('pagination continues with session_id and offset, bounded per window', asyn
   assert.equal(floored.sessions[0].offset, 4);
 });
 
+test('mixed stored events project only text and page by raw positions', async (t) => {
+  const plane = dataPlane();
+  const run = await mount(t, plane);
+  const secret = 'SECRET_MARK';
+  const stored = (seq: number, type: string, data: Record<string, unknown>, extra = {}) =>
+    ({ type, seq, time: 1000 + seq, data, ...extra }) as unknown as SessionEvent;
+  const content = (text: string) => [{ type: 'text', text }];
+  const append = { surfaceOp: 'append' };
+  const modelContent = (seq: number, blocks: unknown[], stream: unknown[] = []) =>
+    stored(seq, 'assistant/message', {
+      turn: 0,
+      step: 0,
+      message: {
+        id: `a${seq}`,
+        role: 'assistant',
+        source: { kind: 'model', provider: 'test-provider', model: 'test-model' },
+        content: blocks,
+      },
+      stream,
+    }, append);
+
+  const mixed: SessionEvent[] = [
+    stored(0, 'request/header', {
+      header: {
+        config: { provider: 'test-provider', model: 'test-model' },
+        tools: [{ name: 'legacy_tool', description: secret }],
+      },
+      reason: 'initial',
+    }),
+    userEvent(1, 'real user question'),
+    stored(2, 'user/message', {
+      id: 'u2', role: 'user', source: { kind: 'agentarts-memory', form: 'recall' }, content: content(secret),
+    }, append),
+    modelContent(3, [
+      { type: 'reasoning', text: secret },
+      { type: 'text', text: 'assistant reply' },
+      { type: 'tool-call', id: 'c1', name: 'hidden', arguments: secret },
+    ], [{ type: 'reasoning-delta', text: secret }]),
+    stored(4, 'tool/call', {
+      turn: 0, step: 0, callId: 'c1', name: 'read_file', arguments: '{"path":"a.ts"}',
+    }),
+    stored(5, 'tool/result', {
+      turn: 0,
+      step: 0,
+      message: {
+        id: 'r1',
+        role: 'tool',
+        source: { kind: 'tool', callId: 'c1' },
+        toolCallId: 'c1',
+        content: content('tool result body'),
+        isError: true,
+      },
+      error: { name: 'ToolError', code: 'E_TOOL', reason: secret },
+      meta: { secret },
+    }, append),
+    stored(6, 'system/message', {
+      turn: 0,
+      step: 0,
+      message: { id: 's1', role: 'system', source: { kind: 'system-prompt' }, content: content(secret) },
+    }, append),
+    stored(7, 'session/title-llm-request', { system: secret }, { ignorable: true }),
+    ...([
+      ['turn/start', { turn: 0 }],
+      ['step/start', { turn: 0, step: 0 }],
+      ['assistant/attempt', { turn: 0, step: 0, stream: [{ type: 'reasoning-delta', text: secret }] }],
+      ['developer/message', {
+        turn: 0, step: 0,
+        message: { id: 'd1', role: 'developer', source: { kind: 'workspace' }, content: content(secret) },
+      }, append],
+      ['user/message', {
+        id: 'u3', role: 'user', source: { kind: 'workspace-context', form: 'instructions' }, content: content(secret),
+      }, append],
+      ['assistant/message', {
+        turn: 0, step: 0,
+        message: {
+          id: 'a2', role: 'assistant',
+          source: { kind: 'model', provider: 'test-provider', model: 'test-model' },
+          content: [{ type: 'reasoning', text: secret }],
+        },
+        stream: [{ type: 'reasoning-delta', text: secret }],
+      }, append],
+      ['step/end', { turn: 0, step: 0 }],
+      ['turn/end', { turn: 0, reason: { kind: 'completed' } }],
+    ] as Array<[string, Record<string, unknown>, Record<string, unknown>?]>)
+      .map(([type, data, extra], at) => stored(8 + at, type, data, extra)),
+  ];
+  const handle = await run.persistence.create(header('mixed-1'));
+  try {
+    await handle.append(mixed);
+  } finally {
+    await handle.close();
+  }
+
+  const call = (args: Record<string, unknown>) =>
+    run.history.execute({ session_id: 'mixed-1', ...args }, execOf(CALLER)) as Promise<any>;
+  const first = await call({ offset: 0, limit: 8 });
+  const w = first.sessions[0];
+  assert.equal(w.total_events, 16);
+  assert.deepEqual(w.events.map((item: any) => [item.seq, item.text]), [
+    [1, 'user: real user question'],
+    [3, 'assistant: assistant reply'],
+    [4, 'read_file {"path":"a.ts"}'],
+    [5, 'tool: tool result body'],
+  ]);
+  assert.equal(w.truncated, false);
+  assert.equal(w.next_offset, 8, 'next offset advances by raw events, not projected count');
+  assert.ok(!JSON.stringify(first).includes(secret), 'no internal or private text leaks');
+
+  const tail = await call({});
+  const [tailWindow] = tail.sessions;
+  assert.equal(tailWindow.offset, 8);
+  assert.deepEqual(tailWindow.events, []);
+  assert.equal(tailWindow.truncated, false);
+  assert.equal(tailWindow.previous_offset, 0);
+  assert.equal(tailWindow.next_offset, undefined);
+  const back = await call({ offset: tailWindow.previous_offset, limit: 8 });
+  assert.deepEqual(back.sessions[0].events.map((item: any) => item.seq), [1, 3, 4, 5]);
+});
+
 test('a different working directory reads nothing and reports no session ids', async (t) => {
   const plane = dataPlane({
     searchRecords: [hit(summaryRecord('other-cwd-session'))],

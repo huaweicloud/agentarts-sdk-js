@@ -256,32 +256,53 @@ function summarySources(
   return { hits, sessions, rejected };
 }
 
-/** Extract the bounded human-readable text of one stored session event. */
-function eventText(event: SessionEvent): string {
-  const data = (event as { data?: unknown }).data;
-  if (data === null || typeof data !== 'object') return '';
-  const holder = data as Record<string, unknown>;
-  const message = holder.message as { content?: unknown; role?: unknown } | undefined;
-  const content = message?.content ?? holder.content;
+/** Text blocks (or legacy plain strings) of a message content value. */
+function textOf(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
   const parts: string[] = [];
-  if (typeof content === 'string') parts.push(content);
-  else if (Array.isArray(content)) {
-    for (const block of content) {
-      if (typeof block === 'string') parts.push(block);
-      else if (
-        block !== null &&
-        typeof block === 'object' &&
-        typeof (block as { text?: unknown }).text === 'string'
-      )
-        parts.push((block as { text: string }).text);
-    }
+  for (const block of content) {
+    if (typeof block === 'string') parts.push(block);
+    else if (
+      (block as { type?: unknown } | null)?.type === 'text' &&
+      typeof (block as { text?: unknown }).text === 'string'
+    )
+      parts.push((block as { text: string }).text);
   }
-  if (event.type === 'tool/call') return JSON.stringify(data);
-  const role = message?.role ?? holder.role;
-  const prefix = typeof role === 'string' && role !== '' ? `${role}: ` : '';
-  const text = parts.join('\n');
-  if (text !== '') return prefix + text;
-  return JSON.stringify(data);
+  return parts.join('\n');
+}
+
+/** Conversational text of one stored event; control or textless events yield none. */
+function eventText(event: SessionEvent): string | undefined {
+  const data = (event as { data?: unknown }).data;
+  if (data === null || typeof data !== 'object') return undefined;
+  const holder = data as Record<string, unknown>;
+  const message = (holder.message ?? holder) as Record<string, unknown>;
+  const content = message.content ?? holder.content;
+  const prefixed = (role: string): string | undefined => {
+    const text = textOf(content);
+    return text.trim() === '' ? undefined : `${role}: ${text}`;
+  };
+  switch (event.type) {
+    case 'user/message': {
+      const source = message.source ?? holder.source;
+      if (source != null && (typeof source !== 'object' || (source as { kind?: unknown }).kind !== 'user'))
+        return undefined;
+      return prefixed('user');
+    }
+    case 'assistant/message':
+      return prefixed('assistant');
+    case 'tool/call': {
+      const name = typeof holder.name === 'string' ? holder.name.trim() : '';
+      const args = typeof holder.arguments === 'string' ? holder.arguments : '';
+      const parts = [name, args.trim() === '' ? '' : args].filter(Boolean);
+      return parts.length ? parts.join(' ') : undefined;
+    }
+    case 'tool/result':
+      return prefixed('tool');
+    default:
+      return undefined;
+  }
 }
 
 /** Validate and normalize the tool arguments. */
@@ -363,18 +384,25 @@ async function readWindow(
       const projected: HistoryEventView[] = [];
       let budget = request.budget;
       let truncated = false;
+      // Count every examined raw event, including skipped control events, so
+      // paging advances by absolute raw positions rather than projected count.
+      let scanned = 0;
       for (const event of events) {
+        const original = eventText(event);
+        if (original === undefined) {
+          scanned += 1;
+          continue;
+        }
         if (budget <= 0) {
           truncated = true;
           break;
         }
-        const original = eventText(event);
         const text = truncateByCodePoints(original, Math.min(EVENT_TEXT_CHARS, budget));
         truncated ||= text.length < original.length;
         budget -= text.length;
         projected.push({ seq: event.seq, type: event.type, time: event.time, text });
+        scanned += 1;
       }
-      if (projected.length < events.length) truncated = true;
       const window: SessionWindow = {
         session_id: id,
         offset: start,
@@ -383,7 +411,7 @@ async function readWindow(
         events: projected,
       };
       if (start > floor) window.previous_offset = Math.max(floor, Math.min(total, start) - windowSize);
-      const next = start + projected.length;
+      const next = start + scanned;
       if (next < total) window.next_offset = next;
       return { window, budget, createdAt: handle.header.createdAt };
     } finally {

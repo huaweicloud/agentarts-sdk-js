@@ -198,7 +198,7 @@ Desktop/Web 的聊天视图在用户消息下方显示「正在回忆」和正�
 
 ### 查找 AgentArts 云端会话历史
 
-启用 AgentArts 会话存储和 `memory.tools.enabled` 后，模型可用 `huawei_session_history` 按主题找历史会话，或用已知的会话 ID 点读。两种调用分别为 `{"query":"上次讨论的队列限制"}` 和 `{"session_id":"…","offset":32,"limit":8}`。初次默认读取尾部 8 个事件，每个窗口最多 24 个。返回的序号和前后分页位置指向同一个 DSH 会话。结果展示事件的正文或事件数据，长事件会按输出预算截断。
+启用 AgentArts 会话存储和 `memory.tools.enabled` 后，模型可用 `huawei_session_history` 按主题找历史会话，或用已知的会话 ID 点读。两种调用分别为 `{"query":"上次讨论的队列限制"}` 和 `{"session_id":"…","offset":32,"limit":8}`。初次默认读取尾部 8 个事件，每个窗口最多 24 个原始事件；返回的序号和前后分页位置均为原始事件位置，跳过的内部事件也计入扫描，所以纯控制事件的窗口可能没有事件，但仍可凭前后分页位置继续翻页。窗口只投影对话正文：用户本人输入（不含注入的召回或上下文）、助手正文（不含推理和流式记录）、工具调用名称与参数、工具结果正文（不含私有元数据和错误详情），系统提示、请求头、标题或尝试记录等控制事件及无正文事件会被跳过。长事件按单条上限和总输出预算截断，仅当预算截断文本或提前停止时才标记截断。
 
 主题查询用当前连接的凭据搜索活跃的 `summary` 记忆。凭据和服务端策略决定可见范围。默认摘要可按 `session_id` 合并而省略顶层 `actor_id`，所以这条查询只按摘要类型请求候选，接着验证来源 Session 的归属。仅采信同一 Space、明确按单会话隔离的 `record.session_id`。已知 ID 可以直接进入原始事件的读取路径。参见 [搜索记忆](https://support.huaweicloud.com/api-agentarts/SearchCoreSpaceMemories.html) 和 [数据面 IAM 授权](https://support.huaweicloud.com/api-agentarts/Permission6.html)。
 
