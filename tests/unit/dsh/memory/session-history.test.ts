@@ -363,6 +363,13 @@ test('pagination continues with session_id and offset, bounded per window', asyn
     execOf(CALLER),
   )) as any;
   assert.equal(capped.sessions[0].events.length, 24);
+  // Integer values below the range are clamped to one event.
+  const floored = (await run.history.execute(
+    { session_id: 'paged-1', offset: 4, limit: -3 },
+    execOf(CALLER),
+  )) as any;
+  assert.equal(floored.sessions[0].events.length, 1);
+  assert.equal(floored.sessions[0].offset, 4);
 });
 
 test('a different working directory reads nothing and reports no session ids', async (t) => {
@@ -590,6 +597,28 @@ test('invalid arguments are parameter errors', async (t) => {
     run.history.execute({ query: 'q', offset: -1 }, execOf(CALLER)),
     /non-negative integer/,
   );
+});
+
+test('a non-integer or wrongly typed limit is rejected before any remote request', async (t) => {
+  const plane = dataPlane();
+  const run = await mount(t, plane);
+  const limitSchema = (run.history.parameters as {
+    properties?: { limit?: { type?: unknown; description?: unknown } };
+  }).properties?.limit;
+  assert.equal(limitSchema?.type, 'integer');
+  assert.match(String(limitSchema?.description ?? ''), /Integer events per window/);
+  const before = plane.requests.length;
+  for (const limit of [1.5, '8', null, true, [], {}, Number.NaN, Number.POSITIVE_INFINITY]) {
+    await assert.rejects(
+      run.history.execute({ query: 'q', limit }, execOf(CALLER)),
+      /limit must be an integer/,
+    );
+    await assert.rejects(
+      run.history.execute({ session_id: 'direct-1', limit }, execOf(CALLER)),
+      /limit must be an integer/,
+    );
+  }
+  assert.equal(plane.requests.length, before, 'a bad limit reaches no AgentArts request');
 });
 
 test('a session without a calling agent session is refused', async (t) => {

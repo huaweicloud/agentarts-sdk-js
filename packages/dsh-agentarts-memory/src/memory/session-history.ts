@@ -308,7 +308,11 @@ function historyArgs(args: unknown): {
     offset = raw.offset as number;
   }
   let limit: number | undefined;
-  if (Number.isInteger(raw.limit)) limit = Math.min(MAX_WINDOW, Math.max(1, raw.limit as number));
+  if (raw.limit !== undefined) {
+    if (typeof raw.limit !== 'number' || !Number.isInteger(raw.limit))
+      throw new Error('limit must be an integer');
+    limit = Math.min(MAX_WINDOW, Math.max(1, raw.limit));
+  }
   return { query: query === '' ? undefined : query, sessionId, offset, limit };
 }
 
@@ -637,7 +641,7 @@ export function applySessionHistoryTool(
         },
         limit: {
           type: 'integer',
-          description: `Events per window, 1-${MAX_WINDOW} (default ${DEFAULT_WINDOW}).`,
+          description: `Integer events per window (default ${DEFAULT_WINDOW}); values outside 1-${MAX_WINDOW} are clamped to that range.`,
         },
       },
     },
