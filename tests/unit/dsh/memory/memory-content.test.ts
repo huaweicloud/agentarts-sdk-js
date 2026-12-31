@@ -12,7 +12,26 @@ test.each([
 });
 
 test.each([
+  ['summary', '<global_summary>Summary &amp; details &#x4E2D;</global_summary>', 'Summary & details 中', 'Summary & details 中'],
+  ['summary', '<global_summary>Summary.</global_summary>\n<delta_detailed_summary />', 'Summary.', 'Summary.'],
+  ['summary', '<global_summary>Summary.</global_summary>\n<delta_detailed_summary>\n<topic name = \'Topic A\'>A &lt; detail.</topic>\n</delta_detailed_summary>', 'Summary.', 'Summary.\n\nTopic A\nA < detail.'],
+])('shows readable preview and detail for %s', (strategy, content, preview, detail) => {
+  expect(memoryContentView(content, strategy)).toEqual({ preview, detail });
+});
+
+test.each([
   ['summary', '<global_summary>Incomplete XML'],
+  ['summary', '<global_summary>Summary.</global_summary>tail'],
+  ['summary', '<global_summary>Summary.</global_summary><delta_detailed_summary><topic name="Topic">Detail</topic></delta_detailed_summary><global_summary>Extra.</global_summary>'],
+  ['summary', '<global_summary>Summary.</global_summary><delta_detailed_summary><topic>Detail</topic></delta_detailed_summary>'],
+  ['summary', '<global_summary>Summary.</global_summary><delta_detailed_summary><topic name="Topic" extra="x">Detail</topic></delta_detailed_summary>'],
+  ['summary', '<global_summary>Summary.</global_summary><delta_detailed_summary><topic name="Topic"><b>Detail</b></topic></delta_detailed_summary>'],
+  ['summary', '<global_summary>Summary.</global_summary><delta_detailed_summary><topic name="Topic"></topic></delta_detailed_summary>'],
+  ['summary', '<global_summary>Summary & details</global_summary>'],
+  ['summary', '<global_summary>Summary.</global_summary><delta_detailed_summary><topic name="Topic">Detail</topic>'],
+  ['summary', '<global_summary>Summary.</global_summary><!-- comment -->'],
+  ['summary', '<global_summary></global_summary>'],
+  ['summary', '<delta_detailed_summary><topic name="Topic">Detail</topic></delta_detailed_summary><global_summary>Summary.</global_summary>'],
   ['semantic', '{"fact":'],
   ['user_preference', '{"context":"No preference field"}'],
   ['procedural', 'Old plain text'],

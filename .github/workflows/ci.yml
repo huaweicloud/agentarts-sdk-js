@@ -33,8 +33,10 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      # Match the Node.js versions deepseek-harness CI covers: the 24.22.3 floor,
+      # the latest 24.x release, and 26.
       matrix:
-        node: ['20.19.0', '22.12.0', '24', '26']
+        node: ['24.22.3', '24', '26']
     steps:
       - uses: actions/checkout@v7
       # Build with the workspace toolchain, then test the emitted JS on the host runtime.
