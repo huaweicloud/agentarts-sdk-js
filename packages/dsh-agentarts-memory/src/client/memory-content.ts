@@ -1,3 +1,5 @@
+import { XMLParser } from 'fast-xml-parser';
+
 /** Readable text for the reference UI only. Unknown shapes keep their original text. */
 export function memoryContentView(
   content: string,
@@ -54,225 +56,101 @@ export function memoryContentView(
   return { preview: text, detail: text };
 }
 
-interface XmlElement {
-  readonly name: string;
-  readonly attributes: ReadonlyMap<string, string>;
-  readonly children: readonly XmlNode[];
+interface SummaryNode {
+  readonly tag: string;
+  readonly text: string;
+  readonly attributes: Readonly<Record<string, string>>;
+  readonly children: readonly SummaryNode[];
 }
 
-type XmlNode = string | XmlElement;
+const TEXT_NODE = '#text';
+const ATTRIBUTE_GROUP = ':@';
 
-const INVALID_XML = new Error('invalid XML');
+// The remembered summary is an XML fragment with two sibling roots, so it is wrapped
+// in one synthetic root for validation and parsing, then unwrapped.
+const SUMMARY_WRAPPER = 'agentarts-summary';
+const SUMMARY_PARSER = new XMLParser({
+  preserveOrder: true,
+  ignoreAttributes: false,
+  attributeNamePrefix: '',
+  textNodeName: TEXT_NODE,
+  parseTagValue: false,
+  parseAttributeValue: false,
+  trimValues: false,
+  processEntities: true,
+  htmlEntities: true,
+  allowBooleanAttributes: false,
+});
 
-const NAMED_ENTITIES: ReadonlyMap<string, string> = new Map([
-  ['amp', '&'],
-  ['lt', '<'],
-  ['gt', '>'],
-  ['quot', '"'],
-  ['apos', "'"],
-]);
-
-function invalidXml(): never {
-  throw INVALID_XML;
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isXmlSpace(ch: string): boolean {
-  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
-}
-
-function isAsciiDigit(ch: string): boolean {
-  const code = ch.charCodeAt(0);
-  return code >= 0x30 && code <= 0x39;
-}
-
-function isAsciiLetter(ch: string): boolean {
-  const code = ch.charCodeAt(0);
-  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
-}
-
-function isNameStart(ch: string): boolean {
-  return isAsciiLetter(ch) || ch === '_' || ch === ':';
-}
-
-function isNameChar(ch: string): boolean {
-  return isNameStart(ch) || isAsciiDigit(ch) || ch === '-' || ch === '.';
-}
-
-function isHexDigit(ch: string): boolean {
-  const code = ch.charCodeAt(0);
-  return isAsciiDigit(ch) || (code >= 0x41 && code <= 0x46) || (code >= 0x61 && code <= 0x66);
-}
-
-function parseXmlDocument(source: string): XmlNode[] {
-  let index = 0;
-  const length = source.length;
-
-  const skipSpace = (): boolean => {
-    const start = index;
-    while (index < length && isXmlSpace(source[index])) index++;
-    return index > start;
-  };
-
-  const parseName = (): string => {
-    if (index >= length || !isNameStart(source[index])) invalidXml();
-    const start = index++;
-    while (index < length && isNameChar(source[index])) index++;
-    return source.slice(start, index);
-  };
-
-  const parseEntity = (): string => {
-    const semicolon = source.indexOf(';', index + 1);
-    if (semicolon < 0 || semicolon - index > 12) invalidXml();
-    const body = source.slice(index + 1, semicolon);
-    index = semicolon + 1;
-    if (body.startsWith('#')) {
-      const hex = body.startsWith('#x') || body.startsWith('#X');
-      const digits = body.slice(hex ? 2 : 1);
-      if (!digits) invalidXml();
-      for (const ch of digits) {
-        if (hex ? !isHexDigit(ch) : !isAsciiDigit(ch)) invalidXml();
-      }
-      const codePoint = Number.parseInt(digits, hex ? 16 : 10);
-      if (
-        codePoint === 0 ||
-        codePoint > 0x10ffff ||
-        (codePoint >= 0xd800 && codePoint <= 0xdfff)
-      ) {
-        invalidXml();
-      }
-      return String.fromCodePoint(codePoint);
-    }
-    const named = NAMED_ENTITIES.get(body);
-    if (named === undefined) invalidXml();
-    return named;
-  };
-
-  const parseText = (): string => {
-    let value = '';
-    while (index < length && source[index] !== '<') {
-      if (source[index] === '&') {
-        value += parseEntity();
-        continue;
-      }
-      value += source[index++];
-    }
-    return value;
-  };
-
-  const parseAttributeValue = (quote: string): string => {
-    let value = '';
-    while (index < length) {
-      const ch = source[index];
-      if (ch === quote) {
-        index++;
-        return value;
-      }
-      if (ch === '<') invalidXml();
-      if (ch === '&') {
-        value += parseEntity();
-        continue;
-      }
-      value += ch;
-      index++;
-    }
-    invalidXml();
-  };
-
-  const parseElement = (): XmlElement => {
-    index++; // Consume '<'.
-    const name = parseName();
-    const attributes = new Map<string, string>();
-    let selfClosing = false;
-    for (;;) {
-      const separated = skipSpace();
-      if (index >= length) invalidXml();
-      const ch = source[index];
-      if (ch === '>') {
-        index++;
-        break;
-      }
-      if (ch === '/') {
-        if (source[index + 1] !== '>') invalidXml();
-        index += 2;
-        selfClosing = true;
-        break;
-      }
-      if (!separated) invalidXml();
-      const attributeName = parseName();
-      skipSpace();
-      if (source[index] !== '=') invalidXml();
-      index++;
-      skipSpace();
-      const quote = source[index];
-      if (quote !== '"' && quote !== "'") invalidXml();
-      index++;
-      const value = parseAttributeValue(quote);
-      if (attributes.has(attributeName)) invalidXml();
-      attributes.set(attributeName, value);
-    }
-
-    const children: XmlNode[] = [];
-    if (!selfClosing) {
-      for (;;) {
-        if (index >= length) invalidXml();
-        if (source[index] !== '<') {
-          children.push(parseText());
-          continue;
-        }
-        if (source[index + 1] !== '/') {
-          children.push(parseElement());
-          continue;
-        }
-        index += 2;
-        const closingName = parseName();
-        skipSpace();
-        if (source[index] !== '>') invalidXml();
-        index++;
-        if (closingName !== name) invalidXml();
-        break;
-      }
-    }
-    return { name, attributes, children };
-  };
-
-  const nodes: XmlNode[] = [];
-  while (index < length) {
-    if (source[index] !== '<') {
-      nodes.push(parseText());
+function normalizeNodes(raw: unknown): SummaryNode[] | null {
+  if (!Array.isArray(raw)) return null;
+  const nodes: SummaryNode[] = [];
+  for (const entry of raw) {
+    if (!isPlainObject(entry)) return null;
+    const keys = Object.keys(entry);
+    if (keys.includes(TEXT_NODE)) {
+      if (keys.length !== 1 || typeof entry[TEXT_NODE] !== 'string') return null;
+      nodes.push({ tag: TEXT_NODE, text: entry[TEXT_NODE], attributes: {}, children: [] });
       continue;
     }
-    if (source[index + 1] === '/') invalidXml();
-    nodes.push(parseElement());
+    const tagKeys = keys.filter((key) => key !== ATTRIBUTE_GROUP);
+    if (tagKeys.length !== 1) return null;
+    const tag = tagKeys[0];
+    const rawChildren = entry[tag];
+    if (!Array.isArray(rawChildren)) return null;
+    const children = normalizeNodes(rawChildren);
+    if (!children) return null;
+    const rawAttributes = entry[ATTRIBUTE_GROUP] ?? {};
+    if (!isPlainObject(rawAttributes)) return null;
+    const attributes: Record<string, string> = {};
+    for (const [name, value] of Object.entries(rawAttributes)) {
+      if (typeof value !== 'string') return null;
+      attributes[name] = value;
+    }
+    nodes.push({ tag, text: '', attributes, children });
   }
   return nodes;
 }
 
-function readXmlDocument(source: string): XmlNode[] | null {
+function readSummaryDocument(text: string): SummaryNode[] | null {
+  // Declarations, comments and CDATA are not part of the emitted wrappers.
+  if (text.includes('<!') || text.includes('<?')) return null;
+  let parsed: unknown;
   try {
-    return parseXmlDocument(source);
-  } catch (error) {
-    if (error === INVALID_XML) return null;
-    throw error;
+    parsed = SUMMARY_PARSER.parse(`<${SUMMARY_WRAPPER}>${text}</${SUMMARY_WRAPPER}>`, {
+      allowBooleanAttributes: false,
+    });
+  } catch {
+    return null;
   }
+  const nodes = normalizeNodes(parsed);
+  if (!nodes || nodes.length !== 1) return null;
+  const [root] = nodes;
+  if (root.tag !== SUMMARY_WRAPPER || Object.keys(root.attributes).length > 0) return null;
+  return [...root.children];
 }
 
-function elementText(element: XmlElement): string | null {
+function elementText(element: SummaryNode): string | null {
   let text = '';
   for (const child of element.children) {
-    if (typeof child !== 'string') return null;
-    text += child;
+    if (child.tag !== TEXT_NODE) return null;
+    text += child.text;
   }
   return text;
 }
 
 function summaryView(text: string): { preview: string; detail: string } | null {
-  const nodes = readXmlDocument(text);
+  const nodes = readSummaryDocument(text);
   if (!nodes) return null;
 
-  const elements: XmlElement[] = [];
+  const elements: SummaryNode[] = [];
   for (const node of nodes) {
-    if (typeof node === 'string') {
-      if (node.trim() !== '') return null;
+    if (node.tag === TEXT_NODE) {
+      if (node.text.trim() !== '') return null;
       continue;
     }
     elements.push(node);
@@ -280,20 +158,26 @@ function summaryView(text: string): { preview: string; detail: string } | null {
   if (elements.length < 1 || elements.length > 2) return null;
 
   const [globalSummary, delta] = elements;
-  if (globalSummary.name !== 'global_summary' || globalSummary.attributes.size > 0) return null;
+  if (globalSummary.tag !== 'global_summary' || Object.keys(globalSummary.attributes).length > 0) {
+    return null;
+  }
   const main = elementText(globalSummary)?.trim();
   if (!main) return null;
 
   const topics: string[] = [];
   if (delta) {
-    if (delta.name !== 'delta_detailed_summary' || delta.attributes.size > 0) return null;
+    if (delta.tag !== 'delta_detailed_summary' || Object.keys(delta.attributes).length > 0) {
+      return null;
+    }
     for (const child of delta.children) {
-      if (typeof child === 'string') {
-        if (child.trim() !== '') return null;
+      if (child.tag === TEXT_NODE) {
+        if (child.text.trim() !== '') return null;
         continue;
       }
-      if (child.name !== 'topic' || child.attributes.size !== 1) return null;
-      const name = child.attributes.get('name');
+      if (child.tag !== 'topic') return null;
+      const attributeNames = Object.keys(child.attributes);
+      if (attributeNames.length !== 1 || attributeNames[0] !== 'name') return null;
+      const name = child.attributes.name;
       const body = elementText(child)?.trim();
       if (!name || !body) return null;
       topics.push(name + '\n' + body);

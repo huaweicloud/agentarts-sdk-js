@@ -27,6 +27,8 @@ test.each([
   ['summary', '<global_summary>Summary.</global_summary><delta_detailed_summary><topic name="Topic" extra="x">Detail</topic></delta_detailed_summary>'],
   ['summary', '<global_summary>Summary.</global_summary><delta_detailed_summary><topic name="Topic"><b>Detail</b></topic></delta_detailed_summary>'],
   ['summary', '<global_summary>Summary.</global_summary><delta_detailed_summary><topic name="Topic"></topic></delta_detailed_summary>'],
+  ['summary', '<global_summary>Summary.</global_summary><delta_detailed_summary><topic name="A" name="B">Detail</topic></delta_detailed_summary>'],
+  ['summary', '<!DOCTYPE x><global_summary>Summary.</global_summary>'],
   ['summary', '<global_summary>Summary & details</global_summary>'],
   ['summary', '<global_summary>Summary.</global_summary><delta_detailed_summary><topic name="Topic">Detail</topic>'],
   ['summary', '<global_summary>Summary.</global_summary><!-- comment -->'],
