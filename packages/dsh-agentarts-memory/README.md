@@ -1,4 +1,4 @@
-# AgentArts 记忆插件
+# AgentArts 记忆空间插件
 
 `@huaweicloud/dsh-agentarts-memory` 将 DeepSeek Harness（DSH）的会话日志保存到华为云 AgentArts 记忆库。你可以在重启后恢复会话、列出会话或从已有会话创建分支。插件还提供长期记忆检索，支持按需开启记忆提取和自动召回。
 
@@ -18,7 +18,7 @@
 dsh plugin --profile tui add /absolute/path/to/huaweicloud-dsh-agentarts-memory-0.1.0.tgz
 ```
 
-安装后插件会以 `AgentArts 记忆`（`AgentArts memory`）显示。Desktop 热安装期间继续使用现有会话存储。在 Desktop 设置页保存连接配置，然后完全退出并重新打开应用，以启用 AgentArts 会话存储。重启前可以继续打开工作区、创建会话和完成正在运行的任务。
+安装后插件会以 `AgentArts 记忆空间`（`AgentArts Memory Space`）显示。Desktop 热安装期间继续使用现有会话存储。在 Desktop 设置页保存连接配置，然后完全退出并重新打开应用，以启用 AgentArts 会话存储。重启前可以继续打开工作区、创建会话和完成正在运行的任务。
 
 CLI 和普通 Web profile 启用插件后会停用内置 JSONL 存储。请在启动前配好连接。看到 `setup pending` 时，补齐日志列出的参数，保存并重启 DSH。在此之前会话服务会等待，记忆工具也要等下次启动才能使用。若日志提示另一持久化服务仍占用注册，请检查是否启用了其他会话存储插件。
 

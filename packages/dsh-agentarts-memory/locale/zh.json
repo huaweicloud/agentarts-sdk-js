@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "AgentArts 记忆",
+    "title": "AgentArts 记忆空间",
     "description": "将 DSH 会话保存到华为云 AgentArts 记忆库，支持跨会话检索和召回。",
     "detail": "locale/no-overview.md"
   }
