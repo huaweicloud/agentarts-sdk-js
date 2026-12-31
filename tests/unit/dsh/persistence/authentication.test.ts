@@ -1,4 +1,5 @@
 import { test } from 'vitest';
+import { StorageHealth } from '../../../../packages/dsh-agentarts-memory/src/shared/storage-health.js';
 import assert from 'node:assert/strict';
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
 import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
@@ -208,6 +209,9 @@ test('plugin defaults to Bearer and signs IAM requests with the metadata token',
       journal = registeredJournal;
       persistence = service.prototype.create.bind({
         journal,
+        // The create path reads its sanitized-health seats through this
+        // receiver; the real class initializes them in its constructor.
+        health: new StorageHealth(),
         openWriter: (_id: string, create: () => unknown) => create(),
       });
     },

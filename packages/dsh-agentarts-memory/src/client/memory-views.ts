@@ -6,6 +6,7 @@ import {
   RECALL_PROGRESS_TURN_PARAM,
 } from '../shared/recall-progress.js';
 import type { PresentedMemory } from '../shared/memory-presentation.js';
+import { fetchHostRoute } from './host-route.js';
 import { MemoryReferences, RecallStatus } from './MemoryPresentation.js';
 import {
   MEMORY_SEARCH_PROGRESS_KIND,
@@ -125,19 +126,10 @@ async function followRecall(
   signal: AbortSignal,
   publish: (queries: readonly string[]) => void,
 ): Promise<void> {
-  const page = globalThis as typeof globalThis & {
-    __DSH_TRANSPORT__?: { fetch?: typeof fetch };
-  };
-  const url = new URL(RECALL_PROGRESS_PATH.slice(1), document.baseURI);
-  url.searchParams.set(RECALL_PROGRESS_SESSION_PARAM, sessionId);
-  url.searchParams.set(RECALL_PROGRESS_TURN_PARAM, String(turn));
-  const send = page.__DSH_TRANSPORT__?.fetch ?? ((input, init) => fetch(input, init));
-  const response = await send(url.href, {
-    method: 'GET',
-    redirect: 'error',
-    mode: 'same-origin',
-    signal,
-  });
+  const params = new URLSearchParams();
+  params.set(RECALL_PROGRESS_SESSION_PARAM, sessionId);
+  params.set(RECALL_PROGRESS_TURN_PARAM, String(turn));
+  const response = await fetchHostRoute(RECALL_PROGRESS_PATH, { method: 'GET', signal }, params);
   if (!response.ok || !response.body) return;
   const reader = response.body.getReader();
   const decoder = new TextDecoder();

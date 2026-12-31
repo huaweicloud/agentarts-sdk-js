@@ -43,6 +43,7 @@ import {
 import type { DshEvent } from './message-codec.js';
 import { RotationBusyError, type AppendQueue } from './append-queue.js';
 import { SessionStoreError } from '../shared/session-store-error.js';
+import { StorageHealth } from '../shared/storage-health.js';
 import { identityKey, SessionIdentityError, type MemoryIdentity } from '../shared/identity.js';
 import { MemoryNamespaceSwitchError, sameConnection, type PinnedConnection } from '../shared/agentarts-memory-client.js';
 import type { OriginVerdict } from '../memory/tool-origin.js';
@@ -70,6 +71,62 @@ function failureCategory(error: unknown): string {
   if (error instanceof SessionStoreError)
     return error.status ? `${error.kind} (HTTP ${error.status})` : error.kind;
   return 'session error';
+}
+
+// The create rejection the host toasts is `failed to create session:
+// ${String(error)}` (rejectCreation, api/session-controller commands.ts:622) —
+// raw upstream text verbatim. `persistenceError` (openWriter) and
+// `health.observe` run before this exit, so the typed contract mappings and
+// the sidebar classification are already applied. Every carrier left here is
+// replaced with one fixed message (or, for the unconfirmed seed cleanup, its
+// own fixed warning), so only safe copy can be stringified by the host.
+// Kept as-is: the official typed errors (their constructors carry only the
+// controlled SessionId), this plugin's typed identity refusals (fixed state
+// copy, the session id), the real connection-switch class, an abort the
+// operation observed after the pre-flight checks, and the pending-seed
+// marker (retried by the open handle, never toasted).
+const SESSION_CREATE_UNAVAILABLE = 'SESSION_CREATE_UNAVAILABLE';
+const SESSION_CREATE_SEED_UNCLEAN = 'SESSION_CREATE_SEED_UNCLEAN';
+const SESSION_CREATE_CONNECTION_CHANGED = 'MEMORY_CONNECTION_CHANGED';
+
+function sanitizedCreateError(id: string, error: unknown): unknown {
+  const message = 'Could not create the AgentArts session. Check the plugin connection and try again.';
+  if (
+    error instanceof MemoryNamespaceSwitchError ||
+    error instanceof SessionAlreadyExistsError ||
+    error instanceof SessionAlreadyOwnedError ||
+    error instanceof SessionPersistenceNotFoundError ||
+    error instanceof SessionIdentityError ||
+    error instanceof SessionSeedPendingError
+  ) {
+    return error;
+  }
+  // An abort observed mid-flight (the pre-flight throwIfAborted calls already
+  // ran): the host's cancel semantics stay intact, never a fixed refusal.
+  if (error instanceof Error && error.name === 'AbortError') return error;
+  // A HarnessError this plugin already produced with its own fixed copy and
+  // code (the fork-contract refusals `persistenceError` and
+  // normalizeForkSource map): already safe, already routable.
+  if (error instanceof HarnessError) return error;
+  // The plain code twin raised by stores and tests: a foreign error merely
+  // carrying the code must not be passed through raw, so it is mapped to a
+  // fixed message under the same routable code.
+  if ((error as { code?: string })?.code === SESSION_CREATE_CONNECTION_CHANGED) {
+    return new HarnessError(message, SESSION_CREATE_CONNECTION_CHANGED);
+  }
+  // An unconfirmed seed cleanup (removeSeed's AggregateError): its message
+  // embeds the cleanup's upstream text and its `cause` is serializable, so
+  // only the fixed warning and the id survive.
+  if (error instanceof AggregateError) {
+    return new HarnessError(
+      `Could not create the AgentArts session: its cleanup could not be confirmed. Verify the session "${id}" in the AgentArts memory before reusing the ID.`,
+      SESSION_CREATE_SEED_UNCLEAN,
+    );
+  }
+  // Everything else — store errors, unknown credential-resolver diagnostics,
+  // SDK network failures, foreign Errors — would leak its raw text through
+  // the host toast.
+  return new HarnessError(message, SESSION_CREATE_UNAVAILABLE);
 }
 
 function records(events: readonly SessionEvent[]): JournalRecord[] {
@@ -276,6 +333,12 @@ export class DshSessionPersistence extends SessionPersistence {
   writers = new Map<string, DshSessionHandle | null>();
   disposing = false;
   openingReaders = 0;
+  /**
+   * Sanitized storage health observed from actual operations (host-owned; the
+   * status route serves its fixed codes). Public within the plugin: the route
+   * registration in check-connection.ts reads `report` off the live service.
+   */
+  health = new StorageHealth();
 
   constructor(ctx: any, journal: SessionJournal) {
     super(ctx);
@@ -357,11 +420,24 @@ export class DshSessionPersistence extends SessionPersistence {
           );
       }
     }
+    // Sanitized create health, observed at the journal.create boundary: the
+    // token is taken before the operation starts and the pin is captured
+    // before the first await inside the closure, so a late failure of this
+    // operation can never be tagged with a live (newer) generation, and a
+    // late outcome of an older operation cannot clobber a newer one.
+    const createToken = this.health.begin('create');
+    // Capture the pin (and any capture failure) directly: a connection that
+    // cannot even be read — an invalid live endpoint — rejects here with its
+    // original error instead of resurfacing as an unrelated failure inside
+    // the journal's own re-capture. The pin itself is still taken at the same
+    // point: before the first await.
+    const createPin = this.journal.captureConnection();
     return this.openWriter(
       meta.id,
       () =>
         this.journal.create(meta.id, 'dsh/v1', meta as unknown as Record<string, unknown>, seed, {
           signal: options.signal,
+          connection: createPin,
           // DSH 0.4 fork contract: this process's open parent writer stores
           // its accepted events before the parent's stored log is read. A
           // writer closed but still retiring is also waited for: close itself
@@ -374,6 +450,29 @@ export class DshSessionPersistence extends SessionPersistence {
             : undefined,
         }),
       deferredSeed,
+    ).then(
+      (handle) => {
+        // A writer created through journal.create with a passed pin carries
+        // that pin; one without (the fork path captures its own inside the
+        // journal) still belongs to the connection captured above.
+        this.health.resolve('create', handle.writer?.connection ?? createPin, createToken);
+        return handle;
+      },
+      (error: unknown) => {
+        // The sidebar classifies the ORIGINAL error first: the sanitized
+        // wrapper below intentionally carries none of the upstream detail the
+        // classification would need (status, kind), so observing after the
+        // wrap would blank the create fault for exactly the upstream answers
+        // the sidebar exists to report.
+        this.health.observe('create', error, createPin, createToken);
+        // openWriter already mapped this rejection through persistenceError:
+        // its typed shapes (already_exists / not_found / missing_fork_prefix)
+        // are gone by now. What remains is either something the host needs
+        // semantically (connection-switch refusal, pending-seed marker) or a
+        // carrier whose raw text the host would toast verbatim — the
+        // wrapper replaces exactly the latter with the fixed message.
+        throw sanitizedCreateError(meta.id, error);
+      },
     );
   }
 
@@ -529,6 +628,11 @@ export class DshSessionPersistence extends SessionPersistence {
   }
 
   async forkSession(id: SessionId, target: string = randomUUID()): Promise<DshSessionHandle> {
+    // A fork is a journal-level operation: unlike create() above it does not
+    // pass through DshSessionPersistence's create health observation, so it
+    // neither latches nor resolves the create fault. The user's create fault
+    // is refreshed by their next New Session (create) or cleared through the
+    // equivalent-success/generation-change rules.
     return this.openWriter(SessionId(target), () => this.journal.forkRuntimeSession(id, target));
   }
 
@@ -537,7 +641,14 @@ export class DshSessionPersistence extends SessionPersistence {
   ): Promise<readonly SessionPersistenceSnapshot[]> {
     const entries: SessionPersistenceSnapshot[] = [];
     const { signal } = options;
+    // The token and the pin are both taken before the first await: outcomes
+    // of an older listing (same generation or not) cannot clobber a newer
+    // one, and a late failure cannot be tagged with a live newer generation.
+    const token = this.health.begin('list');
     const connection = this.journal.captureConnection();
+    const fault = (error: unknown): void => {
+      this.health.observe('list', error, connection, token);
+    };
     // List responses already carry the header on most backends. Only the
     // message counts still need a per-session request. Bound the fan-out.
     const batch: SessionHead[] = [];
@@ -557,9 +668,11 @@ export class DshSessionPersistence extends SessionPersistence {
         if (batch.length === 4) await collect();
       }
       if (batch.length) await collect();
+      this.health.resolve('list', connection, token);
     } catch (error) {
       signal?.throwIfAborted();
       if (error instanceof MemoryNamespaceSwitchError) return [];
+      fault(error);
       // Directory refresh must not stop the workspace from creating sessions.
       this.ctx.logger.error('AgentArts session listing failed. The stored-session index is incomplete.');
     }

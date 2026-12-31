@@ -68,6 +68,8 @@ function loadRegistration() {
     ) => ({ type, props, children }),
     useMemo: <S>(factory: () => S): S => factory(),
     useSyncExternalStore: <S>(_subscribe: unknown, getSnapshot: () => S): S => getSnapshot(),
+    useRef: <S>(initial: S) => ({ current: initial }),
+    useEffect: (_effect: () => unknown) => {}, // eslint-disable-line @typescript-eslint/no-empty-function
     useState: <S>(initial: S): [S, (value: S | ((previous: S) => S)) => void] => {
       const slot = hooks[hooksIndex] ?? { value: initial };
       hooks[hooksIndex] = slot;
@@ -83,7 +85,28 @@ function loadRegistration() {
   const require = (id: string): unknown => {
     if (id === 'react') return react;
     if (id === '@deepseek-ai/dsh-client-ui-primitives/client')
-      return { Button: 'button', Switch: 'switch', IconWarningOutlineRegular: 'warning-icon' };
+      return {
+        Button: 'button',
+        Switch: 'switch',
+        IconWarningOutlineRegular: 'warning-icon',
+        // A Tooltip stand-in shaped like the rc.1 primitive's contract: a
+        // callable component (the layer probes typeof === 'function'), with
+        // a `$$tooltip` marker so tree assertions can find the element the
+        // test react's createElement produced (the real primitive is a
+        // function component; createElement stores it as the element type
+        // and never calls it here).
+        Tooltip: Object.assign(
+          (tooltipProps: { label: string; openOnClick?: boolean; portal?: boolean }) => ({
+            type: 'tooltip',
+            props: {
+              label: tooltipProps.label,
+              openOnClick: tooltipProps.openOnClick,
+              portal: tooltipProps.portal,
+            },
+          }),
+          { $$tooltip: true },
+        ),
+      };
     throw new Error(`unexpected module-table word: ${id}`);
   };
   new Function('require', code)(require);
@@ -102,7 +125,7 @@ function loadRegistration() {
 
 type Exports = {
   inject: readonly string[];
-  apply: (ctx: unknown) => void;
+  apply: (ctx: unknown, config?: { desktopStorageStatus?: { get(): unknown } }) => void;
   ROW_ID: string;
   ROW_CONFIG_KEY: string;
   BUNDLE_CONFIG_KEY: string;
@@ -207,7 +230,7 @@ function mountComponent(
       register: (opts: Slot, comp: Component) => ({ opts, comp }),
     },
   });
-  assert.equal(registered.length, 2, 'bundle.config and row.config both register');
+  assert.equal(registered.length, 3, 'bundle.config, row.config and the sidebar warning register');
   const row = registered.find((entry) => entry.opts.name === 'plugins.row.config');
   const bundle = registered.find((entry) => entry.opts.name === 'plugins.bundle.config');
   assert.ok(row !== undefined, 'row.config registration present');
@@ -224,6 +247,12 @@ function mountComponent(
     setRerender,
     resetHooks,
     refresh,
+    storageFault: registered.find((entry) => entry.opts.name === 'sidebar.session.action') as
+      | {
+          opts: { name: string; id?: string };
+          comp: (props: { wide?: boolean; children?: unknown }) => Element | null;
+        }
+      | undefined,
     update(value: Record<string, unknown>) {
       snapshot.value = { ...snapshot.value, ...value };
       for (const listener of subscribers) listener();
@@ -480,7 +509,11 @@ test('the client outlives the server budget so a late result never dangles', asy
 test('Desktop stages cloud activation in the validated settings save and prompts to restart', async () => {
   vi.stubGlobal('dshDesktop', { protocolVersion: 1 });
   vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
-  const check = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ ok: true }));
+  const check = vi.fn(async (url: string, _init: RequestInit) =>
+    String(url).endsWith('/api/dsh-agentarts-memory/status')
+      ? Response.json({ ok: true, ready: true })
+      : Response.json({ ok: true }),
+  );
   vi.stubGlobal('fetch', check);
   const snapshot: Snapshot = {
     status: 'ready',
@@ -519,14 +552,18 @@ test('Desktop stages cloud activation in the validated settings save and prompts
   edit('apiKey', 'fixture');
   assert.equal(restartNotice(), undefined);
   await submit();
-  assert.equal(check.mock.calls.length, 1);
+  // The storage-fault watch reads the status route too; count only check calls.
+  const checkCalls = check.mock.calls.filter(
+    (call) => !String(call[0]).endsWith('/api/dsh-agentarts-memory/status'),
+  );
+  assert.equal(checkCalls.length, 1);
   assert.deepEqual(mutate.mock.calls[0], [[
     { op: 'set', path: ['spaceId'], value: 'test-space' },
     { op: 'set', path: ['endpoint'], value: 'https://memory.example' },
     { op: 'set', path: ['apiKey'], value: 'fixture' },
     { op: 'set', path: ['desktopSessionStorage'], value: 'agentarts' },
   ], 7]);
-  assert.deepEqual(JSON.parse(String(check.mock.calls[0]![1].body)), {
+  assert.deepEqual(JSON.parse(String(checkCalls[0]![1].body)), {
     spaceId: 'test-space', endpoint: 'https://memory.example', apiKey: 'fixture', desktopSessionStorage: 'agentarts',
   });
   const notice = restartNotice();
@@ -788,7 +825,9 @@ test('failed checks keep the draft, never mutate and never display raw errors', 
   vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
   const send = vi
     .fn()
-    // The effect's mount-time readiness probe consumes the first call.
+    // The effect's mount-time readiness probe and the storage-fault watch's
+    // first status read consume the first two calls.
+    .mockResolvedValueOnce(Response.json({ ok: true, ready: true }))
     .mockResolvedValueOnce(Response.json({ ok: true, ready: true }))
     .mockResolvedValueOnce(Response.json({ error: 'missingEndpoint' }))
     .mockResolvedValueOnce(Response.json({ error: 'accessDenied' }))
@@ -1036,7 +1075,9 @@ test.each([1600, 9900, 11000])('install handoff at %i ms is bounded by the last 
   emitRemote('settings/document-updated', 'dsh-agentarts-memory', 1);
   await vi.advanceTimersByTimeAsync(10000);
   assert.equal(refresh.mock.calls.length, delay <= 10000 ? 2 : 1);
-  assert.ok(status.mock.calls.length <= 41);
+  // 41 bounds the handoff watch alone (250ms over ~10s); the storage-fault
+  // watch adds up to one read per 4s on the same route (~4 over 10s).
+  assert.ok(status.mock.calls.length <= 41 + 4);
 });
 
 test('Web shows the saved restart state until the operator restores the active target', () => {
@@ -1051,7 +1092,13 @@ test('Web shows the saved restart state until the operator restores the active t
 function settingsPage(value: Record<string, unknown>, savedKey = false) {
   vi.stubGlobal('dshDesktop', {});
   vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
-  const send = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ ok: true }));
+  // The storage-fault watch also reads the status route; answer it so the
+  // legacy send counts below observe only the check route.
+  const send = vi.fn(async (url: string, _init: RequestInit) =>
+    String(url).endsWith('/api/dsh-agentarts-memory/status')
+      ? Response.json({ ok: true, ready: true })
+      : Response.json({ ok: true }),
+  );
   vi.stubGlobal('fetch', send);
   const mutate = vi.fn<Form['mutate']>(async () => true);
   const { renderBundle, setRerender, resetHooks } = mountComponent(
@@ -1083,7 +1130,8 @@ test.each(['agentarts', undefined])('a policy save skips validation and storage 
   const toolsSwitch = page.field(el => el.type === 'switch' && el.props?.label === '允许从工具调用中提取记忆');
   (toolsSwitch.onChange as (checked: boolean) => void)(true);
   await page.submit();
-  assert.equal(page.send.mock.calls.length, 0);
+  // Only check-route sends count; the storage-fault watch reads /status.
+  assert.equal(page.send.mock.calls.filter((call) => !String(call[0]).endsWith('/status')).length, 0);
   assert.deepEqual(page.mutate.mock.calls[0]![0], [
     { op: 'set', path: ['extract', 'types'], value: ['user/message', 'assistant/message', 'tool/call', 'tool/result'] },
   ]);
@@ -1136,7 +1184,11 @@ test('an unset apiKey crosses the check wire as an explicit empty clear', async 
   const remove = page.field(el => el.type === 'button' && el.children[0] === '移除密钥');
   (remove.onClick as () => void)();
   await page.submit();
-  assert.equal(page.send.mock.calls[0]![1].body, JSON.stringify({ apiKey: '' }));
+  // The storage-fault watch reads the status route; find the check call.
+  const clearCall = page.send.mock.calls.find((call) =>
+    String(call[0]).endsWith('/api/dsh-agentarts-memory/check'),
+  )!;
+  assert.equal(clearCall[1].body, JSON.stringify({ apiKey: '' }));
   assert.deepEqual(page.mutate.mock.calls[0]![0], [{ op: 'unset', path: ['apiKey'] }]);
 });
 
@@ -1163,7 +1215,8 @@ test('switching to local storage can be saved offline', async () => {
   const select = page.field(el => el.props?.name === 'desktopSessionStorage');
   (select.onChange as (event: { currentTarget: { value: string } }) => void)({ currentTarget: { value: 'local' } });
   await page.submit();
-  assert.equal(page.send.mock.calls.length, 0);
+  // Only check-route sends count; the storage-fault watch reads /status.
+  assert.equal(page.send.mock.calls.filter((call) => !String(call[0]).endsWith('/status')).length, 0);
   assert.deepEqual(page.mutate.mock.calls[0]![0], [
     { op: 'set', path: ['desktopSessionStorage'], value: 'local' },
   ]);
@@ -1173,6 +1226,8 @@ test('cleanupFailed shows the verified probe id and hides an arbitrary server st
   vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
   const send = vi
     .fn()
+    // The storage-fault watch reads the status route once on mount first.
+    .mockResolvedValueOnce(Response.json({ ok: true, ready: true }))
     .mockResolvedValueOnce(Response.json({ ok: true, ready: true }))
     .mockResolvedValueOnce(
       Response.json({
@@ -1342,4 +1397,507 @@ test('the packaged client connects a memory search and the completed-turn footer
     queries: ['storage switch'],
     locale: 'zh',
   });
+});
+// Sidebar storage-fault warning (sidebar.session.action HOC layer)
+// ---------------------------------------------------------------------------
+
+type HocLayer = (props: {
+  wide?: boolean;
+  children?: unknown;
+  t?: (key: string) => string;
+}) => Element | null;
+
+/** The zh fault copy, resolved the way the render machinery's `t` would. */
+const faultT = (key: string): string => {
+  const copy: Record<string, string> = {
+    storageListAuth: '云端会话暂不可用：访问被拒绝。',
+    storageListUnavailable: '云端会话暂时不可用。',
+    storageListRateLimit: '云端会话当前受到限流。',
+    storageCreateAuth: '新会话未能保存：访问被拒绝。',
+    storageCreateUnavailable: '新会话未能保存：记忆服务暂不可用。',
+    storageCreateRateLimit: '新会话未能保存：请求受限。',
+    storageRetry: '重试',
+  };
+  return copy[key] ?? key;
+};
+
+/** Mount the packaged client and return its sidebar.session.action layer. */
+async function mountStorageFaultLayer(
+  status: () => Promise<Response>,
+  sessions?: { refresh: () => Promise<void>; list?: unknown },
+) {
+  vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
+  vi.stubGlobal('fetch', status);
+  const { registration, require, setRerender, resetHooks } = loadRegistration();
+  const client = registration.factory(require) as Exports;
+  const registered: Array<{ opts: { name: string; id?: string }; comp: HocLayer }> = [];
+  const cleanups: Array<() => void> = [];
+  let rerender: () => void = () => {};
+  const refresh = vi.fn(async () => {});
+  client.apply({
+    effect: (install: () => unknown) => {
+      const cleanup = install();
+      if (typeof cleanup === 'function') cleanups.push(cleanup as () => void);
+      return cleanup;
+    },
+    locale: {
+      register: () => () => {},
+      getSnapshot: () => ({ active: 'zh' }),
+      subscribe: () => () => {},
+    },
+    configForms: {
+      get: () => ({
+        getSnapshot: () => ({ status: 'ready', value: {}, revision: 1, writable: true }),
+        subscribe: () => () => {},
+        mutate: () => true,
+      }),
+      describe: () => undefined,
+    },
+    sessions: sessions ?? { refresh },
+    slots: {
+      inject(_name: string, register: () => unknown) {
+        registered.push(register() as (typeof registered)[number]);
+      },
+      register: (opts: { name: string; id?: string }, comp: HocLayer) => ({ opts, comp }),
+    },
+  });
+  const entry = registered.find((item) => item.opts.name === 'sidebar.session.action');
+  assert.ok(entry, 'the sidebar.session.action layer registered');
+  // The render machinery synthesizes `t` from the registration's locale; the
+  // plain stub passes it through the props instead.
+  const layer: HocLayer = (props) => entry!.comp({ ...props, t: faultT });
+  let tree: Element | null = null;
+  setRerender(() => {
+    resetHooks();
+    tree = layer({ wide: true });
+  });
+  tree = layer({ wide: true });
+  // Let the first status read settle before the caller asserts.
+  await vi.advanceTimersByTimeAsync(0);
+  return {
+    layer,
+    tree: () => tree as Element | null,
+    refresh,
+    dispose: () => {
+      while (cleanups.length > 0) cleanups.pop()!();
+    },
+  };
+}
+
+/** A session-list store shaped like DSH's SnapshotStore<SessionListState>. */
+function sessionListStore() {
+  const listeners = new Set<() => void>();
+  let phase: string = 'pending';
+  return {
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    getSnapshot: () => ({ phase }),
+    settle() {
+      phase = 'ready';
+      for (const listener of [...listeners]) listener();
+    },
+  };
+}
+
+test('a settled session-list baseline triggers one status read, then stops listening', async () => {
+  vi.useFakeTimers();
+  const state = { create: 'unavailable' as string | undefined };
+  const status = vi.fn(async () =>
+    Response.json({ ok: true, ready: true, ...(state.create ? { create: state.create } : {}) }),
+  );
+  const list = sessionListStore();
+  const refresh = vi.fn(async () => {});
+  const { layer, dispose } = await mountStorageFaultLayer(status, {
+    refresh,
+    list,
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    const readsAfterMount = status.mock.calls.length;
+    // A pending list settles: the baseline read fires at once.
+    list.settle();
+    await vi.advanceTimersByTimeAsync(0);
+    assert.equal(status.mock.calls.length, readsAfterMount + 1, 'settled baseline read');
+    const children = { type: 'button', props: null, children: [] };
+    const rendered = layer({ wide: true, children }) as Element;
+    assert.match(JSON.stringify(rendered), /新会话未能保存/, 'create fault surfaced');
+    // Further publications of the same settled snapshot trigger nothing.
+    const readsAfterBaseline = status.mock.calls.length;
+    list.settle();
+    await vi.advanceTimersByTimeAsync(0);
+    assert.equal(status.mock.calls.length, readsAfterBaseline, 'baseline read is once');
+  } finally {
+    dispose();
+    vi.useRealTimers();
+  }
+});
+
+test('a rejected list refresh keeps the warning and Retry usable', async () => {
+  vi.useFakeTimers();
+  const state = { list: 'auth' as string | undefined };
+  const status = vi.fn(async () =>
+    Response.json({ ok: true, ready: true, ...(state.list ? { list: state.list } : {}) }),
+  );
+  const refresh = vi.fn(async () => {
+    throw new Error('list refresh failed');
+  });
+  const { layer, dispose } = await mountStorageFaultLayer(status, { refresh });
+  try {
+    const children = { type: 'button', props: null, children: [] };
+    const rendered = layer({ wide: true, children }) as Element;
+    const retry = deepFind(rendered, (el) => el.type === 'button' && el.children[0] === '重试') as
+      Element | undefined;
+    assert.ok(retry, 'Retry button rendered');
+    // The rejected refresh is contained: no unhandled rejection, busy clears,
+    // and the warning stays.
+    (retry!.props!.onClick as () => void)();
+    await vi.advanceTimersByTimeAsync(0);
+    await Promise.resolve();
+    const rerendered = layer({ wide: true, children }) as Element;
+    const retryAfter = deepFind(
+      rerendered,
+      (el) => el.type === 'button' && el.children[0] === '重试',
+    ) as Element | undefined;
+    assert.equal(retryAfter?.props?.disabled, false, 'busy cleared after a failed refresh');
+    assert.equal(rerendered.type, 'div', 'warning remains');
+  } finally {
+    dispose();
+    vi.useRealTimers();
+  }
+});
+
+test.each(['cadence poll', 'host baseline'] as const)(
+  'Retry stays busy until a fresh status read after the refresh publishes (%s)',
+  async (scenario) => {
+    vi.useFakeTimers();
+    const children = { type: 'button', props: null, children: [] };
+    const deferred: Array<(response: Response) => void> = [];
+    let holdReads = false;
+    const status = vi.fn(() => {
+      if (!holdReads) return Promise.resolve(Response.json({ ok: true, ready: true, list: 'auth' }));
+      return new Promise<Response>((resolve) => deferred.push(resolve));
+    });
+    const refresh = vi.fn(async () => {});
+    const list = scenario === 'host baseline' ? sessionListStore() : undefined;
+    const { layer, dispose } = await mountStorageFaultLayer(
+      status,
+      list === undefined ? { refresh } : { refresh, list },
+    );
+    try {
+      let rendered = layer({ wide: true, children }) as Element;
+      const retry = deepFind(
+        rendered,
+        (el) => el.type === 'button' && el.children[0] === '重试',
+      ) as Element | undefined;
+      assert.ok(retry, 'Retry button rendered for a directory fault');
+      holdReads = true;
+      const mountReads = status.mock.calls.length;
+      // Start one hanging read before Retry: either the cadence poll or the
+      // host list-baseline callback's watch.refresh().
+      if (list === undefined) {
+        await vi.advanceTimersByTimeAsync(4_000);
+      } else {
+        list.settle();
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      assert.equal(status.mock.calls.length, mountReads + 1, 'one pre-Retry read started');
+      assert.equal(deferred.length, 1, 'the pre-Retry read is pending');
+      const oldRead = deferred.shift()!;
+      (retry!.props!.onClick as () => void)();
+      await vi.advanceTimersByTimeAsync(0);
+      // No second read overlaps the hanging read; busy lasts until a fresh read.
+      assert.equal(status.mock.calls.length, mountReads + 1, 'fresh read waits for the old read');
+      assert.equal(deferred.length, 0);
+      rendered = layer({ wide: true, children }) as Element;
+      const busy = deepFind(
+        rendered,
+        (el) => el.type === 'button' && el.children[0] === '重试',
+      ) as Element | undefined;
+      assert.equal(busy?.props?.disabled, true, 'busy while the old read is in flight');
+      // The old read returns; only now does the post-refresh read begin.
+      oldRead(Response.json({ ok: true, ready: true, list: 'auth' }));
+      await vi.advanceTimersByTimeAsync(0);
+      assert.equal(status.mock.calls.length, mountReads + 2, 'the fresh read started serially');
+      assert.equal(deferred.length, 1, 'the post-refresh read is pending');
+      const fresh = deferred.shift()!;
+      // A re-entrant Retry only shares the register lock; it starts no read.
+      (busy!.props!.onClick as () => void)();
+      await vi.advanceTimersByTimeAsync(0);
+      assert.equal(status.mock.calls.length, mountReads + 2, 'overlapping Retry starts no read');
+      assert.equal(deferred.length, 0);
+      rendered = layer({ wide: true, children }) as Element;
+      const stillBusy = deepFind(
+        rendered,
+        (el) => el.type === 'button' && el.children[0] === '重试',
+      ) as Element | undefined;
+      assert.equal(stillBusy?.props?.disabled, true, 'busy survives the old read and re-entry');
+      assert.match(JSON.stringify(rendered), /云端会话暂不可用：访问被拒绝。/, 'old answer stays');
+      // The post-refresh read's answer publishes and only then clears busy.
+      fresh(Response.json({ ok: true, ready: true, list: 'rate-limit' }));
+      await vi.advanceTimersByTimeAsync(0);
+      rendered = layer({ wide: true, children }) as Element;
+      const cleared = deepFind(
+        rendered,
+        (el) => el.type === 'button' && el.children[0] === '重试',
+      ) as Element | undefined;
+      assert.equal(cleared?.props?.disabled, false, 'busy cleared after the fresh read published');
+      assert.match(JSON.stringify(rendered), /云端会话当前受到限流。/, 'fresh read result published');
+    } finally {
+      dispose();
+      vi.useRealTimers();
+    }
+  },
+);
+
+test('the sidebar layer renders children unchanged while storage is healthy', async () => {
+  vi.useFakeTimers();
+  const status = vi.fn(async () => Response.json({ ok: true, ready: true }));
+  const { layer, dispose } = await mountStorageFaultLayer(status);
+  try {
+    const children = { type: 'button', props: null, children: [] };
+    const rendered = layer({ wide: true, children });
+    assert.equal((rendered as Element).type, 'button', 'healthy: children returned as-is');
+    assert.ok(
+      status.mock.calls.length <= 2,
+      'at most the handoff probe and the fault watch read the route on mount',
+    );
+  } finally {
+    dispose();
+    vi.useRealTimers();
+  }
+});
+
+test('the sidebar layer surfaces the list fault copy and Retry, then recovers', async () => {
+  vi.useFakeTimers();
+  const state = { list: 'auth' as string | undefined };
+  const status = vi.fn(async () =>
+    Response.json({ ok: true, ready: true, ...(state.list ? { list: state.list } : {}) }),
+  );
+  const { layer, tree, refresh, dispose } = await mountStorageFaultLayer(status);
+  try {
+    const children = { type: 'button', props: null, children: [] };
+    let rendered = layer({ wide: true, children }) as Element;
+    const text = JSON.stringify(rendered);
+    assert.match(text, /云端会话暂不可用：访问被拒绝。/, 'zh list auth copy');
+    assert.doesNotMatch(text, /account is unavailable/, 'no raw upstream text');
+    // The New Session button is still forwarded, inside the content stack.
+    const content = rendered.children.find(
+      (child) => (child as Element).props?.className === 'StorageFault_content',
+    ) as Element;
+    assert.ok(content && content.children.includes(children));
+    const retry = deepFind(rendered, (el) => el.type === 'button' && el.children[0] === '重试') as
+      Element | undefined;
+    assert.ok(retry, 'Retry button rendered for a directory fault');
+    (retry!.props!.onClick as () => void)();
+    assert.ok(refresh.mock.calls.length >= 1, 'Retry triggers the session list refresh');
+    assert.ok(
+      status.mock.calls.length >= 2,
+      'Retry refreshes the status at once (mount read + forced read)',
+    );
+    // Recovery: the next read reports health, and the warning disappears.
+    state.list = undefined;
+    await vi.advanceTimersByTimeAsync(4_000);
+    rendered = layer({ wide: true, children }) as Element;
+    assert.equal((rendered as Element).type, 'button', 'recovered: children returned as-is');
+    // The short visible cadence keeps reading without upstream probes.
+    const probesAtIdle = status.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(12_000);
+    assert.equal(status.mock.calls.length, probesAtIdle + 3, '4s idle cadence');
+  } finally {
+    dispose();
+    vi.useRealTimers();
+  }
+});
+
+test('the create fault shows actionable copy without a Retry button', async () => {
+  vi.useFakeTimers();
+  const status = vi.fn(async () => Response.json({ ok: true, ready: true, create: 'unavailable' }));
+  const { layer, dispose } = await mountStorageFaultLayer(status);
+  try {
+    const children = { type: 'button', props: null, children: [] };
+    const rendered = layer({ wide: true, children }) as Element;
+    const text = JSON.stringify(rendered);
+    assert.match(text, /新会话未能保存：记忆服务暂不可用。/, 'zh create unavailable copy');
+    const retry = deepFind(rendered, (el) => el.type === 'button' && el.children[0] === '重试');
+    assert.equal(retry, undefined, 'create faults offer no automatic Retry');
+  } finally {
+    dispose();
+    vi.useRealTimers();
+  }
+});
+
+test('an absent or not-ready status route is not treated as an upstream fault', async () => {
+  vi.useFakeTimers();
+  let response = new Response(null, { status: 404 });
+  const status = vi.fn(async () => response);
+  const { layer, dispose } = await mountStorageFaultLayer(status);
+  try {
+    const children = { type: 'button', props: null, children: [] };
+    assert.equal((layer({ wide: true, children }) as Element).type, 'button');
+    response = Response.json({ ok: true, ready: false });
+    await vi.advanceTimersByTimeAsync(4_000);
+    assert.equal((layer({ wide: true, children }) as Element).type, 'button');
+  } finally {
+    dispose();
+    vi.useRealTimers();
+  }
+});
+
+test('the warning stops reading once the client disposes', async () => {
+  vi.useFakeTimers();
+  const status = vi.fn(async () => Response.json({ ok: true, ready: true, list: 'auth' }));
+  const { dispose } = await mountStorageFaultLayer(status);
+  await vi.advanceTimersByTimeAsync(10);
+  dispose();
+  const probes = status.mock.calls.length;
+  await vi.advanceTimersByTimeAsync(120_000);
+  assert.equal(status.mock.calls.length, probes, 'no status read after disposal');
+});
+
+test('the collapsed rail renders the narrow mark with an accessible message', async () => {
+  vi.useFakeTimers();
+  const status = vi.fn(async () => Response.json({ ok: true, ready: true, list: 'auth' }));
+  const { layer, refresh, dispose } = await mountStorageFaultLayer(status);
+  try {
+    const children = { type: 'button', props: null, children: [] };
+    const rendered = layer({ wide: false, children }) as Element;
+    // The plugin-owned wrapper forwards the New Session button in a content
+    // stack and appends the narrow warning after it.
+    const content = rendered.children.find(
+      (child) => (child as Element).props?.className === 'StorageFault_content',
+    ) as Element;
+    assert.ok(content, 'content wrapper present');
+    assert.ok(content.children.includes(children), 'the New Session button is forwarded');
+    assert.equal(rendered.props?.['data-narrow'], '', 'narrow treatment on the wrapper');
+    const warning = rendered.children.find(
+      (child) => (child as Element).props?.role === 'status',
+    ) as Element;
+    assert.ok(warning, 'narrow warning present');
+    assert.equal(warning.props?.['data-narrow'], '', 'narrow treatment');
+    // The narrow warning is one focusable anchor inside the rc.1 primitives
+    // Tooltip (openOnClick, portal): the accessible name carries the fault
+    // copy plus the Retry action, so Tab/hover/tap can learn it. The stub's
+    // $$tooltip marker finds the element whose type is the Tooltip function.
+    const tooltip = deepFind(
+      warning,
+      (el) => typeof el.type === 'function' && (el.type as { $$tooltip?: boolean }).$$tooltip === true,
+    ) as Element | undefined;
+    assert.ok(tooltip, 'the rc.1 primitives Tooltip wraps the narrow anchor');
+    assert.equal(tooltip!.props!.label, '云端会话暂不可用：访问被拒绝。');
+    assert.equal(tooltip!.props!.openOnClick, true, 'tap pins the explanation');
+    assert.equal(tooltip!.props!.portal, true, 'the bubble escapes clipped rail ancestors');
+    const anchor = deepFind(
+      warning,
+      (el) => el.type === 'button' && el.props?.className === 'StorageFault_narrowButton',
+    ) as Element | undefined;
+    assert.ok(anchor, 'the narrow anchor is a native focusable button');
+    assert.match(String(anchor!.props!['aria-label']), /云端会话暂不可用：访问被拒绝。/);
+    assert.match(String(anchor!.props!['aria-label']), /重试/, 'the name states the Retry action');
+    // The Tooltip owns the hover bubble; the native title stays empty so one
+    // anchor never draws two overlapping descriptions.
+    assert.equal(anchor!.props!.title, undefined);
+    const mark = deepFind(warning, (el) => el.props?.['aria-hidden'] === true);
+    assert.ok(mark, 'one small aria-hidden warning mark');
+    // A directory fault's narrow anchor is the Retry itself: Enter/click
+    // runs the single-flight list refresh.
+    const retries = refresh.mock.calls.length;
+    (anchor!.props!.onClick as () => void)();
+    assert.equal(refresh.mock.calls.length, retries + 1, 'the narrow anchor retries the list');
+  } finally {
+    dispose();
+    vi.useRealTimers();
+  }
+});
+
+test('the collapsed rail discloses a create fault without re-sending a create', async () => {
+  vi.useFakeTimers();
+  const status = vi.fn(async () => Response.json({ ok: true, ready: true, create: 'unavailable' }));
+  const { layer, refresh, dispose } = await mountStorageFaultLayer(status);
+  try {
+    const children = { type: 'button', props: null, children: [] };
+    const rendered = layer({ wide: false, children }) as Element;
+    const warning = rendered.children.find(
+      (child) => (child as Element).props?.role === 'status',
+    ) as Element;
+    assert.ok(warning, 'narrow warning present');
+    const tooltip = deepFind(
+      warning,
+      (el) => typeof el.type === 'function' && (el.type as { $$tooltip?: boolean }).$$tooltip === true,
+    ) as Element | undefined;
+    assert.ok(tooltip, 'the rc.1 primitives Tooltip wraps the narrow anchor');
+    assert.equal(tooltip!.props!.label, '新会话未能保存：记忆服务暂不可用。');
+    assert.equal(tooltip!.props!.openOnClick, true, 'tap/keyboard reads the reason');
+    assert.equal(tooltip!.props!.portal, true, 'the bubble escapes clipped rail ancestors');
+    // The create fault's anchor has no retry action of its own: activating
+    // it (tap, Enter) only toggles the Tooltip's disclosure, so the list
+    // refresh — and any create — is never re-sent from the rail.
+    const anchor = deepFind(
+      warning,
+      (el) => el.type === 'button' && el.props?.className === 'StorageFault_narrowButton',
+    ) as Element | undefined;
+    assert.ok(anchor, 'the narrow anchor is a native focusable button');
+    assert.equal(anchor!.props!.onClick, undefined, 'no retry action on a create fault');
+    assert.match(String(anchor!.props!['aria-label']), /新会话未能保存：记忆服务暂不可用。/);
+    assert.doesNotMatch(String(anchor!.props!['aria-label']), /重试/, 'no Retry in a create fault name');
+    assert.equal(anchor!.props!.title, undefined, 'the Tooltip owns the bubble, not the title');
+    // No refresh beyond the host's own mount-time list loop: activating the
+    // create fault's anchor must add nothing.
+    const before = refresh.mock.calls.length;
+    assert.doesNotMatch(String(anchor!.props!['aria-label']), /storageRetry/);
+    assert.equal(
+      JSON.stringify(warning).includes('"onClick"'),
+      false,
+      'no onClick on the create fault anchor',
+    );
+    assert.equal(refresh.mock.calls.length, before, 'activating the anchor triggers no refresh');
+  } finally {
+    dispose();
+    vi.useRealTimers();
+  }
+});
+
+test('local desktop storage installs no sidebar warning', async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('document', { baseURI: 'https://dsh.example/' });
+  const status = vi.fn(async () => Response.json({ ok: true, ready: true }));
+  vi.stubGlobal('fetch', status);
+  const { registration, require } = loadRegistration();
+  const client = registration.factory(require) as Exports;
+  const names: string[] = [];
+  client.apply(
+    {
+      effect: (install: () => unknown) => install(),
+      locale: {
+        register: () => () => {},
+        getSnapshot: () => ({ active: 'zh' }),
+        subscribe: () => () => {},
+      },
+      configForms: {
+        get: () => ({
+          getSnapshot: () => ({ status: 'ready', value: {}, revision: 1, writable: true }),
+          subscribe: () => () => {},
+          mutate: () => true,
+        }),
+        describe: () => undefined,
+      },
+      slots: {
+        inject(name: string, register: () => unknown) {
+          names.push(name);
+          void register();
+        },
+        register: () => () => {},
+      },
+    },
+    {
+      desktopStorageStatus: { get: () => ({ current: 'local', restartRequired: false }) },
+    },
+  );
+  assert.equal(
+    names.includes('sidebar.session.action'),
+    false,
+    'no sidebar layer for local storage',
+  );
+  assert.equal(status.mock.calls.length, 0, 'no status read for local storage');
 });

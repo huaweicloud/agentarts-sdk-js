@@ -8,14 +8,15 @@ import {
   CHECK_ERRORS,
   DESKTOP_STORAGE_FIELD,
   SETTING_POLICIES,
-  STATUS_PATH,
   needsValidation,
   type CheckError,
   type DesktopStorageStatus,
 } from '../shared/connection-check.js';
 import { en, zh, type CopyKey, type Translate } from './locales.js';
+import { fetchHostRoute, readPersistenceStatus } from './host-route.js';
 import { registerMemoryViews, type MemoryViewContext } from './memory-views.js';
 import { createSessionRefreshLoop } from './session-directory.js';
+import { registerStorageFault } from './storage-fault.js';
 import css from './AgentArtsSettings.module.css';
 
 /** The plugin's module name, as the bundle patch declares it. */
@@ -255,20 +256,12 @@ function checkPayload(ops: readonly SettingsPathOp[]): Record<string, string> {
 }
 
 async function checkConnection(changes: Record<string, string>): Promise<CheckFailure | undefined> {
-  const page = globalThis as typeof globalThis & {
-    document: { baseURI: string };
-    __DSH_TRANSPORT__?: { fetch?: typeof fetch };
-  };
-  const send =
-    page.__DSH_TRANSPORT__?.fetch ?? ((url: string, init: RequestInit) => fetch(url, init));
   const signal = AbortSignal.timeout(CLIENT_TIMEOUT_MS);
   try {
-    const response = await send(new URL(CHECK_PATH.slice(1), page.document.baseURI).href, {
+    const response = await fetchHostRoute(CHECK_PATH, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(changes),
-      redirect: 'error',
-      mode: 'same-origin',
       signal,
     });
     if (!response.ok) throw new Error('Connection check unavailable');
@@ -829,6 +822,11 @@ function MemoryRowConfig(props: SettingsProps): unknown {
 
 interface ClientSessions {
   refresh?: () => Promise<void>;
+  /** Session-list store: a `phase: 'ready'` snapshot is a settled baseline. */
+  list?: {
+    subscribe(listener: () => void): () => void;
+    getSnapshot(): { phase?: unknown };
+  };
 }
 
 interface ClientRemote {
@@ -854,23 +852,8 @@ function generationOf(snapshot: ConfigSnapshot): number | undefined {
 // settings check uses. `absent` (404) means the plugin's server half is not
 // loaded: there is nothing to wait for, so the watcher stops.
 async function probePersistenceStatus(): Promise<Readiness> {
-  const page = globalThis as typeof globalThis & {
-    document: { baseURI: string };
-    __DSH_TRANSPORT__?: { fetch?: typeof fetch };
-  };
-  const send =
-    page.__DSH_TRANSPORT__?.fetch ?? ((url: string, init: RequestInit) => fetch(url, init));
   try {
-    const response = await send(new URL(STATUS_PATH.slice(1), page.document.baseURI).href, {
-      method: 'GET',
-      redirect: 'error',
-      mode: 'same-origin',
-      signal: AbortSignal.timeout(READINESS_PROBE_TIMEOUT_MS),
-    });
-    if (response.status === 404) return 'absent';
-    if (!response.ok) return 'pending';
-    const result = (await response.json().catch(() => null)) as { ready?: boolean } | null;
-    return result?.ready === true ? 'ready' : 'pending';
+    return (await readPersistenceStatus(AbortSignal.timeout(READINESS_PROBE_TIMEOUT_MS))).state;
   } catch {
     return 'pending';
   }
@@ -908,6 +891,22 @@ export function apply(
       getSnapshot: () => recallChoice(form.getSnapshot().value) === 'auto',
     });
   });
+
+  // The sidebar storage-fault warning lives only while AgentArts storage is
+  // (or may become) active: local JSONL never reports upstream faults, and
+  // the inactive half must not poll the status route. Registration happens
+  // synchronously here; registerStorageFault owns its own effect cleanup.
+  const local = config?.desktopStorageStatus?.get()?.current === 'local';
+  if (!local) {
+    registerStorageFault({
+      locale: LOCALE,
+      sessions: ctx.sessions ?? {},
+      slots: ctx.slots,
+      effect: (install: () => () => void): void => {
+        ctx.effect(install);
+      },
+    });
+  }
 
   ctx.effect(() => {
     const desktop = config?.desktopStorageStatus?.get() !== undefined || 'dshDesktop' in globalThis;

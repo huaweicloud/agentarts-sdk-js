@@ -10,6 +10,7 @@ import {
   type SessionHeader,
 } from '@deepseek-ai/dsh-session';
 import { SETTING_POLICIES } from '../../../../packages/dsh-agentarts-memory/src/shared/connection-check.js';
+import { SessionStoreError } from '../../../../packages/dsh-agentarts-memory/src/shared/session-store-error.js';
 import { CLEANUP_TIMEOUT_MS } from '../../../../packages/dsh-agentarts-memory/src/storage-probe.js';
 /** The route's separate cleanup window: probe deadline plus slack. */
 const CLEANUP_WINDOW = CLEANUP_TIMEOUT_MS + 500;
@@ -84,7 +85,7 @@ async function mountCheck(config: DshConfig, services: Record<string, unknown> =
         new Request('https://dsh.example/api/dsh-agentarts-memory/status'),
       );
       assert.equal(result.status, 200);
-      return result.json() as Promise<{ ok?: boolean; ready?: boolean }>;
+      return result.json() as Promise<{ ok?: boolean; ready?: boolean; list?: string; create?: string }>;
     },
     check: async (draft: object, signal?: AbortSignal) => {
       const handler = handlers.get('/api/dsh-agentarts-memory/check')!;
@@ -192,11 +193,27 @@ test('check rejects non-list responses and conflicting environment overrides', a
   }
 });
 
-test('the status route reports readiness only once the persistence service mounts', async () => {
+test('the status route reports readiness and sanitized storage faults without raw detail', async () => {
   // Complete configuration wires the plugin at once: the service is mounted.
   const ready = await mountCheck(configured('http://127.0.0.1:1'));
   try {
     assert.ok(ready.log.journal, 'the plugin wired');
+    // Healthy: the optional fields are omitted entirely, so the historical
+    // `{ ok, ready }` shape (and its compatibility test) holds.
+    assert.deepEqual(await ready.status(), { ok: true, ready: true });
+    // A 401 listing latches the sanitized code; no upstream text is served.
+    const token = (ready.host.sessionPersistence as DshSessionPersistence).health.begin('list');
+    (ready.host.sessionPersistence as DshSessionPersistence).health.observe(
+      'list',
+      new SessionStoreError('request_failed', 'account is unavailable (private detail)', {
+        status: 401,
+      }),
+      undefined,
+      token,
+    );
+    assert.deepEqual(await ready.status(), { ok: true, ready: true, list: 'auth' });
+    // A successful listing clears it again.
+    (ready.host.sessionPersistence as DshSessionPersistence).health.resolve('list', undefined, token);
     assert.deepEqual(await ready.status(), { ok: true, ready: true });
   } finally {
     ready.dispose();
@@ -204,7 +221,8 @@ test('the status route reports readiness only once the persistence service mount
 
   // A half-configured plugin parks in setup-pending mode: the route still
   // answers (it registers independently of persistence) but reports not
-  // ready, so the client keeps waiting for the handoff.
+  // ready, so the client keeps waiting for the handoff. No persistence
+  // service means no fault fields at all.
   const pending = await mountCheck({ spaceId: 'space-1', apiKey: 'saved-key' });
   try {
     assert.equal(pending.log.journal, undefined, 'the plugin is parked');

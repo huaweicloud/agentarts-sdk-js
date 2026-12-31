@@ -241,12 +241,20 @@ export function registerConnectionCheck(
     });
     // The readiness probe the client polls while the host completes this
     // plugin's persistence handoff: one boolean, no session data, no config.
+    // While the live persistence service owns this scope's journal, the route
+    // also serves its sanitized storage-health codes — fixed values only,
+    // omitted entirely when no fault is latched, so the shape older clients
+    // and compatibility tests expect (`{ ok, ready }`) is preserved.
     scope.get('connection').fetch.register({
       path: STATUS_PATH,
       methods: ['GET'],
       requestBody: 'buffered',
       async fetch(): Promise<Response> {
-        return Response.json({ ok: true, ready: !!source.client() });
+        const client = source.client();
+        const service = source.persistence();
+        const report =
+          service && client ? service.health.report(client.authenticationGeneration) : {};
+        return Response.json({ ok: true, ready: !!client, ...report });
       },
     });
     scope.get('connection').fetch.register({

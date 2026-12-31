@@ -10,6 +10,7 @@ import {
   SessionHandleClosedError,
   SessionAlreadyOwnedError,
 } from '@deepseek-ai/dsh-session-persistence';
+import { HarnessError } from '@deepseek-ai/dsh-llm';
 
 import { SessionStoreError } from '../../../../packages/dsh-agentarts-memory/src/shared/session-store-error.js';
 
@@ -354,7 +355,15 @@ test('a failed head lookup after the entire fork seed commits keeps the history'
         parentSource: { sessionId: 'parent', endSeq: 0, events: seededEvents() },
       } as never,
     ),
-    (error) => error === failure,
+    (error: unknown) => {
+      // The committed history survives (below); the host-facing create
+      // refusal is the sanitized fixed message, never the raw store text.
+      assert.ok(error instanceof HarnessError);
+      assert.equal((error as { code?: string }).code, 'SESSION_CREATE_UNAVAILABLE');
+      assert.match((error as Error).message, /Could not create the AgentArts session/);
+      assert.doesNotMatch((error as Error).message, /HTTP 503/);
+      return true;
+    },
   );
   assert.equal(store.deleteAttempts, 0);
   store.getSession = get;
@@ -386,11 +395,17 @@ for (const status of [403, 503]) {
           parentSource: { sessionId: 'parent', endSeq: 0, events: seededEvents() },
         } as never,
       ),
-      (error: unknown) =>
-        error instanceof AggregateError &&
-        ((error as AggregateError).errors[0] as SessionStoreError).status === 503 &&
-        (error as AggregateError).errors[1] === refused &&
-        error.message.includes(id),
+      (error: unknown) => {
+        // The create exit replaces the raw aggregate with the fixed warning;
+        // the id stays addressable so the operator can verify before reuse.
+        assert.ok(error instanceof HarnessError);
+        assert.equal((error as { code?: string }).code, 'SESSION_CREATE_SEED_UNCLEAN');
+        assert.match((error as Error).message, /cleanup could not be confirmed/);
+        assert.match((error as Error).message, new RegExp(String(id)));
+        assert.equal((error as { cause?: unknown }).cause, undefined);
+        assert.doesNotMatch((error as Error).message, /DELETE failed|HTTP 503/);
+        return true;
+      },
     );
     assert.equal(store.deleteAttempts, 1);
     assert.equal(store.rows.get(id)!.length, 100);
