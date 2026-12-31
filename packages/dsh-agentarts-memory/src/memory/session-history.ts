@@ -605,10 +605,10 @@ function renderHistory(value: unknown): string {
   const lines: string[] = [];
   for (const session of result.sessions ?? []) {
     lines.push(
-      `Session ${session.session_id}: ${session.total_events} stored events, window at offset ${session.offset}.`,
+      `Session ${session.session_id}: conversation text at raw offset ${session.offset} (${session.total_events} raw events total). Internal events are omitted.`,
     );
     for (const event of session.events) lines.push(`[${event.seq}] ${event.type} ${event.text}`);
-    if (!session.events.length) lines.push('No events in this window.');
+    if (!session.events.length) lines.push('No conversation text in this window.');
     if (session.truncated) lines.push('Some event text or events were omitted by the output limit.');
     if (session.previous_offset !== undefined) lines.push(`Previous offset: ${session.previous_offset}.`);
     if (session.next_offset !== undefined) lines.push(`Next offset: ${session.next_offset}.`);

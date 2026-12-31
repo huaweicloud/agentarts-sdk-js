@@ -479,6 +479,12 @@ test('mixed stored events project only text and page by raw positions', async (t
   assert.equal(w.truncated, false);
   assert.equal(w.next_offset, 8, 'next offset advances by raw events, not projected count');
   assert.ok(!JSON.stringify(first).includes(secret), 'no internal or private text leaks');
+  const firstText = run.history.output!.render!({}, first)[0]!.text;
+  assert.match(
+    firstText,
+    /^Session mixed-1: conversation text at raw offset 0 \(16 raw events total\)\. Internal events are omitted\./,
+  );
+  assert.doesNotMatch(firstText, /stored events|window at offset|No events in this window|omitted raw events/);
 
   const tail = await call({});
   const [tailWindow] = tail.sessions;
@@ -487,6 +493,10 @@ test('mixed stored events project only text and page by raw positions', async (t
   assert.equal(tailWindow.truncated, false);
   assert.equal(tailWindow.previous_offset, 0);
   assert.equal(tailWindow.next_offset, undefined);
+  const tailText = run.history.output!.render!({}, tail)[0]!.text;
+  assert.match(tailText, /conversation text at raw offset 8 \(16 raw events total\)/);
+  assert.match(tailText, /^No conversation text in this window\.$/m);
+  assert.match(tailText, /Previous offset: 0\./);
   const back = await call({ offset: tailWindow.previous_offset, limit: 8 });
   assert.deepEqual(back.sessions[0].events.map((item: any) => item.seq), [1, 3, 4, 5]);
 });
@@ -842,8 +852,9 @@ test('the tool renders a compact text summary and validates its output schema', 
   const value = await run.history.execute({ session_id: 'render-1' }, execOf(CALLER));
   const blocks = run.history.output!.render!({}, value);
   assert.equal(blocks.length, 1);
-  assert.match(blocks[0]!.text, /Session render-1/);
+  assert.match(blocks[0]!.text, /^Session render-1: conversation text at raw offset 0 \(1 raw events total\)\. Internal events are omitted\./);
   assert.match(blocks[0]!.text, /rendered body/);
+  assert.doesNotMatch(blocks[0]!.text, /omitted raw events/);
   // The schema describes exactly the canonical output.
   assert.deepEqual(Object.keys(run.history.output!.schema.properties!), [
     'no_matching_summary',
