@@ -326,6 +326,21 @@ test('session creation is never replayed on 503', async () => {
   );
 });
 
+test('a session collection POST 404 maps to request_failed, keeping the status', async () => {
+  await withServer(
+    () => statusBody(404),
+    async (memory, requests) => {
+      await assert.rejects(
+        memory.createSession({ id: 'new-session', meta: {} }),
+        (error: SessionStoreError) => assertKind(error, 'request_failed', 404),
+      );
+      assert.equal(requests.length, 1, 'no retry for creation');
+      assert.equal(requests[0]!.method, 'POST');
+      assert.equal(requests[0]!.path, `/v1/core/spaces/${SPACE}/sessions`);
+    },
+  );
+});
+
 test('session deletion is never replayed on 503', async () => {
   await withServer(
     () => statusBody(503),

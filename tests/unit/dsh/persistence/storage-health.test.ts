@@ -284,6 +284,24 @@ test('a directory listing 404 latches unavailable, not an empty library', async 
 // sidebar classification and the retry semantics for the typed contract
 // errors stay untouched.
 
+test('a create whose collection route answers 404 latches the create fault', async (t) => {
+  const store = failingStore();
+  const { persistence, dispose } = await mountPersistence(store);
+  t.onTestFinished(dispose);
+  store.createSession = async () => {
+    throw new SessionStoreError('request_failed', 'HTTP 404', { status: 404 });
+  };
+  await assert.rejects(
+    persistence.create(header('orphaned')),
+    (error: unknown) => {
+      assert.ok(error instanceof HarnessError);
+      assert.equal((error as { code?: string }).code, 'SESSION_CREATE_UNAVAILABLE');
+      return true;
+    },
+  );
+  assert.deepEqual(persistence.health.report(0), { create: 'unavailable' });
+});
+
 test('a rejected create reports the fixed sanitized message, not the store text', async (t) => {
   const store = failingStore();
   const { persistence, dispose } = await mountPersistence(store);

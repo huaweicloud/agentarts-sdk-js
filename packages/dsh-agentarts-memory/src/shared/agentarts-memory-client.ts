@@ -182,11 +182,16 @@ export class MemoryNamespaceSwitchError extends SessionStoreError {
   }
 }
 
-function requestError(error: MemoryAPIException, retryAfter: string | null): SessionStoreError {
+function requestError(
+  error: MemoryAPIException,
+  retryAfter: string | null,
+  sessionCollectionPost: boolean,
+): SessionStoreError {
   const { statusCode: status, errorCode: code, errorMsg } = error;
   let kind: SessionStoreError['kind'] = 'request_failed';
   if (code === 'AgentArts.01020101') kind = 'already_exists';
-  else if (status === 404) kind = 'not_found';
+  // A create-route 404 describes a failed request to the collection.
+  else if (status === 404 && !sessionCollectionPost) kind = 'not_found';
   else if (status === 409) kind = 'conflict';
   else if (status === 400 && /Message id already exists/i.test(errorMsg))
     kind = 'duplicate_message';
@@ -446,6 +451,7 @@ export class AgentArtsMemoryClient {
     const origin = pinnedTarget.endpoint.origin;
     const namespace = AgentArtsMemoryClient.namespaceOf(pinnedTarget);
     const requestPath = namespace.slice(origin.length) + path;
+    const sessionCollectionPost = method === 'POST' && path === '/sessions';
     const authentication = connection?.authentication ?? this.authenticationSelection();
     const expected = { target: pinnedTarget, authentication };
     const checkDispatch = () => {
@@ -464,7 +470,9 @@ export class AgentArtsMemoryClient {
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
       try {
-        return await this.#requestOnce(method, origin, requestPath, bytes, signal, checkDispatch, readCredentials);
+        return await this.#requestOnce(
+          method, origin, requestPath, bytes, signal, checkDispatch, readCredentials, sessionCollectionPost,
+        );
       } catch (error) {
         if (
           !(error instanceof SessionStoreError) ||
@@ -497,7 +505,8 @@ export class AgentArtsMemoryClient {
     bytes: string | undefined,
     signal: AbortSignal | undefined,
     checkDispatch: () => void,
-    readCredentials?: Credentials,
+    readCredentials: Credentials | undefined,
+    sessionCollectionPost: boolean,
   ): Promise<any> {
     checkDispatch();
     const credentials = await this.#credentialProvider.getCredentials(signal);
@@ -519,7 +528,11 @@ export class AgentArtsMemoryClient {
         (error.statusCode !== 0 && error.statusCode < 300)
       )
         throw error;
-      throw requestError(error, service.response?.headers.get('Retry-After') ?? null);
+      throw requestError(
+        error,
+        service.response?.headers.get('Retry-After') ?? null,
+        sessionCollectionPost,
+      );
     }
   }
 }
