@@ -41,8 +41,8 @@ import {
 import { RecallContext } from './memory/context.js';
 import { applyRecall } from './memory/recall.js';
 import { installRecallProgress } from './memory/recall-progress.js';
-import { TOOLS_PROMPT, applyTools, MEMORY_TOOL_NAMES } from './memory/tools.js';
-import { SESSION_HISTORY_TOOL_NAME, applySessionHistoryTool } from './memory/session-history.js';
+import { applyTools, MEMORY_TOOL_NAMES } from './memory/tools.js';
+import { SESSION_HISTORY_TOOL_NAME, createSessionHistoryTool } from './memory/session-history.js';
 import { SearchCooldown } from './memory/search-throttle.js';
 import { MemoryToolOrigin } from './memory/tool-origin.js';
 import { DshSessionPersistence } from './persistence/session-persistence.js';
@@ -57,7 +57,7 @@ import {
   type MemoryIdentity,
   type MemoryIdentityProvider,
 } from './shared/identity.js';
-import type { Dispose, SystemPromptRegistry, ToolContext } from './types.js';
+import type { Dispose, ToolContext } from './types.js';
 
 export type { MemoryIdentity, MemoryIdentityProvider };
 export {
@@ -71,29 +71,6 @@ export const name = 'dsh-agentarts-memory';
 
 /** The tool registry is the one service the memory features cannot work without. */
 export const inject = ['tools'];
-
-/** System-prompt section order for the tool guidance (tool guidance lives at 100–199). */
-const PROMPT_ORDER = 106;
-
-/**
- * Extra prompt text for `recall.mode: tool`: the model cannot see the memory
- * contents, so it has to be told the capability exists, otherwise it rarely
- * calls the search tool (the usual "has a tool but never uses it" failure).
- */
-const RECALL_TOOL_HINT = [
-  'A cross-session long-term memory (Huawei Cloud AgentArts) is available through huawei_memory_search.',
-  'When the user refers to an earlier decision, something from a previous session, or an existing convention, search it first.',
-].join(' ');
-
-/**
- * The prompt section text: tool guidance, plus the availability hint when
- * recall is model-driven.
- *
- * @param config - resolved memory configuration
- */
-function toolSectionText(config: { recall: { mode: string } }): string {
-  return config.recall.mode === 'tool' ? `${RECALL_TOOL_HINT} ${TOOLS_PROMPT}` : TOOLS_PROMPT;
-}
 
 /**
  * Look up the host's {@link MemoryIdentityProvider} from the Cordis generic
@@ -349,27 +326,29 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
       const teardown: Array<() => void> = [];
       try {
         if (memoryConfig.tools.enabled) {
-          teardown.push(applyTools(ctx, client, memoryConfig, recallContext, identities, cooldown));
-          toolsActive = true;
-          const historyTool = applySessionHistoryTool(
+          const historyTool = createSessionHistoryTool(
             ctx, client, memoryConfig, identities, journal,
           );
-          if (historyTool) teardown.push(historyTool);
+          teardown.push(
+            applyTools(
+              ctx,
+              client,
+              memoryConfig,
+              recallContext,
+              identities,
+              cooldown,
+              historyTool !== undefined,
+            ),
+          );
+          toolsActive = true;
+          if (historyTool) {
+            const dispose = ctx.tools.register(historyTool);
+            teardown.push(typeof dispose === 'function' ? dispose : () => {});
+          }
           journal.toolOrigin ??= new MemoryToolOrigin(
             [...MEMORY_TOOL_NAMES, SESSION_HISTORY_TOOL_NAME],
             () => toolsActive,
           );
-          const systemPrompt = ctx.get?.('systemPrompt') as SystemPromptRegistry | undefined;
-          if (memoryConfig.recall.mode !== 'off' && systemPrompt?.section) {
-            const section = systemPrompt.section({
-              name: 'tool:agentarts_memory',
-              order: PROMPT_ORDER,
-              text: toolSectionText(memoryConfig) + (historyTool
-                ? ' Use huawei_session_history for prior sessions stored in AgentArts. Search by topic or read a known session ID, then use the returned offsets to inspect more events.'
-                : ''),
-            });
-            if (typeof section === 'function') teardown.push(section as () => void);
-          }
         }
         if (memoryConfig.recall.mode === 'auto') {
           teardown.push(

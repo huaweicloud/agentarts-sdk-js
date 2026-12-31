@@ -58,14 +58,32 @@ function registerTool(
 /** Exact names of the memory tools this plugin registers (RFC 0004 origin tracking). */
 export const MEMORY_TOOL_NAMES = ['huawei_memory_search', 'huawei_memory_save'] as const;
 
-/** Tool guidance appended to the system prompt when the tools are on. */
-export const TOOLS_PROMPT = [
-  'huawei_memory_search searches a shared cloud long-term memory (Huawei Cloud AgentArts) by meaning.',
-  'Search before asking the user to repeat context. Memories already in context are counted but omitted.',
-  'If the search fails, continue with what you already have instead of retrying it in the same turn.',
-  'Mention the memory lookup briefly only when the user explicitly depends on its result.',
-  'huawei_memory_save returns saved: false. Do not use it to store memories.',
-].join(' ');
+/** Model-facing search guidance; proactive advice depends on the recall mode. */
+const SEARCH_DESCRIPTION =
+  'Recall earlier decisions, facts, or preferences from AgentArts. ' +
+  'Matches already in context are counted and omitted. ' +
+  'On failure, continue without retrying this turn. ' +
+  'Mention the search only when the answer depends on it.';
+
+const SEARCH_MODE_GUIDANCE: Record<ResolvedMemoryConfig['recall']['mode'], string> = {
+  tool: 'Before asking the user to restate context, search memory first.',
+  auto: 'Search only to fill information clearly missing from the current context.',
+  off: '',
+};
+
+const HISTORY_ROUTING_GUIDANCE =
+  'For exact quotes or chronology, use huawei_session_history directly and inspect its result before deciding whether to search memory.';
+
+function searchDescription(
+  mode: ResolvedMemoryConfig['recall']['mode'],
+  historyAvailable: boolean,
+): string {
+  return [
+    SEARCH_DESCRIPTION,
+    ...(historyAvailable ? [HISTORY_ROUTING_GUIDANCE] : []),
+    ...(SEARCH_MODE_GUIDANCE[mode] ? [SEARCH_MODE_GUIDANCE[mode]] : []),
+  ].join(' ');
+}
 
 /** Execution context of a tool call, carrying the current agent session. */
 interface ToolExec {
@@ -139,6 +157,7 @@ function renderSearchOutput(
  * @param context - shared view of committed recall and search messages
  * @param identities - the plugin's platform-identity policy
  * @param cooldown - the search cooldown shared with the auto-recall lanes
+ * @param sessionHistoryAvailable - whether huawei_session_history is registered in this scope
  * @returns one disposer that unregisters everything this call registered —
  *          the caller owns the scope (see {@link registerTool}); a failure
  *          partway through registration rolls back here and throws instead
@@ -150,6 +169,7 @@ export function applyTools(
   context: RecallContext,
   identities: SessionIdentities,
   cooldown: SearchCooldown,
+  sessionHistoryAvailable = false,
 ): () => void {
   const search = createSearch(ctx, client, cooldown, 'memory search');
   /**
@@ -179,8 +199,7 @@ export function applyTools(
   try {
     registerTool(ctx, disposers, {
       name: 'huawei_memory_search',
-      description:
-        'Search the shared cloud long-term memory (Huawei Cloud AgentArts) by semantic similarity and return matching facts with their scores. Matches already in context are counted in already_in_context and omitted from results.',
+      description: searchDescription(config.recall.mode, sessionHistoryAvailable),
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -188,16 +207,16 @@ export function applyTools(
         properties: {
           query: {
             type: 'string',
-            description: 'Natural language query describing the context you need recalled.',
+            description: 'Short natural-language query for the memory you need.',
           },
           top_k: {
             type: 'integer',
-            description: `Maximum results to return (default ${config.recall.topK}).`,
+            description: `Maximum results (${MEMORY_LIMITS.topK.min}-${MEMORY_LIMITS.topK.max}, default ${config.recall.topK}).`,
           },
           strategy_type: {
             type: 'string',
             description:
-              'Optional memory type filter: semantic, episodic, user_preference, summary, procedural.',
+              'Optional memory type: semantic, episodic, user_preference, summary, procedural.',
           },
         },
       },
@@ -356,7 +375,7 @@ export function applyTools(
     registerTool(ctx, disposers, {
       name: 'huawei_memory_save',
       description:
-        'Memory saving is unavailable. This tool returns saved: false and does not store the supplied text.',
+        'Not available: returns saved: false and stores nothing.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -364,7 +383,7 @@ export function applyTools(
         properties: {
           content: {
             type: 'string',
-            description: 'The fact to remember, as one or two self-contained sentences.',
+            description: 'Fact to remember, in one or two self-contained sentences.',
           },
         },
       },

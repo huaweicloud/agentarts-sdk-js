@@ -574,16 +574,24 @@ test('records without a provable single-session source are rejected', async (t) 
       hit(summaryRecord('missing-space', { space_id: undefined })),
       hit(summaryRecord('wrong-space', { space_id: 'space-2' })),
       hit(summaryRecord('invalid-owner', { actor_id: ['other'] })),
+      // An actual session that exists but cannot be read from this cwd.
+      hit(summaryRecord('unreadable-target')),
     ],
   });
   const run = await mount(t, plane);
   await run.writeSession('legacy-ok', ['legacy body']);
+  await run.writeSession('unreadable-target', ['hidden body']);
+  plane.sessions.get('unreadable-target')!.head.meta.harness.header.cwd = '/elsewhere';
   const result = (await run.history.execute({ query: 'q' }, execOf(CALLER))) as any;
   assert.deepEqual(
     result.sessions.map((session: any) => session.session_id),
     ['legacy-ok'],
   );
-  assert.equal(result.unreadable, 8);
+  // Rejected summary leads and an unreadable target share one aggregated count.
+  assert.equal(result.unreadable, 9);
+  const rendered = run.history.output!.render!({}, result)[0]!.text;
+  assert.match(rendered, /Unverified or unreadable sources: 9\./);
+  assert.doesNotMatch(rendered, /could not be read|matching session\(s\)|another session/i);
 });
 
 test('the first candidate is discarded when its permission changes during a later read', async (t) => {
@@ -673,6 +681,8 @@ test('a missing direct-read target is uniformly unreadable', async (t) => {
   const run = await mount(t, plane);
   const result = (await run.history.execute({ session_id: 'absent' }, execOf(CALLER))) as any;
   assert.deepEqual(result, { no_matching_summary: false, unreadable: 1, sessions: [] });
+  const rendered = run.history.output!.render!({}, result)[0]!.text;
+  assert.equal(rendered, 'Unverified or unreadable sources: 1.');
 });
 
 test('host cancellation aborts the call and releases the read handle', async (t) => {
@@ -725,7 +735,10 @@ test('a non-integer or wrongly typed limit is rejected before any remote request
     properties?: { limit?: { type?: unknown; description?: unknown } };
   }).properties?.limit;
   assert.equal(limitSchema?.type, 'integer');
-  assert.match(String(limitSchema?.description ?? ''), /Integer events per window/);
+  assert.match(String(limitSchema?.description ?? ''), /Raw events scanned per session/);
+  assert.match(String(limitSchema?.description ?? ''), /default 8/);
+  assert.match(String(limitSchema?.description ?? ''), /clamped to 1-24/);
+  assert.match(String(limitSchema?.description ?? ''), /16-24/);
   const before = plane.requests.length;
   for (const limit of [1.5, '8', null, true, [], {}, Number.NaN, Number.POSITIVE_INFINITY]) {
     await assert.rejects(

@@ -47,11 +47,6 @@ export interface ToolRegistry {
   register(definition: ToolDefinition): Dispose;
 }
 
-/** One `systemPrompt.section()` registration. */
-export interface SystemPromptRegistry {
-  section(options: { name: string; order: number; text: string }): Dispose;
-}
-
 /**
  * The Cordis context surface used by the memory features. The session
  * persistence sub-plugin only needs the base members; `tools` is declared as

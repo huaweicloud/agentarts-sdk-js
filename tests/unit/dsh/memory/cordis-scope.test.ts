@@ -20,9 +20,9 @@ declare module '@deepseek-ai/cordis' {
  * Cordis 4 scopes an effect to the disposer its callback *returns*: nested
  * `ctx.effect`/`ctx.on` calls made while another effect's callback is running
  * attach to the plugin fiber and survive that outer effect's disposal. A
- * reconfiguration loop that registers tools, prompt sections or listeners
- * through nested effects would therefore stack registrations on every
- * settings save until the process restarts.
+ * reconfiguration loop that registers tools or listeners through nested
+ * effects would therefore stack registrations on every settings save until
+ * the process restarts.
  *
  * The first two tests run against the real `@deepseek-ai/cordis` to lock the
  * real semantics in; the regression cases drive the actual `apply()` through
@@ -99,32 +99,51 @@ const breakSecondTool: Breaker = (ctx) => {
   };
 };
 
-/** Make the `systemPrompt.section` registration throw (after both tools). */
-const breakSection: Breaker = (ctx) => {
-  const realGet = ctx.get.bind(ctx);
-  ctx.get = (name: string) => {
-    if (name === 'systemPrompt')
-      return {
-        section(): Dispose {
-          throw new Error('section registration failed');
-        },
-      };
-    return realGet(name);
+/** Make the session-history tool registration throw (after both memory tools). */
+const breakHistoryTool: Breaker = (ctx) => {
+  const realRegister = ctx.tools.register.bind(ctx.tools);
+  ctx.tools = {
+    register(definition: ToolDefinition): Dispose {
+      if (definition.name === 'huawei_session_history')
+        throw new Error('history tool registration failed');
+      return realRegister(definition);
+    },
   };
 };
 
+/** Make the auto-recall `agent/pre-step` listener registration throw (after the tools). */
+const breakAutoListener: Breaker = (ctx) => {
+  const realOn = ctx.on.bind(ctx);
+  ctx.on = (name: string, handler: (...args: any[]) => any) => {
+    if (name === 'agent/pre-step') throw new Error('auto listener registration failed');
+    return realOn(name, handler);
+  };
+};
+
+/** Mount a fake persistence lookup so huawei_session_history registers too. */
+function withSessionHistory() {
+  const services: Record<string, unknown> = {};
+  const made = makeCtx(services);
+  Object.defineProperty(services, 'sessionPersistence', {
+    configurable: true,
+    get: () => (made.log.journal ? { journal: made.log.journal, disposing: false } : undefined),
+  });
+  return made;
+}
+
 test.each([
   { label: 'the second tool registration throws', break: breakSecondTool, error: /second tool registration failed/ },
-  { label: 'the prompt section registration throws', break: breakSection, error: /section registration failed/ },
+  { label: 'the history tool registration throws', break: breakHistoryTool, error: /history tool registration failed/ },
+  { label: 'the auto listener registration throws', break: breakAutoListener, error: /auto listener registration failed/ },
 ])('apply rolls back every registration when $label', async ({ break: breakRegistration, error }) => {
-  const { ctx, log } = makeCtx();
+  const { ctx, log } = withSessionHistory();
   breakRegistration(ctx);
   await assert.rejects(
     apply(ctx, configured('http://127.0.0.1:1', { tools: { enabled: true }, recall: { mode: 'auto' } })),
     error,
   );
   assert.equal(log.tools.length, 0, 'no memory tool survives the failed round');
-  assert.equal(log.sections.length, 0, 'no prompt section survives the failed round');
+  assert.equal(log.sections.length, 0, 'no prompt section was ever registered');
   assert.equal(
     log.listeners.filter((listener) => listener.name === 'agent/pre-step').length,
     0,

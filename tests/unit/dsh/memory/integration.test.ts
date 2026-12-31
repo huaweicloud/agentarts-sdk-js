@@ -314,7 +314,18 @@ test('an environment-only deployment is ready and reaches the stub', async () =>
   }
 });
 
-test('recall.mode tool skips injection but tells the agent the memory exists', async () => {
+/** A fixture whose persistence service is visible once apply mounts its journal. */
+function withSessionHistory() {
+  const services: Record<string, unknown> = {};
+  const made = makeCtx(services);
+  Object.defineProperty(services, 'sessionPersistence', {
+    configurable: true,
+    get: () => (made.log.journal ? { journal: made.log.journal, disposing: false } : undefined),
+  });
+  return made;
+}
+
+test('recall.mode tool guides search through the tool description without a prompt section', async () => {
   const { ctx, log } = makeCtx();
   await apply(ctx, configured('http://127.0.0.1:1', { recall: { mode: 'tool' } }));
 
@@ -327,9 +338,37 @@ test('recall.mode tool skips injection but tells the agent the memory exists', a
     log.tools.map((tool) => tool.name),
     ['huawei_memory_search', 'huawei_memory_save'],
   );
-  assert.equal(log.sections.length, 1);
-  assert.match(log.sections[0]!.text, /cross-session long-term memory/);
-  assert.match(log.sections[0]!.text, /huawei_memory_search/);
+  assert.equal(log.sections.length, 0, 'no persistent tool prompt section');
+  const search = log.tools.find((tool) => tool.name === 'huawei_memory_search')!;
+  assert.match(search.description, /Before asking the user to restate context/);
+  assert.doesNotMatch(search.description, /huawei_session_history/);
+
+  const hidden = makeCtx();
+  await apply(
+    hidden.ctx,
+    configured('http://127.0.0.1:1', { recall: { mode: 'tool' }, tools: { enabled: false } }),
+  );
+  assert.equal(hidden.log.sections.length, 0, 'no prompt when the tools are hidden');
+  assert.equal(hidden.log.tools.length, 0);
+});
+
+test('the mounted session-history tool owns exact-quote routing in both descriptions', async () => {
+  const { ctx, log } = withSessionHistory();
+  await apply(ctx, configured('http://127.0.0.1:1', { recall: { mode: 'tool' } }));
+
+  assert.deepEqual(
+    log.tools.map((tool) => tool.name),
+    ['huawei_memory_search', 'huawei_memory_save', 'huawei_session_history'],
+  );
+  assert.equal(log.sections.length, 0);
+  const search = log.tools.find((tool) => tool.name === 'huawei_memory_search')!;
+  const history = log.tools.find((tool) => tool.name === 'huawei_session_history')!;
+  assert.match(search.description, /use huawei_session_history directly/i);
+  assert.match(search.description, /inspect its result before deciding whether to search memory/);
+  assert.match(history.description, /exact quotes or chronology/);
+  assert.match(history.description, /stop searching/);
+  assert.match(history.description, /returned offset/);
+  assert.match(JSON.stringify(history.parameters), /16-24/);
 });
 
 test('recall.mode off injects nothing and adds no memory hint', async () => {
@@ -339,6 +378,9 @@ test('recall.mode off injects nothing and adds no memory hint', async () => {
   assert.equal(log.listeners.length, 0, 'no pre-step listener in off mode');
   assert.equal(log.sections.length, 0);
   assert.equal(log.tools.length, 2);
+  const search = log.tools.find((tool) => tool.name === 'huawei_memory_search')!;
+  assert.doesNotMatch(search.description, /Before asking the user to restate|clearly missing/);
+  assert.doesNotMatch(search.description, /huawei_session_history/);
 });
 
 test('live policy changes replace recall settings while retaining session persistence', async () => {
@@ -386,12 +428,15 @@ test('live policy changes replace recall settings while retaining session persis
   assert.equal(log.listeners.length, 0);
   assert.equal(journal.extractFor('user/message'), true);
 
-  config.memory = configured('http://127.0.0.1:1', { recall: { topK: 12 } }).memory;
+  config.memory = configured('http://127.0.0.1:1', {
+    recall: { mode: 'auto', topK: 12 },
+  }).memory;
   configChanged([['memory']]);
   configChanged([['memory', 'recall', 'topK']]);
   assert.equal(log.tools.length, 2);
-  assert.equal(log.sections.length, 1);
+  assert.equal(log.sections.length, 0);
   assert.match(JSON.stringify(log.tools[0]!.parameters), /default 12/);
+  assert.match(log.tools[0]!.description, /clearly missing from the current context/);
   assert.equal(log.journal, journal);
 });
 

@@ -613,63 +613,61 @@ function renderHistory(value: unknown): string {
     if (session.previous_offset !== undefined) lines.push(`Previous offset: ${session.previous_offset}.`);
     if (session.next_offset !== undefined) lines.push(`Next offset: ${session.next_offset}.`);
   }
-  if (result.unreadable) lines.push(`${result.unreadable} matching session(s) could not be read.`);
+  if (result.unreadable) lines.push(`Unverified or unreadable sources: ${result.unreadable}.`);
   return lines.length > 0 ? lines.join('\n') : 'No readable session history found.';
 }
 
 /**
- * Register the session-history tool.
+ * Build the session-history tool definition.
  *
- * Registration happens only when this scope's `sessionPersistence` service is
+ * The definition exists only when this scope's `sessionPersistence` service is
  * live and owns the plugin's journal (the journal comparison, not the proxy
  * reference — Cordis hands out a different proxy per lookup); otherwise the
  * call returns `undefined` and the tool surface keeps its previous shape.
- * A registration that throws rolls back through the caller's teardown stack.
+ * The index registers the definition through the shared teardown stack.
  *
  * @param ctx - Cordis plugin context
  * @param client - the shared AgentArts data-plane client
  * @param config - resolved configuration
  * @param identities - the plugin's platform-identity policy
  * @param journal - the journal of the persistence service this scope mounted
- * @returns one disposer that unregisters the tool, or `undefined` when the
- *          persistence service is not usable
+ * @returns the tool definition, or `undefined` when persistence is not usable
  */
-export function applySessionHistoryTool(
+export function createSessionHistoryTool(
   ctx: ToolContext,
   client: AgentArtsMemoryClient,
   config: ResolvedMemoryConfig,
   identities: SessionIdentities,
   journal: SessionJournal,
-): (() => void) | undefined {
+): ToolDefinition | undefined {
   if (persistenceOf(ctx, journal) === undefined) return undefined;
-  const dispose = ctx.tools.register({
+  return {
     name: SESSION_HISTORY_TOOL_NAME,
     host: 'independent',
     description:
-      'Read past DSH conversation history stored in the shared cloud memory space (Huawei Cloud AgentArts). ' +
-      'With query, sessions are located through their stored summaries and the matching ones are read; ' +
-      'with session_id (from an earlier result), that session is read directly. ' +
-      `Each session returns one bounded window of events (default ${DEFAULT_WINDOW}, at most ${MAX_WINDOW}) ` +
-      'with offsets for paging by session_id. Use this tool for prior AgentArts sessions and cite the session ID and event sequence.',
+      'Read original AgentArts conversation text for exact quotes, event order, or source evidence. ' +
+      'Use this tool directly for exact quotes or chronology; skip it if remembered facts suffice. ' +
+      'When a window matches, cite the session ID and event sequence and stop searching. ' +
+      'Page only through readable windows using the returned offsets to keep looking; do not retry or bypass unverifiable or unreadable sources.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         query: {
           type: 'string',
-          description: 'Topic to find past sessions by their stored summaries.',
+          description: 'Topic to find prior sessions by their stored summaries.',
         },
         session_id: {
           type: 'string',
-          description: 'A known session id, from an earlier huawei_session_history result.',
+          description: 'Known session ID from an earlier result; reads it directly.',
         },
         offset: {
           type: 'integer',
-          description: 'Event offset to start the window at; omit for the latest events.',
+          description: 'Raw event offset. Use returned offsets to page. Omit for the tail.',
         },
         limit: {
           type: 'integer',
-          description: `Integer events per window (default ${DEFAULT_WINDOW}); values outside 1-${MAX_WINDOW} are clamped to that range.`,
+          description: `Raw events scanned per session (default ${DEFAULT_WINDOW}, clamped to 1-${MAX_WINDOW}); use 16-24 when finding quotes by topic.`,
         },
       },
     },
@@ -719,6 +717,5 @@ export function applySessionHistoryTool(
     },
     execute: (args: unknown, exec: unknown) =>
       runHistoryQuery(ctx, client, config, identities, journal, args, exec),
-  } satisfies ToolDefinition);
-  return typeof dispose === 'function' ? dispose : () => {};
+  } satisfies ToolDefinition;
 }
