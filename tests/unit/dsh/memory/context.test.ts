@@ -291,10 +291,15 @@ test('normalizeHit preserves multi-line bodies while text keys collapse formatti
 test('a versionless same-id hit with changed content stays fresh (S8)', async () => {
   const index = new RecallContext();
   const { session, append } = makeSession();
-  const original = normalizeHit({ id: 'm', content: '旧正文' });
-  const identical = normalizeHit({ id: 'm', content: '旧正文' });
-  const changed = normalizeHit({ id: 'm', content: '新正文：内容已经变了' });
-  append('user/message', block(original));
+  const fact = (text: string) => normalizeHit({
+    id: 'm', strategy_type: 'semantic', content: JSON.stringify({ fact: text }),
+  });
+  const original = fact('只在测试环境启用。');
+  const identical = fact('只在测试环境启用。');
+  const changed = fact('测试环境也不要启用。');
+  const recall = block(original);
+  assert.equal(recall.content[0]!.text.includes(original.content), false);
+  append('user/message', recall);
   // Identical content under the same id: still deduplicated.
   assert.deepEqual((await index.select(session, [identical])).fresh, []);
   // Same id, no version, different body: the new entry is kept.

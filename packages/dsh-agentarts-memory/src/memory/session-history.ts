@@ -12,16 +12,12 @@
  *   read. In static mode this is what stops a caller whose actor was switched
  *   after the session was stored from reading that history under a new
  *   identity.
- * - The search body carries only the fixed summary filter; actor/assistant
- *   fields are never used as authorization, and no fallback widens a rejected
- *   request — a 401 is an upstream failure, a 403/404 read target is uniformly
- *   "unreadable", and rejected session ids never enter the model output.
- * - Summary records are leads only: their text never reaches the model. A
- *   candidate is usable only when it proves single-session ownership
- *   (`scope.session_id` equal to `record.session_id`, or the legacy
- *   `isolation_level === 'session'`), does not contradict the caller's
- *   identity fields, and stays inside the pinned Space. Records without an
- *   ownership marker are conservatively rejected.
+ * - Search filters active summaries by the caller's actor. The response must
+ *   carry that actor and a valid session id before a record can nominate a
+ *   candidate. The summary text never reaches the model.
+ * - Reads use the pinned credentials and Session authorization. A 401 is an
+ *   upstream failure, a 403/404 read target is uniformly "unreadable", and
+ *   rejected session ids never enter the model output.
  * - Reads go through the mounted `sessionPersistence` service with a
  *   `HistoryReadAccess` guard; the readable window starts at the child's own
  *   events (`inheritedEventCount`), because a fork's inherited prefix may come
@@ -42,12 +38,12 @@ import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session';
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence';
 import { posix, win32 } from 'node:path';
 
-import { buildSearchBody } from './search-shape.js';
+import { buildSearchBody, validSessionId } from './search-shape.js';
 import { truncateByCodePoints } from './query.js';
 import { classifyFailure, MemoryError } from './failure.js';
 import { within } from './abort.js';
 import type { ResolvedMemoryConfig } from './memory-config.js';
-import { SessionIdentityError, type MemoryIdentity, type SessionIdentities } from '../shared/identity.js';
+import { SessionIdentityError, type SessionIdentities } from '../shared/identity.js';
 import type { AgentArtsMemoryClient } from '../shared/agentarts-memory-client.js';
 import { SessionStoreError } from '../shared/session-store-error.js';
 import {
@@ -72,22 +68,10 @@ const MAX_SESSIONS = 3;
 const DEFAULT_WINDOW = 8;
 /** Hard cap of events per window. */
 const MAX_WINDOW = 24;
-/** AgentArts resource-ID grammar, excluding the dot-only path segments. */
-const SESSION_ID = /^[A-Za-z0-9._-]{1,64}$/;
 /** Per-event text cap, in UTF-16 code units. */
 const EVENT_TEXT_CHARS = 1200;
 /** Whole-call text budget, in UTF-16 code units. */
 const TOTAL_TEXT_CHARS = 24000;
-
-/**
- * Validate a candidate session id: the AgentArts resource grammar, with the
- * dot-only segments Fetch would normalize away refused up front.
- */
-function validSessionId(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  if (!SESSION_ID.test(value) || value === '.' || value === '..') return undefined;
-  return value;
-}
 
 /** Execution context of a tool call, carrying the current agent session. */
 interface ToolExec {
@@ -154,14 +138,6 @@ interface HistoryOutput {
   sessions: SessionWindow[];
 }
 
-/**
- * Optional top-level fields may be absent. Scope dimensions, when present,
- * are always non-empty strings.
- */
-function contradicts(value: unknown, expected: string | undefined): boolean {
-  return value !== undefined && value !== null && value !== '' && value !== expected;
-}
-
 function protocolError(): MemoryError {
   return new MemoryError(
     'request',
@@ -169,43 +145,8 @@ function protocolError(): MemoryError {
   );
 }
 
-/**
- * Validate one summary record as a single-session source lead. Rejects
- * cross-Space records, identity contradictions, unprovable ownership and
- * alias ids (`record.id` and other top-level fields are never a source).
- */
-function sessionSourceOf(
-  record: Record<string, unknown>,
-  space: string,
-  identity: MemoryIdentity,
-): string | undefined {
-  const sessionId = validSessionId(record.session_id);
-  if (sessionId === undefined) return undefined;
-  if (record.space_id !== space) return undefined;
-  if (contradicts(record.actor_id, identity.actorId)) return undefined;
-  if (contradicts(record.assistant_id, identity.assistantId)) return undefined;
-  const scope = record.scope;
-  const legacy = record.isolation_level;
-  if (legacy !== undefined && legacy !== 'session') return undefined;
-  if (scope === undefined) {
-    // Legacy generation: `isolation_level === 'session'` is the only proof.
-    if (legacy !== 'session') return undefined;
-  } else {
-    if (scope === null || typeof scope !== 'object' || Array.isArray(scope)) return undefined;
-    const dimensions = scope as Record<string, unknown>;
-    for (const key of Object.keys(dimensions)) {
-      if (key !== 'session_id' && key !== 'actor_id' && key !== 'assistant_id') return undefined;
-    }
-    if (dimensions.session_id !== sessionId) return undefined;
-    if ('actor_id' in dimensions && dimensions.actor_id !== identity.actorId) return undefined;
-    if ('assistant_id' in dimensions && dimensions.assistant_id !== identity.assistantId) return undefined;
-  }
-  return sessionId;
-}
-
 /** The outcome of scanning one search response for session sources. */
 interface SummaryScan {
-  hits: number;
   sessions: string[];
   rejected: number;
 }
@@ -213,14 +154,10 @@ interface SummaryScan {
 /**
  * Read session sources out of a search response. The envelope must be a
  * `records`/`results` array of `{record, …}` entries; entries without a
- * nested record object count as unusable hits, and the summary text itself is
- * never kept — only the validated session ids are.
+ * nested record object count as unusable hits. Keep only valid session ids
+ * from records whose actor matches the search filter.
  */
-function summarySources(
-  payload: unknown,
-  space: string,
-  identity: MemoryIdentity,
-): SummaryScan {
+function summarySources(payload: unknown, actorId: string): SummaryScan {
   if (payload === null || typeof payload !== 'object') throw protocolError();
   const data = payload as Record<string, unknown>;
   const entries = Array.isArray(data.records)
@@ -229,21 +166,13 @@ function summarySources(
       ? data.results
       : undefined;
   if (entries === undefined) throw protocolError();
-  let hits = 0;
   let rejected = 0;
   const sessions: string[] = [];
   const seen = new Set<string>();
   for (const entry of entries.slice(0, SEARCH_TOP_K)) {
     if (entry === null || typeof entry !== 'object') throw protocolError();
-    const record = (entry as Record<string, unknown>).record;
-    if (record === null || typeof record !== 'object') {
-      // A flat or alias-shaped entry: a claimed hit that proves no source.
-      rejected += 1;
-      continue;
-    }
-    if ((record as Record<string, unknown>).strategy_type !== SUMMARY_STRATEGY) continue;
-    hits += 1;
-    const source = sessionSourceOf(record as Record<string, unknown>, space, identity);
+    const record = (entry as { record?: Record<string, unknown> }).record;
+    const source = record?.actor_id === actorId ? validSessionId(record.session_id) : undefined;
     if (source === undefined) {
       rejected += 1;
       continue;
@@ -253,7 +182,7 @@ function summarySources(
       sessions.push(source);
     }
   }
-  return { hits, sessions, rejected };
+  return { sessions, rejected };
 }
 
 /** Text blocks (or legacy plain strings) of a message content value. */
@@ -504,12 +433,10 @@ async function runHistoryQuery(
       // A known id is read directly — no search request.
       candidateIds = [sessionId];
     } else {
-      // One fixed summary search; the credential scope is decided by the
-      // cloud, so no actor/assistant filter is used as authorization and no
-      // failure is retried with a wider scope.
       const body = buildSearchBody({
         query,
         strategyType: SUMMARY_STRATEGY,
+        actorId: identity.actorId,
         topK: SEARCH_TOP_K,
         rerank: config.rerank,
       });
@@ -521,8 +448,8 @@ async function runHistoryQuery(
         throw classifyFailure(error, 'session history search');
       }
       signal.throwIfAborted();
-      const found = summarySources(payload, connection.target.space, identity);
-      noMatchingSummary = found.hits === 0 && found.rejected === 0;
+      const found = summarySources(payload, identity.actorId);
+      noMatchingSummary = found.sessions.length === 0 && found.rejected === 0;
       unreadable += found.rejected;
       candidateIds = found.sessions;
     }

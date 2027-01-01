@@ -31,7 +31,7 @@ import {
 } from '../../../../packages/dsh-agentarts-memory/src/client/memory-turn.js';
 import type { PresentedMemory } from '../../../../packages/dsh-agentarts-memory/src/shared/memory-presentation.js';
 
-/** Fixture-quality hit render, matching the server's `renderMemory`. */
+/** Legacy render used by persisted reference fixtures. */
 const renderFragment = (content: string, strategyType: string, score?: number): string =>
   score === undefined
     ? `- (${strategyType}) ${content}`

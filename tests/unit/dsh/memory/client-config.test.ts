@@ -84,10 +84,12 @@ function loadRegistration() {
   };
   const require = (id: string): unknown => {
     if (id === 'react') return react;
+    if (id === 'react-dom') return { createPortal: (node: unknown) => node };
     if (id === '@deepseek-ai/dsh-client-ui-primitives/client')
       return {
         Button: 'button',
         Switch: 'switch',
+        MarkdownText: 'markdown-text',
         IconWarningOutlineRegular: 'warning-icon',
         // A Tooltip stand-in shaped like the rc.1 primitive's contract: a
         // callable component (the layer probes typeof === 'function'), with
@@ -1356,13 +1358,19 @@ test('the packaged client connects a memory search and the completed-turn footer
     },
   });
   const footer = entries.get('conversation.chat.turnTail');
-  const search = entries.get('agentarts-memory-search-progress');
-  assert.ok(footer && search);
-  assert.equal(entries.has('huawei_memory_search'), false);
+  const referenceAction = entries.get('conversation.chat.assistant-actions');
+  const recall = entries.get('agentarts-memory-recall-progress');
+  assert.ok(footer && referenceAction && recall);
+  assert.equal(entries.has('agentarts-memory-search-progress'), false);
   assert.equal(definitions.size, 3);
   const progress = [...definitions].find(definition =>
     (definition as { kind: string }).kind === 'agentarts-memory-recall-progress') as {
-      buildViewNode(context: unknown): { key: string; visibility: string };
+      buildViewNode(context: unknown): {
+        key: string;
+        visibility: string;
+        data: { autoOpen: boolean; ended: boolean };
+      };
+      update(context: unknown, match: unknown): { autoOpen: boolean; ended: boolean };
       match: Record<string, (event: unknown) => unknown>;
     };
   assert.ok(progress);
@@ -1378,25 +1386,96 @@ test('the packaged client connects a memory search and the completed-turn footer
   }
   const seat = {
     key: 'recall:3', id: '3',
-    start: { event: { seq: 4, data: { turn: 3 } }, location: { kind: 'turn' } },
+    start: {
+      event: { seq: 4, data: { turn: 3 } },
+      location: { kind: 'turn', turn: { status: 'open' } },
+    },
   };
-  for (const [state, visibility] of [[true, 'visible'], [false, 'hidden']] as const) {
+  for (const [autoOpen, expected] of [[true, true], [false, false]] as const) {
+    const state = { autoOpen, ended: false };
     const node = progress.buildViewNode({ ...seat, state });
     assert.equal(node.key, seat.key);
-    assert.equal(node.visibility, visibility);
+    assert.equal(node.visibility, 'visible');
+    assert.equal(node.data.autoOpen, expected);
+    assert.equal(node.data.ended, false);
   }
+  const updated = progress.update(
+    { state: { autoOpen: true, ended: false } },
+    { event: { type: 'assistant/message' } },
+  );
+  assert.deepEqual(updated, { autoOpen: false, ended: false });
+  assert.deepEqual(
+    progress.update({ state: updated }, { event: { type: 'turn/end' } }),
+    { autoOpen: false, ended: true },
+  );
+  assert.equal(
+    progress.buildViewNode({ ...seat, state: { autoOpen: false, ended: true } }).data.ended,
+    true,
+  );
+  assert.equal(
+    progress.buildViewNode({
+      ...seat,
+      state: { autoOpen: true },
+      start: {
+        event: { seq: 4, data: { turn: 3 } },
+        location: { kind: 'turn', turn: { status: 'closed' } },
+      },
+    }).visibility,
+    'visible',
+  );
 
   const owner = { turn: { turn: 3 }, sessionId: 'session-one' };
   assert.deepEqual((footer(owner)?.children[0] as Element)?.props, { memories: [memory], locale: 'zh' });
   assert.deepEqual(binding.mock.calls[0], ['session-one']);
   assert.deepEqual(turnDataSource.mock.calls[0], [3, 'agentarts-memory-references']);
-  groups = [];
-  assert.equal(footer(owner), null);
-
-  assert.deepEqual(search({ node: { data: { queries: ['storage switch'] } } })?.props, {
-    queries: ['storage switch'],
+  const snapshot = {
+    nodes: {
+      turnDataSource,
+      values: () => [
+        {
+          kind: 'turn-tail',
+          data: { turn: 3, closing: { finalNode: { messageId: 'message-one' } } },
+        },
+      ],
+    },
+  };
+  const useChat = <Value,>(select: (value: typeof snapshot) => Value): Value => select(snapshot);
+  const action = referenceAction({ messageId: 'message-one', useChat });
+  assert.deepEqual((action as Element)?.props, {
+    memories: [memory],
+    locale: 'zh',
+    variant: 'action',
+  });
+  const closingTurn = {
+    turn: {
+      turn: 3,
+      data: {
+        get: (key: string) =>
+          key === 'turn-tail'
+            ? { closing: { finalNode: { messageId: 'message-one' } } }
+            : undefined,
+      },
+    },
+    sessionId: 'session-one',
+  };
+  assert.equal(footer(closingTurn), null);
+  const partialTurn = {
+    turn: {
+      turn: 3,
+      data: {
+        get: (key: string) =>
+          key === 'turn-tail' ? { closing: { finalNode: {} } } : undefined,
+      },
+    },
+    sessionId: 'session-one',
+  };
+  assert.deepEqual((footer(partialTurn)?.children[0] as Element)?.props, {
+    memories: [memory],
     locale: 'zh',
   });
+  groups = [];
+  assert.equal(footer(owner), null);
+  assert.equal(referenceAction({ messageId: 'message-one', useChat }), null);
 });
 // Sidebar storage-fault warning (sidebar.session.action HOC layer)
 // ---------------------------------------------------------------------------

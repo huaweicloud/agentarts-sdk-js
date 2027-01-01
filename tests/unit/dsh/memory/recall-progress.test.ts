@@ -283,14 +283,14 @@ test('a huge query is reported without throwing and never split mid-surrogate', 
 // Real-world trigger: a 35ms local search finished and the footer updated
 // before the browser's progress watch even connected; the watch then saw
 // only silence while the 820ms case showed a full progress bar. A run that
-// actually started a search leaves a generic (query-free) receipt that
-// answers late joiners with one `[]` frame and EOF for 500ms.
+// actually started a search leaves a short-lived receipt carrying the bounded
+// queries that ran, answering late joiners with one frame and EOF for 2s.
 //
 // Deterministic by construction: "no receipt" is never proven by racing a
 // silent read. Instead the watcher attaches first, then a fresh live run
 // for the SAME key publishes 'fresh' — the first delivered frame must be
-// ['fresh'], which a wrongly-served static receipt ([]) can never match.
-// Fake time appears only where the 500ms expiry must elapse.
+// ['fresh'], which a wrongly-served static receipt can never match.
+// Fake time appears only where the 2s expiry must elapse.
 // ---------------------------------------------------------------------------
 
 /** Drain one complete (non-streaming) response body as NDJSON frames. */
@@ -327,30 +327,43 @@ async function watchLiveStream(
   return { reader, run };
 }
 
-test('a finished run that started a search answers late watchers with a generic receipt', async () => {
+test('a finished run that started a search answers late watchers with the queries it ran', async () => {
   const { progress, registrations } = setup();
   const run = progress.begin('s1', 3);
   run.started('查询一');
   run.settled('查询一');
   run.finish();
 
-  // The watch joins after the run finished, within the 500ms window.
+  // The watch joins after the run finished, within the 2s window.
   const response = await routeGet(registrations, buildUrl('s1', '3'));
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('content-type'), 'application/x-ndjson; charset=utf-8');
   assert.equal(response.headers.get('cache-control'), 'no-store');
-  // Generic receipt: the frame exists (recall did run and completed) but
-  // carries no query — an `[]` frame, same wire format, then EOF.
-  assert.deepEqual(await readAll(response), [[]]);
+  // The receipt replays the bounded queries that actually ran, one frame,
+  // same wire format, then EOF — display-only.
+  assert.deepEqual(await readAll(response), [['查询一']]);
 
   // Serving the receipt does not consume it: a concurrent owner tab (or
   // a remount retry) inside the window gets the same answer.
   const retry = await routeGet(registrations, buildUrl('s1', '3'));
   assert.equal(retry.status, 200);
-  assert.deepEqual(await readAll(retry), [[]]);
+  assert.deepEqual(await readAll(retry), [['查询一']]);
 });
 
-test('the receipt expires after 500ms and the live stream answers again', async () => {
+test('a receipt keeps distinct queries in run order and bounds the list', async () => {
+  const { progress, registrations } = setup();
+  const run = progress.begin('s1', 7);
+  run.started('first');
+  run.started('second');
+  run.started('first');
+  run.settled('first');
+  run.settled('second');
+  run.finish();
+  const response = await routeGet(registrations, buildUrl('s1', '7'));
+  assert.deepEqual(await readAll(response), [['first', 'second']]);
+});
+
+test('the receipt expires after 2s and the live stream answers again', async () => {
   vi.useFakeTimers();
   try {
     const { progress, registrations } = setup();
@@ -358,7 +371,7 @@ test('the receipt expires after 500ms and the live stream answers again', async 
     run.started('q');
     run.finish();
 
-    vi.advanceTimersByTime(501);
+    vi.advanceTimersByTime(2001);
     // Expired: the watch attaches live again — proven by the fresh run's
     // frame arriving, which a still-live static receipt would pre-empt.
     const { reader, run: fresh } = await watchLiveStream(progress, registrations, 's1', 3);
@@ -428,7 +441,7 @@ test('receipt answering takes no watch capacity seat', async () => {
   // watch, it never counts against the concurrency bound.
   const receipt = await routeGet(registrations, buildUrl('s1', '1'));
   assert.equal(receipt.status, 200);
-  assert.deepEqual(await readAll(receipt), [[]]);
+  assert.deepEqual(await readAll(receipt), [['q']]);
   // Proof the bound itself is still enforced for real watches.
   const refused = await routeGet(registrations, buildUrl('other', '65'));
   assert.equal(refused.status, 503);

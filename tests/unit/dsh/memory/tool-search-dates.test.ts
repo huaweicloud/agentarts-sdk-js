@@ -53,6 +53,57 @@ test('presentationMeta recovers the call dates onto the refs via the args object
   }
 });
 
+test('search results carry usable source session IDs into the model text', async () => {
+  const preference = {
+    preference: 'Use TypeScript unless the existing project uses Python.',
+    context: 'New services only',
+    categories: ['technology', 'language'],
+  };
+  const wireContent = JSON.stringify(preference);
+  const { stub, search } = await setup({
+    results: [
+      { record: { ...DATED, content: wireContent, session_id: 'source-session_1' }, score: 0.77 },
+      { record: { ...RECORD, id: 'missing-source', content: 'no source' }, score: 0.7 },
+      {
+        record: { ...RECORD, id: 'invalid-source', content: 'invalid source', session_id: '../other' },
+        score: 0.6,
+      },
+    ],
+  });
+  try {
+    const args = Object.freeze({ query: 'typescript' });
+    const value = (await search.execute(args, undefined)) as {
+      results: Array<{ id: string; session_id?: string; content: string }>;
+    };
+    assert.deepEqual(value.results.map(({ id, session_id }) => [id, session_id]), [
+      [DATED.id, 'source-session_1'],
+      ['missing-source', undefined],
+      ['invalid-source', undefined],
+    ]);
+    assert.ok(value.results.slice(1).every((hit) => !Object.hasOwn(hit, 'session_id')));
+    assert.equal(value.results[0]!.content, wireContent);
+
+    const body = `${preference.preference}\nContext: ${preference.context}\nCategories: technology, language`;
+    const text = search.output!.render!(args, value)[0]!.text;
+    assert.equal(text, [
+      `- [session_id=source-session_1] Preference: ${body}`,
+      '- Preference: no source',
+      '- Preference: invalid source',
+    ].join('\n'));
+    const { agentartsMemory } = search.output!.presentationMeta!(args, value) as {
+      agentartsMemory: { memories: MemoryRef[] };
+    };
+    assert.deepEqual(
+      agentartsMemory.memories.map((ref) =>
+        text.slice(ref.start + ref.presentation!.contentOffset, ref.end),
+      ),
+      [body, 'no source', 'invalid source'],
+    );
+  } finally {
+    await stub.close();
+  }
+});
+
 test('structurally equal but distinct args never see another call dates', async () => {
   const dated = (us: number) => ({
     ...DATED,
@@ -191,11 +242,7 @@ test('the model-facing render is byte-identical with or without dates', async ()
     const withDates = search.output!.render!(args, value);
     const withoutDates = search.output!.render!(Object.freeze({ query: 'other' }), value);
     assert.deepEqual(withoutDates, withDates);
-    // Scoreless fragment: the strategy tag renders, the 0.77 score does not,
-    // and no wire date leaks into the model-facing text.
-    assert.match(withDates[0]!.text, /\(user_preference\)/);
-    assert.doesNotMatch(withDates[0]!.text, /0\.77/);
-    assert.doesNotMatch(withDates[0]!.text, /2026/);
+    assert.equal(withDates[0]!.text, `- Preference: ${DATED.content}`);
   } finally {
     await stub.close();
   }

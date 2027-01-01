@@ -47,10 +47,8 @@ test('renderRecallBlock drops hits under minScore and orders by score', () => {
   );
   const lines = block.split('\n');
   assert.match(lines[0]!, /AgentArts memory/);
-  // Scoreless render: the strategy tag stays, the bracketed number is gone.
-  assert.match(lines[1]!, /- \(user_preference\) high/);
-  assert.doesNotMatch(lines[1]!, /\[/);
-  assert.match(lines[2]!, /- \(episodic\) mid/);
+  assert.equal(lines[1], '- Preference: high');
+  assert.equal(lines[2], '- Episode: mid');
   assert.equal(lines.length, 3, 'low-score hit must be dropped');
   assert.deepEqual(
     included.map((hit) => hit.content),
@@ -130,7 +128,7 @@ test('renderRecallBlock returns positioned refs matching the emitted text (RFC 0
   for (const ref of refs) {
     assert.equal(ref.block, 0);
     assert.ok(ref.start >= 0 && ref.end <= text.length && ref.start < ref.end);
-    assert.ok(text.slice(ref.start, ref.end).startsWith('- ('));
+    assert.ok(text.slice(ref.start, ref.end).startsWith('- '));
   }
   assert.ok(text.slice(refs[0]!.start, refs[0]!.end).includes('multi\nline fact'));
   assert.equal(refs[0]!.end + 1, refs[1]!.start, 'fragments are contiguous lines');

@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { SessionLogOffset, type Session, type SessionEvent } from '@deepseek-ai/dsh-session';
 import { normalizedContent, type MemoryHit } from './search-shape.js';
+import { parseMemorySummary } from '../shared/memory-summary.js';
 
 /**
  * A positioned reference to one rendered memory fragment (RFC 0001). The
@@ -55,15 +56,80 @@ function digest(text: string): string {
   return createHash('sha256').update(text).digest('base64');
 }
 
+function readObject(text: string): Record<string, unknown> | undefined {
+  if (!text.startsWith('{')) return undefined;
+  try {
+    const value: unknown = JSON.parse(text);
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      return value as Record<string, unknown>;
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+function renderFact(text: string): string | undefined {
+  const record = readObject(text);
+  if (!record || Object.keys(record).length !== 1) return undefined;
+  const { fact } = record;
+  return typeof fact === 'string' && fact.trim() !== '' ? fact : undefined;
+}
+
+function renderPreference(text: string): string | undefined {
+  const record = readObject(text);
+  if (!record || Object.keys(record).some((key) => !['preference', 'context', 'categories'].includes(key))) {
+    return undefined;
+  }
+  const { preference, context, categories } = record;
+  if (typeof preference !== 'string' || !preference.trim()) return undefined;
+  if (context !== undefined && typeof context !== 'string') return undefined;
+  if (categories !== undefined && (
+    !Array.isArray(categories) ||
+    categories.some((category) => typeof category !== 'string' || /[,\r\n]/.test(category))
+  )) return undefined;
+
+  let body = preference;
+  if (context?.trim()) body += `\nContext: ${context}`;
+  if (categories?.length) body += `\nCategories: ${categories.join(', ')}`;
+  return body;
+}
+
+function renderSummary(text: string): string | undefined {
+  if (!text.startsWith('<global_summary')) return undefined;
+  const parsed = parseMemorySummary(text);
+  if (!parsed?.topics.length) return parsed?.summary;
+  const topics = parsed.topics.map(({ name, body }) => `${name}:\n${body}`);
+  return [parsed.summary, 'New details:\n' + topics.join('\n\n')].join('\n\n');
+}
+
+/** Remove known storage wrappers only when every meaningful field can be preserved. */
+export function memoryBody({ content, strategyType }: MemoryHit): string {
+  let body: string | undefined;
+  switch (strategyType) {
+    case 'semantic': body = renderFact(content); break;
+    case 'user_preference': body = renderPreference(content); break;
+    case 'summary': body = renderSummary(content); break;
+  }
+  return body !== undefined && body.length < content.length ? body : content;
+}
+
+const MEMORY_LABELS = {
+  user_preference: 'Preference: ',
+  episodic: 'Episode: ',
+  summary: 'Summary: ',
+  procedural: 'Procedure: ',
+} as const;
+
 /**
- * Render one hit as a list fragment. Multi-line bodies render as multi-line
- * fragments; the score prefix is omitted for scoreless views (preferences).
+ * Render one hit with only the metadata needed to interpret it or read
+ * its source. Relevance scores are already reflected in the selection.
  */
-export function renderMemory(hit: MemoryHit, withScore = true): string {
-  const tag = `(${hit.strategyType || 'memory'})`;
-  return withScore
-    ? `- [${(hit.score ?? 0).toFixed(2)}] ${tag} ${hit.content}`
-    : `- ${tag} ${hit.content}`;
+export function renderMemory(hit: MemoryHit, sessionId?: string): string {
+  const label = Object.hasOwn(MEMORY_LABELS, hit.strategyType)
+    ? MEMORY_LABELS[hit.strategyType as keyof typeof MEMORY_LABELS]
+    : '';
+  const source = sessionId === undefined ? '' : `[session_id=${sessionId}] `;
+  return `- ${source}${label}${memoryBody(hit)}`;
 }
 
 /**
@@ -74,7 +140,7 @@ export function renderMemory(hit: MemoryHit, withScore = true): string {
  * Presentation-only: no content body, so the persisted ref stays a reference.
  */
 function presentationOf(hit: MemoryHit, rendered: string): Pick<MemoryRef, 'presentation'> {
-  const content = hit.content;
+  const content = rendered.endsWith(hit.content) ? hit.content : memoryBody(hit);
   if (content.trim() === '' || !rendered.endsWith(content)) return {};
   return {
     presentation: {
@@ -105,9 +171,8 @@ export function memoryRef(
   hit: MemoryHit,
   block: number,
   start: number,
-  withScore = true,
 ): MemoryRef {
-  return refFor(hit, renderMemory(hit, withScore), block, start);
+  return refFor(hit, renderMemory(hit), block, start);
 }
 
 /** One rendered fragment plus the hit it was rendered from. */

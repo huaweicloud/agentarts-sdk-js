@@ -9,7 +9,7 @@
  * @module dsh-agentarts-memory/memory/preferences
  */
 
-import { renderFragments, type MemoryRef, type PositionedFragment } from './context.js';
+import { memoryBody, renderFragments, type MemoryRef, type PositionedFragment } from './context.js';
 import { normalizedContent, type MemoryHit } from './search-shape.js';
 
 /** Rough characters-per-token ratio used for the injection budget (conservative). */
@@ -158,9 +158,8 @@ export interface RenderedPreference {
 
 /**
  * Render the standing-preferences section. Every line renders bare: the
- * section header already says these are user preferences, so a per-line
- * `(user_preference)` label repeated under the same header is noise — the
- * strategyType still rides the refs' presentation metadata.
+ * section header already identifies user preferences. The strategy stays
+ * available in each ref's presentation metadata.
  *
  * @param hits - preference candidates
  * @param limits - token budget for the section
@@ -180,13 +179,12 @@ export function renderPreferenceBlock(
   const included: MemoryHit[] = [];
   let used = 0;
   for (const hit of selected) {
-    const text = `- ${hit.content}`;
-    if (used + text.length + 1 > contentBudget) continue;
     // The ref's strategyType falls back to user_preference for strategyless
-    // hits: a bare line carries no label, so without this the client's
-    // fallback would project these as the generic "memory" class. Only the
-    // ref changes — `included` keeps the original hit objects untouched.
-    fragments.push({ text, hit: { ...hit, strategyType: hit.strategyType || 'user_preference' } });
+    // hits, including when decoding a preference record.
+    const preference = hit.strategyType ? hit : { ...hit, strategyType: 'user_preference' };
+    const text = `- ${memoryBody(preference)}`;
+    if (used + text.length + 1 > contentBudget) continue;
+    fragments.push({ text, hit: preference });
     included.push(hit);
     used += text.length + 1;
   }

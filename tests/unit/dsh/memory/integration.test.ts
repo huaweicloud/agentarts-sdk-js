@@ -365,6 +365,7 @@ test('the mounted session-history tool owns exact-quote routing in both descript
   const history = log.tools.find((tool) => tool.name === 'huawei_session_history')!;
   assert.match(search.description, /use huawei_session_history directly/i);
   assert.match(search.description, /inspect its result before deciding whether to search memory/);
+  assert.match(search.description, /pass its session_id to huawei_session_history/);
   assert.match(history.description, /exact quotes or chronology/);
   assert.match(history.description, /stop searching/);
   assert.match(history.description, /returned offset/);

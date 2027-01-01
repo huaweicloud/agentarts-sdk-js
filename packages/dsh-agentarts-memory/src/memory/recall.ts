@@ -194,9 +194,7 @@ function fitFragments(
   const included: MemoryHit[] = [];
   let used = 0;
   for (const hit of hits) {
-    // Scoreless: the ranking already decided what is here, and bracketed
-    // numbers buy nothing the model can act on. The strategy tag stays.
-    const text = renderMemory(hit, false);
+    const text = renderMemory(hit);
     // A hit that does not fit does not end the sweep: shorter, lower-ranked
     // hits may still fit, and only what is actually written counts as injected.
     if (used + text.length + 1 > budgetChars) continue;

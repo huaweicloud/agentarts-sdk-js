@@ -118,16 +118,46 @@ test('refs point at the content suffix with type and times (multi-line, astral)'
   assert.equal(text.charCodeAt(ref.start + ref.presentation!.contentOffset), '构'.charCodeAt(0));
   assert.equal(text.charCodeAt(ref.start + ref.presentation!.contentOffset + 4), 0xd83d);
 
-  // A scoreless render gets the same guarantee at its own shorter offset.
-  const plain = renderMemory(hit, false);
-  const scoreless = memoryRef(hit, 0, 0, false);
-  assert.deepEqual(scoreless.presentation, {
-    contentOffset: plain.length - hit.content.length,
-    strategyType: 'procedural',
-    createdAt: epoch('2026-12-25T16:00:00Z'),
-    updatedAt: epoch('2026-12-26T00:00:00Z'),
-  });
-  assert.equal(plain.slice(scoreless.presentation!.contentOffset), hit.content);
+  assert.deepEqual(memoryRef(hit, 0, ref.start), ref);
+});
+
+test('model rendering decodes known wrappers without rewriting details or unknown fields', () => {
+  const cases = [
+    {
+      strategy: 'semantic',
+      wire: JSON.stringify({ fact: 'Never deploy on Fridays.\nException: a confirmed P0.' }),
+      body: 'Never deploy on Fridays.\nException: a confirmed P0.',
+      label: '',
+    },
+    {
+      strategy: 'semantic',
+      wire: '{"fact":"Deploy Fridays.","status":"proposal"}',
+      body: '{"fact":"Deploy Fridays.","status":"proposal"}',
+      label: '',
+    },
+    {
+      strategy: 'summary',
+      wire: '<global_summary>上限 &lt; 24；等待确认。</global_summary>' +
+        '<delta_detailed_summary><topic name="队列">不要自动重试。</topic>' +
+        '<topic name="保留期">待定。</topic></delta_detailed_summary>',
+      body: '上限 < 24；等待确认。\n\nNew details:\n队列:\n不要自动重试。\n\n保留期:\n待定。',
+      label: 'Summary: ',
+    },
+    {
+      strategy: 'summary',
+      wire: '<global_summary>Partial summary',
+      body: '<global_summary>Partial summary',
+      label: 'Summary: ',
+    },
+  ];
+  for (const { strategy, wire, body, label } of cases) {
+    const hit = normalizeHit({ strategy_type: strategy, content: wire });
+    const fragment = renderMemory(hit);
+    const { text, refs: [ref] } = renderFragments('', [{ text: fragment, hit }]);
+    assert.equal(text, `- ${label}${body}`);
+    assert.equal(text.slice(ref!.start + ref!.presentation!.contentOffset, ref!.end), body);
+    assert.equal(hit.content, wire);
+  }
 });
 
 test('presentation is recorded only where the content suffix is provable', () => {

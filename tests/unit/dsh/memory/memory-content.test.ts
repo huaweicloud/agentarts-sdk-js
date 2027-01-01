@@ -6,7 +6,9 @@ test.each([
   ['semantic', '{"fact":"Restart before switching storage."}', 'Restart before switching storage.', 'Restart before switching storage.'],
   ['user_preference', '{"context":"全年回顾","preference":"先找记忆","categories":["memory","personalization"]}', '先找记忆', '先找记忆\n\n全年回顾\n\nmemory · personalization'],
   ['episodic', '年末请求写信 → 询问是否查过记忆 → 结果未知', '年末请求写信', '年末请求写信\n\n询问是否查过记忆\n\n结果未知'],
-  ['procedural', '**Title**: 撰写回顾信\n**Use Cases**: 年末回顾\n**Key Hints**:\n- 保持具体\n**Source**: auto_extracted', '撰写回顾信', '撰写回顾信\nUse Cases: 年末回顾\nKey Hints:\n- 保持具体'],
+  ['procedural', '**Title**: 撰写回顾信\n**Use Cases**: 年末回顾\n**Key Hints**:\n- 保持具体\n**Source**: auto_extracted', '撰写回顾信', '撰写回顾信\n**Use Cases**: 年末回顾\n**Key Hints**:\n- 保持具体'],
+  ['procedural', '1. **Title**: 汽车销售合同审查\n**Use Cases**: 审查购车合同\n**Key Hints**:\n- 核对交付确认书\n**Source**: auto_extracted', '汽车销售合同审查', '汽车销售合同审查\n**Use Cases**: 审查购车合同\n**Key Hints**:\n- 核对交付确认书'],
+  ['procedural', '2) **Title**: 交付核对\n**Use Cases**: 交付确认', '交付核对', '交付核对\n**Use Cases**: 交付确认'],
 ])('shows readable preview and detail for %s', (strategy, content, preview, detail) => {
   expect(memoryContentView(content, strategy)).toEqual({ preview, detail });
 });
@@ -37,6 +39,7 @@ test.each([
   ['semantic', '{"fact":'],
   ['user_preference', '{"context":"No preference field"}'],
   ['procedural', 'Old plain text'],
+  ['procedural', '1. 这不是可识别的过程记忆'],
   ['unknown', '<img src=invalid>'],
 ])('keeps unrecognized %s content literal', (strategy, content) => {
   expect(memoryContentView(content, strategy)).toEqual({ preview: content, detail: content });

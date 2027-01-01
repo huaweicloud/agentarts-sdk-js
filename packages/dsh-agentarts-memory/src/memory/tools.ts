@@ -72,7 +72,8 @@ const SEARCH_MODE_GUIDANCE: Record<ResolvedMemoryConfig['recall']['mode'], strin
 };
 
 const HISTORY_ROUTING_GUIDANCE =
-  'For exact quotes or chronology, use huawei_session_history directly and inspect its result before deciding whether to search memory.';
+  'For exact quotes or chronology, use huawei_session_history directly and inspect its result before deciding whether to search memory. ' +
+  'To read the source of a memory result, pass its session_id to huawei_session_history when available.';
 
 function searchDescription(
   mode: ResolvedMemoryConfig['recall']['mode'],
@@ -98,15 +99,17 @@ function searchOutput(value: unknown): { hits: MemoryHit[]; skipped: number } {
     already_in_context: number;
     results: Array<{
       id: string;
+      session_id?: string;
       version: string;
       score: number;
       content: string;
       strategy_type: string;
     }>;
   };
-  const hits = result.results.map(({ strategy_type, ...hit }) => ({
+  const hits = result.results.map(({ strategy_type, session_id, ...hit }) => ({
     ...hit,
     strategyType: strategy_type,
+    ...(session_id !== undefined && { sessionId: session_id }),
   }));
   return { hits, skipped: result.already_in_context };
 }
@@ -146,7 +149,7 @@ function renderSearchOutput(
     : hits;
   return renderFragments(
     notice,
-    dated.map((hit) => ({ text: renderMemory(hit, false), hit })),
+    dated.map((hit) => ({ text: renderMemory(hit, hit.sessionId), hit })),
   );
 }
 
@@ -239,6 +242,7 @@ export function applyTools(
                   content: { type: 'string' },
                   strategy_type: { type: 'string' },
                   id: { type: 'string' },
+                  session_id: { type: 'string' },
                   version: { type: 'string' },
                 },
               },
@@ -340,6 +344,7 @@ export function applyTools(
               content: hit.content,
               strategy_type: hit.strategyType,
               id: hit.id,
+              ...(hit.sessionId !== undefined && { session_id: hit.sessionId }),
             })),
           };
           // The canonical output carries no record times (its JSON schema

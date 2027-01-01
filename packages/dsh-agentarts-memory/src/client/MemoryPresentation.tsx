@@ -2,8 +2,8 @@
  * Presentational memory-recall components for the DSH conversation view.
  * Pure presentation: the parent owns recall wiring and passes plain data.
  * React stays a host external of the client build (classic JSX emits only
- * `react`); rows mount lazily on first open so a turn's footer costs one
- * summary line until the user expands it.
+ * `react`); rows mount lazily on first open so a turn costs one compact
+ * trigger until the user opens the list.
  *
  * Reference rows render newest first: update time (falling back to creation
  * time) descends, rows without either timestamp sit last, and ties keep
@@ -11,23 +11,24 @@
  * container width; the peek toggle appears where the text overflows or the
  * projection kept a body beyond the snippet, and expanding preserves line
  * breaks and wraps long words. The peek card — one per list, anchored to
- * the disclosure button of the hovered row — appears after a ~250ms dwell
- * over that button (a sweep over the row text never arms it), preferring
- * the space above the button (never over the answer or the list heading)
- * and falling back below (never over the current row); with room on
- * neither side there is no card and the row keeps its inline expansion.
- * The card may partially overlap adjacent rows — it sits close and light,
- * Apple-style contextual anchoring with Material's deliberate lightweight
- * hover. Keyboard focus on the button shows the same card. The card stays
- * while the pointer moves into it (the outer box bridges the ~6px gap),
+ * the hovered row — appears after a ~250ms dwell over any part of that
+ * row, preferring the space below it and falling back above (clearing the
+ * answer and the list heading, never covering the row itself); with room
+ * on neither side there is no card and the row keeps its inline expansion.
+ * The card is a wide, readable excerpt aligned to the row's start and may
+ * partially overlap adjacent rows — close and light, contextual to the row
+ * that asked for it. Keyboard focus on the disclosure button shows the
+ * same card. The card stays while the pointer moves into it (the outer box
+ * bridges the ~8px gap),
  * leaves on Escape (only while visible, only consuming then), row click,
- * disclosure close, or a pointer switch to another row's button; leaving
+ * disclosure close, or a pointer switch to another row; leaving
  * without moving into the card hides it after a short grace. Only a real
  * mouse/pen pointer drives the hover path (pointerType), so touch keeps
  * its plain tap-to-expand behavior; the card never steals focus. The list
  * keeps the natural transcript scroll — no nested scrollbar. The text
- * projection is the pure `memoryContentView` in the client half (plain
- * text only, unrecognized shapes keep their literal text).
+ * projection is the pure `memoryContentView` in the client half
+ * (unrecognized shapes keep their literal text) and renders as compact
+ * Markdown, so bold labels and lists read as formatting rather than markup.
  */
 import React, {
   useCallback,
@@ -38,7 +39,10 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { createPortal } from 'react-dom';
+import { MarkdownText, type MarkdownLabels } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import { memoryContentView } from './memory-content.js';
+import { RECALL_QUERY_CYCLE_MS } from './recall-display.js';
 import {
   PEEK_GAP,
   peekSide,
@@ -53,6 +57,11 @@ export type { PresentedMemory };
 export interface MemoryReferencesProps {
   readonly memories: readonly PresentedMemory[];
   readonly locale?: string;
+  /**
+   * `disclosure` is the inline turn-tail fallback; `action` is the compact
+   * assistant-actions trigger whose list opens in a portaled popover.
+   */
+  readonly variant?: 'disclosure' | 'action';
 }
 
 export interface RecallStatusProps {
@@ -62,10 +71,14 @@ export interface RecallStatusProps {
 
 interface MemoryCopy {
   readonly references: (count: number) => string;
+  readonly referenceCount: (count: number) => string;
   readonly expand: string;
   readonly collapse: string;
   readonly recalling: string;
   readonly recallingStatus: string;
+  readonly copyCode: string;
+  readonly copiedCode: string;
+  readonly footnotes: string;
   readonly updated: string;
   readonly saved: string;
   readonly fallbackType: string;
@@ -75,10 +88,14 @@ interface MemoryCopy {
 const COPY: Readonly<Record<'en' | 'zh', MemoryCopy>> = {
   en: {
     references: (count) => `Referenced ${count} ${count === 1 ? 'memory' : 'memories'}`,
+    referenceCount: (count) => `${count} ${count === 1 ? 'memory' : 'memories'}`,
     expand: 'Show full text',
     collapse: 'Collapse',
     recalling: 'Recalling',
     recallingStatus: 'Recalling relevant memories',
+    copyCode: 'Copy',
+    copiedCode: 'Copied',
+    footnotes: 'Footnotes',
     updated: 'Updated',
     saved: 'Saved',
     fallbackType: 'Memory',
@@ -92,10 +109,14 @@ const COPY: Readonly<Record<'en' | 'zh', MemoryCopy>> = {
   },
   zh: {
     references: (count) => `本轮引用 ${count} 条记忆`,
+    referenceCount: (count) => `${count} 条记忆`,
     expand: '查看全文',
     collapse: '收起全文',
     recalling: '正在回忆',
     recallingStatus: '正在回忆相关记忆',
+    copyCode: '复制',
+    copiedCode: '已复制',
+    footnotes: '脚注',
     updated: '更新',
     saved: '记下',
     fallbackType: '记忆',
@@ -113,6 +134,15 @@ function copyFor(locale: string | undefined): { copy: MemoryCopy; tag: string; z
   const zh = locale !== undefined && locale.toLowerCase().startsWith('zh');
   return zh ? { copy: COPY.zh, tag: 'zh-CN', zh: true } : { copy: COPY.en, tag: 'en-US', zh };
 }
+
+const MARKDOWN_LABELS_EN: MarkdownLabels = {
+  code: { copyLabel: COPY.en.copyCode, copiedLabel: COPY.en.copiedCode },
+  footnotes: COPY.en.footnotes,
+};
+const MARKDOWN_LABELS_ZH: MarkdownLabels = {
+  code: { copyLabel: COPY.zh.copyCode, copiedLabel: COPY.zh.copiedCode },
+  footnotes: COPY.zh.footnotes,
+};
 
 const DAY_MS = 86_400_000;
 const formatterCache = new Map<string, Intl.DateTimeFormat>();
@@ -309,23 +339,54 @@ const DWELL_MS = 250;
 /** Pointer may stray off button/card this long before the card hides. */
 const LEAVE_GRACE_MS = 120;
 
+/** Quiet brain glyph for the memory trigger and its inline fallback. */
+function MemoryIcon(): React.ReactElement {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      focusable="false"
+      aria-hidden="true"
+    >
+      <path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z" />
+      <path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z" />
+      <path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4" />
+      <path d="M17.599 6.5a3 3 0 0 0 .399-1.375" />
+      <path d="M6.003 5.125A3 3 0 0 0 6.401 6.5" />
+      <path d="M3.477 10.896a4 4 0 0 1 .585-.396" />
+      <path d="M19.938 10.5a4 4 0 0 1 .585.396" />
+      <path d="M6 18a4 4 0 0 1-1.967-.516" />
+      <path d="M19.967 17.484A4 4 0 0 1 18 18" />
+    </svg>
+  );
+}
+
 /**
- * The turn's memory footer: a collapsed disclosure line over the referenced
- * memories. Renders `null` for an empty list; the list itself mounts only
- * once opened, so per-row time and text work stays off the turn-end render.
+ * The turn's referenced memories: the default `disclosure` variant is the
+ * inline turn-tail fallback (a collapsed disclosure line); the `action`
+ * variant is the compact text trigger in the assistant action row, opening
+ * the same list in a portaled popover. Renders `null` for an empty list; the
+ * list itself mounts only once opened, so per-row time and text work stays
+ * off the turn-end render.
  * Collapsed rows are a true single line clipped to the container width; the
  * peek toggle appears where the text overflows or the projection kept a
  * body beyond the snippet, and expanding preserves line breaks and wraps
- * long words. The peek card anchors to the hovered row's disclosure button
- * after a ~250ms dwell; it prefers the space above, falls back below, and
- * disappears entirely when neither side fits. Escape dismisses the card
+ * long words. Hovering anywhere on the row for ~250ms shows the peek card,
+ * aligned to the row's start edge; it prefers the space below, falls back
+ * above, and disappears entirely when neither side fits. Escape dismisses the card
  * only while it is visible (consuming the event only then); a row click,
  * disclosure close, or pointer switch to another button also ends it.
  */
 export function MemoryReferences(props: MemoryReferencesProps): React.ReactElement | null {
-  const { memories, locale } = props;
+  const { memories, locale, variant = 'disclosure' } = props;
   const { copy, tag, zh } = copyFor(locale);
+  const markdownLabels = zh ? MARKDOWN_LABELS_ZH : MARKDOWN_LABELS_EN;
   const scope = useId();
+  const panelId = `${scope}-panel`;
   const [open, setOpen] = useState(false);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const [overflow, setOverflow] = useState<Readonly<Record<string, boolean>>>({});
@@ -345,6 +406,8 @@ export function MemoryReferences(props: MemoryReferencesProps): React.ReactEleme
   /** Whether the hovered row's preview found a side that fits it. */
   const [cardFits, setCardFits] = useState(false);
   const listRef = useRef<HTMLUListElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   /** The mounted preview element, for repositioning while active. */
   const cardRef = useRef<HTMLDivElement | null>(null);
   const summaryRef = useRef<HTMLElement | null>(null);
@@ -363,6 +426,15 @@ export function MemoryReferences(props: MemoryReferencesProps): React.ReactEleme
       graceTimer.current = null;
     }
   }, []);
+
+  const closeDisclosure = useCallback((): void => {
+    // Closing unmounts the list and its card together; no hover state or
+    // timer may outlive the DOM it pointed into.
+    clearTimers();
+    setFocusKey(null);
+    setPointerKey(null);
+    setOpen(false);
+  }, [clearTimers]);
 
   // Rows render newest first; the projection is memoized while open (the
   // list mounts only then), never recomputed per re-render of the footer.
@@ -459,7 +531,7 @@ export function MemoryReferences(props: MemoryReferencesProps): React.ReactEleme
   useLayoutEffect(() => {
     if (!restoreFocus.current) return;
     restoreFocus.current = false;
-    summaryRef.current?.focus();
+    (summaryRef.current ?? triggerRef.current)?.focus();
   });
 
   // While the preview is mounted, geometry is live: a window resize, a list
@@ -528,6 +600,85 @@ export function MemoryReferences(props: MemoryReferencesProps): React.ReactEleme
     };
   }, [hover]);
 
+  // Action variant: the list is portaled to the body, anchored below the
+  // trigger when it fits and above otherwise, clamped inside the viewport.
+  // The panel keeps its own scroll when the viewport cannot hold the list.
+  useLayoutEffect(() => {
+    if (variant !== 'action' || !open) return;
+    const trigger = triggerRef.current;
+    const panel = panelRef.current;
+    if (trigger === null || panel === null) return;
+    const place = (): void => {
+      const margin = 8;
+      const gap = 6;
+      const width = Math.max(0, Math.min(550, window.innerWidth - margin * 2));
+      panel.style.width = `${width}px`;
+      panel.style.maxHeight = 'none';
+      const natural = panel.getBoundingClientRect().height;
+      const rect = trigger.getBoundingClientRect();
+      const below = window.innerHeight - rect.bottom - gap - margin;
+      const above = rect.top - gap - margin;
+      const side = below >= natural || below >= above ? 'below' : 'above';
+      const room = side === 'below' ? below : above;
+      const height = Math.max(80, Math.min(natural, room, 420));
+      panel.dataset.side = side;
+      panel.style.maxHeight = `${height}px`;
+      panel.style.overflowY = natural > height ? 'auto' : 'visible';
+      const top = side === 'below' ? rect.bottom + gap : rect.top - gap - height;
+      const left = Math.max(margin, Math.min(rect.left, window.innerWidth - width - margin));
+      panel.style.left = `${left}px`;
+      panel.style.top = `${Math.max(margin, top)}px`;
+    };
+    place();
+    const onResize = (): void => place();
+    const onScroll = (event: Event): void => {
+      const target = event.target;
+      if (target instanceof Node && panel.contains(target)) return;
+      place();
+    };
+    window.addEventListener('resize', onResize);
+    document.addEventListener('scroll', onScroll, true);
+    const observer =
+      typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(onResize);
+    observer?.observe(panel);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      document.removeEventListener('scroll', onScroll, true);
+      observer?.disconnect();
+    };
+  }, [variant, open, memories]);
+
+  // Opening moves focus into the dialog so keyboard users reach the list;
+  // Escape returns it to the trigger below.
+  useEffect(() => {
+    if (variant !== 'action' || !open) return;
+    panelRef.current?.focus({ preventScroll: true });
+  }, [variant, open]);
+
+  // Action variant dismissal: an outside pointer closes the popover; Escape
+  // closes it and returns focus to the trigger, unless the list's peek card
+  // already consumed Escape in the capture phase.
+  useEffect(() => {
+    if (variant !== 'action' || !open) return;
+    const onPointerDown = (event: PointerEvent): void => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (panelRef.current?.contains(target) || triggerRef.current?.contains(target)) return;
+      closeDisclosure();
+    };
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return;
+      closeDisclosure();
+      triggerRef.current?.focus();
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [variant, open, closeDisclosure]);
+
   if (memories.length === 0) return null;
 
   const now = new Date();
@@ -552,19 +703,18 @@ export function MemoryReferences(props: MemoryReferencesProps): React.ReactEleme
   };
 
   /**
-   * Pointer arms the card only over the disclosure button — a sweep across
-   * the row text never triggers it — and only after a ~250ms dwell: the
-   * preview reads as a deliberate request, not a reflex. While a card is
-   * already showing for this row (focus or pointer), a dwell switch to
-   * another row's button replaces it immediately — the pointer already
-   * asked for one. Leaving a button cancels the pending dwell and, when
-   * the pointer track owns the card, hides it after a short grace so a
-   * slip toward the card survives; the focus track's card survives a
-   * pointer leave untouched. Only a real mouse/pen pointer takes this
-   * path; touch keeps its plain tap-to-expand, and the card never steals
-   * focus.
+   * Pointer arms the card after a ~250ms dwell anywhere over the row — the
+   * whole row is the hover target, not just its disclosure button — so the
+   * preview reads as a deliberate request rather than a reflex. While a
+   * card is already showing for another row (focus or pointer), a dwell
+   * switch replaces it immediately — the pointer already asked for one.
+   * Leaving the row cancels the pending dwell and, when the pointer track
+   * owns the card, hides it after a short grace so a slip toward the card
+   * survives; the focus track's card survives a pointer leave untouched.
+   * Only a real mouse/pen pointer takes this path; touch keeps its plain
+   * tap-to-expand, and the card never steals focus.
    */
-  const buttonCard = (key: string) => (event: React.PointerEvent): void => {
+  const rowCard = (key: string) => (event: React.PointerEvent): void => {
     if (event.pointerType !== 'mouse' && event.pointerType !== 'pen') return;
     if (event.type === 'pointerenter') {
       const cardUp = focusKey ?? pointerKey;
@@ -620,15 +770,14 @@ export function MemoryReferences(props: MemoryReferencesProps): React.ReactEleme
   /**
    * Place the peek card — a child of the hovered row, absolutely
    * positioned, so it neither contributes to the row's grid nor shifts
-   * flow. The anchor is the row's disclosure button: the card's left edge
-   * sits a small inset left of the button's center, and the visible body
-   * keeps a ~6px gap from the button on the side chosen. The placement
-   * math lives in the pure `peekPlacement` (client half); this callback
-   * measures, asks, and applies viewport coordinates. The outer box's
-   * gap-side padding keeps the pointer bridge: crossing from the button
-   * into the card never leaves the hovered row's hover chain. The visible
-   * card is at most ~264px wide, shrinking with the clip window and hiding
-   * below a readable floor — the row keeps its click-to-expand.
+   * flow. The anchor is the row itself: the card aligns to the row's start
+   * edge and the visible body keeps an ~8px gap from the row on the side
+   * chosen. The placement math lives in the pure `peek-placement` (client
+   * half); this callback measures, asks, and applies viewport coordinates.
+   * The outer box's gap-side padding keeps the pointer bridge: crossing
+   * from the row into the card never leaves the hovered row's hover chain.
+   * The visible card is at most ~380px wide, shrinking with the clip window
+   * and hiding below a readable floor — the row keeps its click-to-expand.
    */
   const placeCard = (element: HTMLDivElement | null): void => {
     // Unmounting the card (hover left, row expanded, list closed) must not
@@ -656,28 +805,21 @@ export function MemoryReferences(props: MemoryReferencesProps): React.ReactEleme
     element.dataset.side = '';
     const rowElement = element.parentElement;
     if (rowElement === null) return;
-    const button = rowElement.querySelector<HTMLElement>('[data-toggle]');
     const row: DOMRect = rowElement.getBoundingClientRect();
-    const buttonBox = button !== null ? button.getBoundingClientRect() : null;
-    const centerX =
-      buttonBox !== null ? buttonBox.left + buttonBox.width / 2 : row.right;
     // Measure the card's body height at its final width (unclamped by any
     // prior placement — the CSS keeps the body to a readable excerpt, so
     // this is the height the user will see), then pick the side. The
     // placement math itself is the pure peekWidth/peekSide pair in the
     // client half.
     const clip = clipRectOf(element);
-    const fit = peekWidth(clip, centerX);
+    const fit = peekWidth(clip, row.left);
     let side: 'above' | 'below' | null = null;
     let height = 0;
-    const anchorTop = buttonBox !== null ? buttonBox.top : row.top;
-    const anchorBottom = buttonBox !== null ? buttonBox.bottom : row.bottom;
     if (fit !== null) {
       element.style.width = `${fit.width}px`;
       height = element.getBoundingClientRect().height + PEEK_GAP;
       side = peekSide({
-        anchorTop,
-        anchorBottom,
+        rowTop: row.top,
         rowBottom: row.bottom,
         listTop: list.getBoundingClientRect().top,
         clip,
@@ -692,10 +834,7 @@ export function MemoryReferences(props: MemoryReferencesProps): React.ReactEleme
       return;
     }
     element.dataset.side = side;
-    const top =
-      side === 'above'
-        ? anchorTop - height
-        : Math.max(anchorBottom + PEEK_GAP, row.bottom) - PEEK_GAP;
+    const top = side === 'above' ? row.top - height : row.bottom;
     element.style.left = `${fit.left - row.left}px`;
     element.style.top = `${top - row.top}px`;
     element.style.visibility = '';
@@ -728,11 +867,19 @@ export function MemoryReferences(props: MemoryReferencesProps): React.ReactEleme
           className={css.item}
           data-expanded={isOpen}
           data-key={key}
+          {...(cardWorthy && {
+            onPointerEnter: rowCard(key),
+            onPointerLeave: rowCard(key),
+          })}
         >
           <div className={css.entry} data-entry data-key={key}>
-            <p className={css.snippet} id={snippetId} data-snippet>
-              {isOpen ? row.detail : row.preview}
-            </p>
+            <div className={css.snippet} id={snippetId} data-snippet>
+              <MarkdownText
+                text={isOpen ? row.detail : row.preview}
+                labels={markdownLabels}
+                variant="compact"
+              />
+            </div>
             {(overflowing || row.fullBodied || isOpen) && (
               <button
                 type="button"
@@ -747,8 +894,6 @@ export function MemoryReferences(props: MemoryReferencesProps): React.ReactEleme
                 // without consuming the event; the visible card's own
                 // document listener consumes.
                 {...(cardWorthy && {
-                  onPointerEnter: buttonCard(key),
-                  onPointerLeave: buttonCard(key),
                   onFocus: (event: React.FocusEvent<HTMLButtonElement>) => {
                     if (event.currentTarget.matches(':focus-visible')) setFocusKey(key);
                   },
@@ -803,16 +948,73 @@ export function MemoryReferences(props: MemoryReferencesProps): React.ReactEleme
               aria-hidden={!cardFits || undefined}
               data-via={hover?.via}
               onPointerEnter={cardHover}
-              onPointerLeave={buttonCard(key)}
+              onPointerLeave={rowCard(key)}
             >
               <div className={css.cardBody}>
-                <span className={css.cardText}>{hoveredRow.detail}</span>
+                <div className={css.cardText}>
+                  <MarkdownText
+                    text={hoveredRow.detail}
+                    labels={markdownLabels}
+                    variant="compact"
+                  />
+                </div>
               </div>
             </div>
           )}
         </li>
       );
     });
+
+  const list = (
+    <ul ref={listRef} className={css.list}>
+      {items}
+    </ul>
+  );
+
+  if (variant === 'action') {
+    const label = copy.references(memories.length);
+    const compactLabel = copy.referenceCount(memories.length);
+    return (
+      <>
+        <button
+          ref={triggerRef}
+          type="button"
+          className={css.actionTrigger}
+          aria-label={label}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          aria-controls={open ? panelId : undefined}
+          title={label}
+          data-action-ongoing={open || undefined}
+          onClick={() => {
+            if (open) closeDisclosure();
+            else setOpen(true);
+          }}
+        >
+          <span className={css.actionIcon} aria-hidden="true">
+            <MemoryIcon />
+          </span>
+          <span className={css.title}>{compactLabel}</span>
+          <span className={css.chevron} aria-hidden="true" />
+        </button>
+        {open &&
+          typeof document !== 'undefined' &&
+          createPortal(
+            <div
+              ref={panelRef}
+              id={panelId}
+              className={css.panel}
+              role="dialog"
+              aria-label={label}
+              tabIndex={-1}
+            >
+              {list}
+            </div>,
+            document.body,
+          )}
+      </>
+    );
+  }
 
   return (
     <details
@@ -822,34 +1024,20 @@ export function MemoryReferences(props: MemoryReferencesProps): React.ReactEleme
       onToggle={(event) => {
         const next = (event.currentTarget as HTMLDetailsElement).open;
         if (next) setOpen(true);
-        else {
-          // Closing the disclosure unmounts the list and its card together;
-          // no hover state or timer may outlive the DOM it pointed into.
-          clearTimers();
-          setFocusKey(null);
-          setPointerKey(null);
-          setOpen(false);
-        }
+        else closeDisclosure();
       }}
     >
-      <summary ref={summaryRef} className={css.summary}>
+      <summary ref={summaryRef} className={css.summary} title={copy.references(memories.length)}>
         <span className={css.icon} aria-hidden="true">
-          ✧
+          <MemoryIcon />
         </span>
-        <span className={css.title}>{copy.references(memories.length)}</span>
+        <span className={css.title}>{copy.referenceCount(memories.length)}</span>
         <span className={css.chevron} aria-hidden="true" />
       </summary>
-      {open && (
-        <ul ref={listRef} className={css.list}>
-          {items}
-        </ul>
-      )}
+      {open && list}
     </details>
   );
 }
-
-/** Query display cadence; the first term shows immediately, with no entry delay. */
-const QUERY_CYCLE_MS = 900;
 
 /**
  * The inline "recalling" line: three soft stars (the leading one steady as
@@ -862,10 +1050,16 @@ export function RecallStatus(props: RecallStatusProps): React.ReactElement {
   const [index, setIndex] = useState(0);
 
   useEffect(() => {
+    // Keep the current slot while the list grows: jumping to each new arrival
+    // would flash every query in milliseconds, breaking the 900ms rotation.
+    setIndex((current) => Math.min(current, Math.max(queries.length - 1, 0)));
+  }, [queries.length]);
+
+  useEffect(() => {
     if (queries.length < 2) return;
     const timer = setInterval(
       () => setIndex((current) => (current + 1) % queries.length),
-      QUERY_CYCLE_MS,
+      RECALL_QUERY_CYCLE_MS,
     );
     return () => clearInterval(timer);
   }, [queries.length]);

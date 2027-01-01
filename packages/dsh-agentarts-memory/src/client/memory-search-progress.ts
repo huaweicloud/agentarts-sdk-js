@@ -1,7 +1,16 @@
 import { boundRecallProgressQuery } from '../shared/recall-progress.js';
 
 export const MEMORY_SEARCH_PROGRESS_KIND = 'agentarts-memory-search-progress';
-const SEARCH_TOOL = 'huawei_memory_search';
+const MEMORY_SEARCH_TOOL = 'huawei_memory_search';
+const SESSION_HISTORY_TOOL = 'huawei_session_history';
+
+export interface MemorySearchProgressData {
+  readonly id: string;
+  readonly queries: readonly string[];
+  readonly active: boolean;
+  readonly startSeq: number;
+  readonly endSeq?: number;
+}
 
 interface SearchEvent {
   seq: number;
@@ -35,6 +44,10 @@ function claim(id: string | undefined, role: 'start' | 'update') {
   return id === undefined ? null : { id, role };
 }
 
+function isRecallTool(name: unknown): boolean {
+  return name === MEMORY_SEARCH_TOOL || name === SESSION_HISTORY_TOOL;
+}
+
 function searchQueries(args: unknown): readonly string[] {
   let value: unknown = args;
   if (typeof args === 'string') {
@@ -49,35 +62,63 @@ function searchQueries(args: unknown): readonly string[] {
   return query === undefined ? [] : [query];
 }
 
-/** A live seat outside the host's collapsed work group. Native tool rows still own results. */
+interface SearchProgressState extends MemorySearchProgressData {}
+
+interface SearchProgressContext {
+  readonly key: string;
+  readonly id: string;
+  readonly state?: SearchProgressState;
+  readonly start?: { readonly event: SearchEvent; readonly location: Location };
+}
+
+/**
+ * Publish one hidden, turn-indexed activity record per memory/session search
+ * call. The visible turn status subscribes to these records through DSH's
+ * `turnDataSource`, so multiple calls share one rotating line and a finished
+ * call remains available for the presentation dwell without changing the
+ * tool event stream.
+ */
 export const memorySearchProgressDefinition = {
   kind: MEMORY_SEARCH_PROGRESS_KIND,
   target: 'chat',
   match: {
     'tool/call': ({ data }: SearchEvent) =>
-      data.name === SEARCH_TOOL ? claim(directId(data.callId), 'start') : null,
+      isRecallTool(data.name) ? claim(directId(data.callId), 'start') : null,
     'tool/result': ({ data }: SearchEvent) => claim(directId(data.message?.source?.callId), 'update'),
     'tool/ptc-dispatch-start': ({ data }: SearchEvent) =>
-      data.name === SEARCH_TOOL ? claim(nestedId(data), 'start') : null,
+      isRecallTool(data.name) ? claim(nestedId(data), 'start') : null,
     'tool/ptc-dispatch': ({ data }: SearchEvent) =>
-      data.name === SEARCH_TOOL ? claim(nestedId(data), 'update') : null,
+      isRecallTool(data.name) ? claim(nestedId(data), 'update') : null,
   },
-  start: (_context: unknown, { event }: { event: SearchEvent }) => searchQueries(event.data.arguments),
-  update: () => null,
-  buildViewNode(context: {
-    key: string;
-    id: string;
-    state?: readonly string[] | null;
-    start?: { event: SearchEvent; location: Location };
-  }) {
-    if (!context.start || context.state == null) return null;
+  start: (
+    _context: unknown,
+    { event }: { readonly event: SearchEvent },
+  ): SearchProgressState => {
+    const { data } = event;
+    return {
+      id:
+        directId(data.callId) ??
+        nestedId(data) ??
+        JSON.stringify(['event', event.seq]),
+      queries: searchQueries(data.arguments),
+      active: true,
+      startSeq: event.seq,
+    };
+  },
+  update: (
+    context: { readonly state: SearchProgressState },
+    { event }: { readonly event: SearchEvent },
+  ): SearchProgressState => {
+    if (!context.state.active) return context.state;
+    return {
+      ...context.state,
+      active: false,
+      endSeq: event.seq,
+    };
+  },
+  buildViewNode(context: SearchProgressContext) {
+    if (!context.start || context.state === undefined) return null;
     const { event, location } = context.start;
-    if (location.kind !== 'step' && location.kind !== 'turn') return null;
-    // The host republishes resolved locations at the step and turn boundaries,
-    // including interrupted calls and batched history replay.
-    if (location.turn.status !== 'open' || (location.kind === 'step' && location.step.status !== 'open')) {
-      return null;
-    }
     return {
       key: context.key,
       id: context.id,
@@ -85,9 +126,8 @@ export const memorySearchProgressDefinition = {
       target: 'chat',
       anchorSeq: event.seq,
       location,
-      groupTree: 'turn',
-      visibility: 'visible',
-      data: { queries: context.state },
+      visibility: 'hidden',
+      data: context.state,
     };
   },
 };

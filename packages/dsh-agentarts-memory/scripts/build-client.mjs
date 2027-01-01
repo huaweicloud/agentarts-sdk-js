@@ -25,7 +25,7 @@ const { outputFiles } = buildSync({
   bundle: true,
   format: 'cjs',
   target: 'es2022',
-  external: ['react', '@deepseek-ai/dsh-client-ui-primitives/client'],
+  external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives/client'],
   write: false,
 });
 

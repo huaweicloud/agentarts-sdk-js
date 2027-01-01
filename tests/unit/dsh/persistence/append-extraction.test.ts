@@ -472,8 +472,9 @@ test('a recalled block survives live DSH validation and replay without becoming 
   const store = memoryStore({ header });
   const ctx = await mount(t, store, { extractEnabled: true });
   const handle = await ctx.sessionPersistence.create(header);
+  const prefix = '[AgentArts memory]\n';
   const recalled = createRecallMessage(
-    '[AgentArts memory]\n- [0.90] (semantic) a remembered fact',
+    prefix + '- a remembered fact',
     [
       memoryRef(
         {
@@ -484,7 +485,7 @@ test('a recalled block survives live DSH validation and replay without becoming 
           content: 'a remembered fact',
         },
         0,
-        20,
+        prefix.length,
       ),
     ],
   );

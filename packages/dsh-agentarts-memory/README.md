@@ -163,9 +163,9 @@ dsh --profile tui
 | `auto`               | 每轮对话开始时根据用户输入检索，将匹配的记忆加入上下文。检索失败时跳过本次召回 |
 | `off`                | 关闭自动召回和记忆提示，已启用的工具仍可调用                                   |
 
-`memory.tools.enabled` 默认为 `true`。关闭工具后，`auto` 模式仍可自动召回。检索工具 `huawei_memory_search` 返回命中总数 `total`、当前上下文已有的条数 `already_in_context` 和剩余结果 `results`。自动召回和检索都会跳过上下文中已有的同版本记忆；多行记忆按其在消息文本中的位置与摘要校验，被截断或改写的条目允许再次召回。`huawei_memory_save` 返回 `saved: false`，不会保存记忆。
+`memory.tools.enabled` 默认为 `true`。关闭工具后，`auto` 模式仍可自动召回。检索工具 `huawei_memory_search` 返回命中总数 `total`、当前上下文已有的条数 `already_in_context` 和剩余结果 `results`。有来源会话的结果会把 `session_id` 一并带入模型上下文，模型可以用它调用 `huawei_session_history` 点读原文。自动召回和检索都会跳过上下文中已有的同版本记忆；多行记忆按其在消息文本中的位置与摘要校验，被截断或改写的条目允许再次召回。`huawei_memory_save` 返回 `saved: false`，不会保存记忆。
 
-Desktop/Web 的聊天视图在用户消息下方显示「正在回忆」和正在检索的关键词。自动检索快速结束时，界面可能只短暂显示「正在回忆」。回答结束后，实际加入本轮上下文的记忆汇总在回答下方的「本轮引用」中，没有新增引用时省略这行。展开后，每条预览一行，可展开被截断的正文。类型与记录时间按可用字段显示，历史引用随会话回放。
+Desktop/Web 的聊天视图在用户消息下方显示「正在回忆」和正在检索的关键词。同一轮多次调用 `huawei_memory_search` 或 `huawei_session_history` 时，这些检索会合并到一条进度中，关键词按实际查询轮播；只按会话 ID 点读、没有主题词时不编造关键词。为便于看清，进度行在首次出现后至少驻留 1.5 秒，多个关键词时按轮播节奏延长（上限 5 秒），回合结束后立即收起；快速检索也在内存中短暂保留本轮实际查询供界面显示，不写入记忆或会话。驻留仅影响界面展示，不延迟检索、工具结果返回或上下文组装。回答结束后，实际加入本轮上下文的记忆汇总在回答操作行的「X 条记忆」文字按钮中（大脑图标，复制/点赞点踩之后、分享之前），点击弹出引用列表，没有新增引用时省略；中断且没有最终消息 ID 的回合仍在回答下方以折叠行显示。引用正文按 Markdown 渲染，过程记忆外层提取序号不进入展示；每条预览一行，悬停整行约 250ms 直接弹出宽预览卡片（对齐行首、优先在行下方，空间不足时在上方），行尾的小箭头用于展开或收起完整正文。类型与记录时间按可用字段显示，历史引用随会话回放。
 
 自动召回、偏好读取和检索工具都只向服务端请求活跃记忆（`only_actived=true`）。服务端拒绝该条件时，插件不会放宽过滤后重试。如果你在其他地方停用了记忆，自动召回在缓存过期前仍可能使用旧结果。将 `memory.recall.cacheMs` 设为 `0` 可关闭缓存。插件不会撤回已写入对话的内容。
 
@@ -200,7 +200,7 @@ Desktop/Web 的聊天视图在用户消息下方显示「正在回忆」和正�
 
 启用 AgentArts 会话存储和 `memory.tools.enabled` 后，模型可用 `huawei_session_history` 按主题找历史会话，或用已知的会话 ID 点读。两种调用分别为 `{"query":"上次讨论的队列限制"}` 和 `{"session_id":"…","offset":32,"limit":8}`。初次默认读取尾部 8 个事件，每个窗口最多 24 个原始事件；返回的序号和前后分页位置均为原始事件位置，跳过的内部事件也计入扫描，所以纯控制事件的窗口可能没有事件，但仍可凭前后分页位置继续翻页。窗口只投影对话正文：用户本人输入（不含注入的召回或上下文）、助手正文（不含推理和流式记录）、工具调用名称与参数、工具结果正文（不含私有元数据和错误详情），系统提示、请求头、标题或尝试记录等控制事件及无正文事件会被跳过。长事件按单条上限和总输出预算截断，仅当预算截断文本或提前停止时才标记截断。
 
-主题查询用当前连接的凭据搜索活跃的 `summary` 记忆。凭据和服务端策略决定可见范围。默认摘要可按 `session_id` 合并而省略顶层 `actor_id`，所以这条查询只按摘要类型请求候选，接着验证来源 Session 的归属。仅采信同一 Space、明确按单会话隔离的 `record.session_id`。已知 ID 可以直接进入原始事件的读取路径。参见 [搜索记忆](https://support.huaweicloud.com/api-agentarts/SearchCoreSpaceMemories.html) 和 [数据面 IAM 授权](https://support.huaweicloud.com/api-agentarts/Permission6.html)。
+主题查询用当前连接的凭据，以调用会话的 `actor_id` 搜索活跃的 `summary` 记忆。凭据和服务端策略决定可见范围。工具只从顶层 `record.actor_id` 与调用会话一致的记录取得 `record.session_id`，随后核验来源 Session 的读取权限。已知 ID 可以直接进入原始事件的读取路径。参见 [搜索记忆](https://support.huaweicloud.com/api-agentarts/SearchCoreSpaceMemories.html) 和 [数据面 IAM 授权](https://support.huaweicloud.com/api-agentarts/Permission6.html)。
 
 历史读取要求来源在当前工作目录内、属于同一 Actor 和 Assistant，且当前凭据可读其 DSH 会话与消息。Session 专用 API Key 即使能查到相关长期记忆，原始消息权限仍限于它绑定的会话。凭据、连接或身份在查询期间变化时，丢弃尚未返回的结果。返回内容来自已校验的原始事件；摘要仅用于定位。fork 只从子会话自身的事件开始返回。参见 [Session Key 权限](https://support.huaweicloud.com/api-agentarts/CreateCoreSpaceSession.html)。
 

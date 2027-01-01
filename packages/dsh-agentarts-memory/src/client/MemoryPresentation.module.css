@@ -31,6 +31,7 @@
 }
 
 .summary:focus-visible,
+.actionTrigger:focus-visible,
 .toggle:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-link));
   outline-offset: 2px;
@@ -50,11 +51,94 @@
   line-height: 1;
 }
 
+.icon svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
 .title {
   min-width: 0;
   white-space: nowrap;
   text-overflow: ellipsis;
   overflow: hidden;
+}
+
+/* The compact assistant-action trigger: same hairline-quiet ink and geometry
+ * as the neighboring icon actions, with a text label that truncates rather
+ * than pushing branch/usage/time out of the row on narrow viewports. */
+.actionTrigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: calc(28px + var(--dsh-content-font-delta, 0px));
+  max-width: min(240px, 42vw);
+  min-width: 0;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
+  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.actionIcon {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+}
+
+.actionIcon svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+.actionTrigger .chevron {
+  flex: 0 0 5px;
+}
+
+.actionTrigger[aria-expanded='true'] .chevron {
+  transform: translateY(1px) rotate(225deg);
+}
+
+@media (hover: hover) {
+  .actionTrigger:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-secondary);
+  }
+}
+
+/* Portaled list surface anchored to the trigger by the placement effect.
+ * It sits above the transcript but below tooltips/modals. */
+.panel {
+  position: fixed;
+  z-index: 100;
+  box-sizing: border-box;
+  max-width: calc(100vw - 16px);
+  padding: 8px 10px;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-panel);
+  color: var(--dsw-alias-label-primary);
+  text-align: start;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.panel .list {
+  margin: 0;
+  max-width: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .panel {
+    animation: card-arrive 120ms ease-out both;
+  }
 }
 
 .chevron {
@@ -104,8 +188,22 @@
   margin: 0;
   font-size: 13px;
   line-height: 26px;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.snippet :global([data-markdown-variant='compact']) {
+  margin: 0;
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.snippet :global([data-markdown-variant='compact'] > :first-child) {
+  margin-top: 0;
+}
+
+.snippet :global([data-markdown-variant='compact'] > :last-child) {
+  margin-bottom: 0;
 }
 
 .item[data-expanded='false'] .snippet {
@@ -114,31 +212,67 @@
   text-overflow: ellipsis;
 }
 
+.item[data-expanded='false'] .snippet :global([data-markdown-variant='compact']) {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Collapsed rows stay a true single line regardless of Markdown blocks. */
+.item[data-expanded='false']
+  .snippet
+  :global([data-markdown-variant='compact'] :is(p, ul, ol, li, h1, h2, h3, h4, h5, h6, blockquote)) {
+  display: inline;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.item[data-expanded='false']
+  .snippet
+  :global([data-markdown-variant='compact'] li + li::before) {
+  content: ' · ';
+}
+
 .item[data-expanded='true'] .snippet {
   line-height: 1.65;
   padding-block: 2px;
 }
 
 .toggle {
-  flex: 0 0 24px;
+  flex: 0 0 28px;
   display: grid;
+  inline-size: 28px;
   min-height: 26px;
   place-items: center;
+  margin-inline-start: 2px;
   padding: 0;
   border: 0;
-  border-radius: 4px;
+  border-radius: 999px;
   background: transparent;
-  color: var(--dsw-alias-label-secondary);
+  color: var(--dsw-alias-label-tertiary);
   cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
 }
 
 .toggle .chevron {
   width: 6px;
   height: 6px;
+  border-inline-end-width: 1.5px;
+  border-block-end-width: 1.5px;
 }
 
 @media (hover: hover) {
+  .entry:hover .toggle {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-secondary);
+  }
+
   .toggle:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
     color: var(--dsw-alias-label-primary);
   }
 }
@@ -231,18 +365,18 @@
 
 /* The peek preview, two boxes. The outer (.card) is the invisible bridge:
  * transparent, positioned by the placement callback against the row's
- * disclosure button, padding its gap side (top when below, bottom when
- * above) by the ~6px gap — so the pointer crossing from the button to the
- * visible card never leaves the hovered row's hover chain. It may overlap
- * adjacent rows — that is the point: close and light, contextual to the
- * button that asked for it. The middle (.cardBody) is the visible card:
- * a quiet DSH surface at layer-1 with panel elevation, HoverCard's own
- * radius token and the list's typography, no border, no fill on the row
- * itself. The clamp lives on the inner text span, the padding on the
- * parent: a single box with both would paint line 5's glyphs past the
- * rounded edge. The excerpt stays short (~5 lines) — the full text is one
- * explicit click away in the row's inline expansion. No reflow ever
- * happens — the whole nest is absolutely positioned inside the row. */
+ * start edge, padding its gap side (top when below, bottom when above) by
+ * the 8px gap — so the pointer crossing from the row to the visible card
+ * never leaves the hovered row's hover chain. It may overlap adjacent rows
+ * — that is the point: close and light, contextual to the row that asked
+ * for it. The middle (.cardBody) is the visible card: a quiet DSH surface
+ * at layer-1 with panel elevation, a hairline border, HoverCard's own
+ * radius token and the list's typography, no fill on the row itself. The
+ * clamp lives on the inner text span, the padding on the parent: a single
+ * box with both would paint clipped glyphs past the rounded edge. The
+ * excerpt stays short (~6 lines) — the full text is one explicit click
+ * away in the row's inline expansion. No reflow ever happens — the whole
+ * nest is absolutely positioned inside the row. */
 .card {
   position: absolute;
   z-index: 1;
@@ -253,32 +387,45 @@
 }
 
 .card[data-side='above'] {
-  padding-bottom: 6px;
+  padding-bottom: 8px;
 }
 
 .card[data-side='below'] {
-  padding-top: 6px;
+  padding-top: 8px;
 }
 
 .cardBody {
   box-sizing: border-box;
   max-width: 100%;
-  padding: 7px 10px;
+  padding: 9px 12px;
+  border: 0.5px solid var(--dsw-alias-border-l4);
   border-radius: var(--dsw-radius-lg);
   background: var(--dsw-alias-bg-layer-1);
   box-shadow: var(--dsw-elevation-panel);
   color: var(--dsw-alias-label-primary);
   font-size: 12.5px;
-  line-height: 1.6;
+  line-height: 1.65;
 }
 
 .cardText {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 5;
-  white-space: pre-wrap;
+  max-height: 132px;
   overflow-wrap: anywhere;
   overflow: hidden;
+}
+
+.cardText :global([data-markdown-variant='compact']) {
+  margin: 0;
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.cardText :global([data-markdown-variant='compact'] > :first-child) {
+  margin-top: 0;
+}
+
+.cardText :global([data-markdown-variant='compact'] > :last-child) {
+  margin-bottom: 0;
 }
 
 /* The temporary hover preview: it appears with a brief fade only when the

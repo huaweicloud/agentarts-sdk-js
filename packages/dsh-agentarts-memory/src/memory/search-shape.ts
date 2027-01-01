@@ -17,6 +17,8 @@ import { DEFAULT_RERANK } from './memory-config.js';
 export interface MemoryHit {
   /** Cloud memory record id, empty when absent. */
   id: string;
+  /** Source session ID supplied by the memory record. */
+  sessionId?: string;
   /** Canonical UTC record time, when supplied by the service. */
   version?: string;
   /**
@@ -37,6 +39,13 @@ export interface MemoryHit {
   score: number;
   /** Builtin strategy name, empty when absent. */
   strategyType: string;
+}
+
+/** AgentArts resource IDs, excluding dot-only segments that URL parsing would normalize. */
+export function validSessionId(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(value)) return undefined;
+  if (value === '.' || value === '..') return undefined;
+  return value;
 }
 
 /** Options accepted by {@link buildSearchBody}. */
@@ -146,8 +155,10 @@ export function normalizeHit(raw: unknown): MemoryHit {
   const createdAt = recordEpochMs(created);
   const strategy =
     typeof record.strategy_type === 'string' ? record.strategy_type : record.strategyType;
+  const sessionId = validSessionId(record.session_id);
   return {
     id: typeof record.id === 'string' ? record.id.trim() : '',
+    ...(sessionId !== undefined && { sessionId }),
     ...(version && { version }),
     ...(updatedAt !== undefined && { updatedAt }),
     ...(createdAt !== undefined && { createdAt }),

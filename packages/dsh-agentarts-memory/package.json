@@ -41,7 +41,8 @@
   ],
   "dependencies": {
     "@huaweicloud/agentarts-sdk": "workspace:^",
-    "@huaweicloud/huaweicloud-sdk-core": "3.1.222"
+    "@huaweicloud/huaweicloud-sdk-core": "3.1.222",
+    "fast-xml-parser": "5.11.1"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.1.0",
@@ -89,8 +90,5 @@
         "@deepseek-ai/dsh-client-ui-primitives"
       ]
     }
-  },
-  "devDependencies": {
-    "fast-xml-parser": "5.11.1"
   }
 }

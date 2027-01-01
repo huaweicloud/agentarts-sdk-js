@@ -37,6 +37,7 @@ const BASE = '/v1/core/spaces/space-1';
 const KEY = 'stub-key';
 const CWD = '/fixture/workspace';
 const CALLER = 'caller-session';
+const ACTOR = 'configured-actor';
 
 const ENV_KEYS = [
   'AGENTARTS_MEMORY_SPACE_ID',
@@ -67,8 +68,9 @@ type SessionFixture = {
 };
 
 interface PlaneOptions {
-  /** The records envelope of POST /memories/search. */
+  /** Hits returned by POST /memories/search. */
   searchRecords?: unknown[];
+  searchEnvelope?: 'records' | 'results';
   /** Per-request status override; a Map key of '*' applies to every route. */
   status?: Record<string, number>;
   space?: string;
@@ -78,10 +80,16 @@ interface PlaneOptions {
 /**
  * A stateful AgentArts data-plane fake. Sessions created through the
  * persistence service carry `space_id` on the head; message rows echo the
- * `session_id` the plugin's history guard validates. Search responses are a
- * `records: [{record, score}]` envelope with caller-controlled records.
+ * `session_id` the plugin's history guard validates. Search responses carry
+ * caller-controlled hits in the selected envelope.
  */
-function dataPlane({ searchRecords = [], status, space = 'space-1', beforeRequest }: PlaneOptions = {}) {
+function dataPlane({
+  searchRecords = [],
+  searchEnvelope = 'records',
+  status,
+  space = 'space-1',
+  beforeRequest,
+}: PlaneOptions = {}) {
   const sessions = new Map<string, SessionFixture>();
   const searches: Array<Record<string, unknown>> = [];
   const requests: Array<{ method: string | undefined; url: string | undefined; body: any }> = [];
@@ -114,7 +122,7 @@ function dataPlane({ searchRecords = [], status, space = 'space-1', beforeReques
       }
       if (request.method === 'POST' && url.pathname === `${BASE}/memories/search`) {
         searches.push(body);
-        return send(200, { records: searchRecords });
+        return send(200, { [searchEnvelope]: searchRecords });
       }
       const session = url.pathname.match(/^\/v1\/core\/spaces\/space-1\/sessions\/([^/]+)$/);
       if (request.method === 'GET' && session) {
@@ -208,9 +216,9 @@ const summaryRecord = (
   id: 'summary-' + sessionId,
   strategy_type: 'summary',
   space_id: 'space-1',
+  actor_id: ACTOR,
   content: 'summary of ' + sessionId,
   session_id: sessionId,
-  scope: { session_id: sessionId },
   ...extra,
 });
 
@@ -229,7 +237,6 @@ interface Mount {
 async function mount(
   t: { onTestFinished(fn: () => unknown): void },
   plane: ReturnType<typeof dataPlane>,
-  extraConfig: Record<string, unknown> = {},
 ): Promise<Mount> {
   const ctx = new Context();
   t.onTestFinished(() => ctx.fiber.dispose());
@@ -248,8 +255,8 @@ async function mount(
     spaceId: 'space-1',
     apiKey: KEY,
     endpoint: plane.url,
+    actorId: ACTOR,
     memory: { enabled: true, tools: { enabled: true }, recall: { mode: 'off' } },
-    ...extraConfig,
   } as DshConfig);
   const persistence = ctx.get('sessionPersistence') as DshSessionPersistence;
   const writeSession = async (id: string, texts: string[], extra = {}) => {
@@ -274,9 +281,10 @@ async function mount(
   };
 }
 
-test('a same-workspace summary query returns the stored events of the matching session', async (t) => {
+test('an actor-filtered cloud summary without isolation metadata resolves to stored events', async (t) => {
   const plane = dataPlane({
-    searchRecords: [hit(summaryRecord('query-target'))],
+    searchEnvelope: 'results',
+    searchRecords: [hit(summaryRecord('query-target', { assistant_id: 'older-assistant' }))],
   });
   const run = await mount(t, plane);
   // The caller session exists (written at mount); its two turns are the
@@ -303,11 +311,12 @@ test('a same-workspace summary query returns the stored events of the matching s
 
   // One summary search, fixed shape; message pages for the window; and never
   // a GET /sessions directory listing.
+  assert.equal(plane.searches.length, 1);
   const search = plane.searches[0]!;
   assert.equal(search.strategy_type, 'summary');
   assert.equal(search.top_k, 12);
   assert.equal(search.only_actived, true);
-  assert.ok(!('actor_id' in search), 'no actor filter is used as authorization');
+  assert.equal(search.actor_id, ACTOR);
   assert.ok(!('assistant_id' in search));
   assert.ok(
     plane.requests.every(
@@ -532,11 +541,7 @@ test('an identity mismatch refuses the read even in the same directory', async (
   const plane = dataPlane({
     searchRecords: [hit(summaryRecord('foreign-owner'))],
   });
-  const run = await mount(
-    t,
-    plane,
-    { actorId: 'local-actor', assistantId: 'dsh' },
-  );
+  const run = await mount(t, plane);
   // The session is created under this mount's identity; flip the stored
   // owner afterwards to simulate a foreign-owned session.
   await run.writeSession('foreign-owner', ['foreign history']);
@@ -564,43 +569,35 @@ test('a caller whose stored session cannot be verified reads nothing at all', as
   assert.equal(plane.searches.length, 0, 'no search before the caller is verified');
 });
 
-test('records without a provable single-session source are rejected', async (t) => {
+test('summary leads require a matching actor and a valid record.session_id', async (t) => {
   const plane = dataPlane({
     searchRecords: [
-      // No scope, no legacy marker: conservatively rejected.
-      hit(summaryRecord('no-marker', { scope: undefined, isolation_level: undefined })),
-      // Legacy marker present: accepted.
-      hit(summaryRecord('legacy-ok', { scope: undefined, isolation_level: 'session' })),
-      // Flat alias shape (no nested record): a claimed hit, unusable.
-      { id: 'top-level-alias', session_id: 'alias-session', strategy_type: 'summary', score: 0.9 },
-      // record.id as the source instead of record.session_id: refused.
-      hit({ id: 'record-id-only', strategy_type: 'summary', scope: { session_id: 'x' } }),
-      // Non-summary strategy: not a session lead.
-      hit({ ...summaryRecord('semantic-one'), strategy_type: 'semantic' }),
-      // Scope dimensions that do not match the record's session_id.
-      hit(summaryRecord('scope-mismatch', { scope: { session_id: 'different' } })),
-      // Extra isolation dimension the record does not prove.
-      hit(summaryRecord('extra-dimension', { scope: { session_id: 'extra-dimension', project_id: 'p1' } })),
-      hit(summaryRecord('missing-space', { space_id: undefined })),
-      hit(summaryRecord('wrong-space', { space_id: 'space-2' })),
-      hit(summaryRecord('invalid-owner', { actor_id: ['other'] })),
-      // An actual session that exists but cannot be read from this cwd.
+      hit({ actor_id: ACTOR, session_id: 'actor-match' }),
+      { actor_id: ACTOR, session_id: 'flat-alias', score: 0.9 },
+      hit({ actor_id: ACTOR, id: 'record-id-only' }),
+      hit(summaryRecord('..')),
+      hit(summaryRecord('missing-actor', { actor_id: undefined })),
+      hit(summaryRecord('empty-actor', { actor_id: '' })),
+      hit(summaryRecord('wrong-actor', { actor_id: 'another-actor' })),
+      hit(summaryRecord('invalid-actor', { actor_id: [ACTOR] })),
       hit(summaryRecord('unreadable-target')),
     ],
   });
   const run = await mount(t, plane);
-  await run.writeSession('legacy-ok', ['legacy body']);
+  await run.writeSession('actor-match', ['matching body']);
+  await run.writeSession('wrong-actor', ['hidden by summary actor']);
   await run.writeSession('unreadable-target', ['hidden body']);
   plane.sessions.get('unreadable-target')!.head.meta.harness.header.cwd = '/elsewhere';
+  const before = plane.requests.length;
   const result = (await run.history.execute({ query: 'q' }, execOf(CALLER))) as any;
   assert.deepEqual(
     result.sessions.map((session: any) => session.session_id),
-    ['legacy-ok'],
+    ['actor-match'],
   );
-  // Rejected summary leads and an unreadable target share one aggregated count.
-  assert.equal(result.unreadable, 9);
+  assert.ok(plane.requests.slice(before).every((request) => !request.url?.includes('/wrong-actor')));
+  assert.equal(result.unreadable, 8);
   const rendered = run.history.output!.render!({}, result)[0]!.text;
-  assert.match(rendered, /Unverified or unreadable sources: 9\./);
+  assert.match(rendered, /Unverified or unreadable sources: 8\./);
   assert.doesNotMatch(rendered, /could not be read|matching session\(s\)|another session/i);
 });
 
@@ -626,7 +623,7 @@ test('the first candidate is discarded when its permission changes during a late
 test('the search scanner ignores records beyond its requested hit cap', async (t) => {
   const plane = dataPlane({
     searchRecords: [
-      ...Array.from({ length: 12 }, () => hit(summaryRecord('invalid', { scope: {} }))),
+      ...Array.from({ length: 12 }, () => hit(summaryRecord('invalid', { actor_id: undefined }))),
       hit(summaryRecord('overflow')),
     ],
   });

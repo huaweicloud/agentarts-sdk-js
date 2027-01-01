@@ -6,15 +6,16 @@
  * plugin instance's live memory only: nothing is persisted, nothing is
  * replayed, and no query is ever invented — live frames exist exactly while
  * a real, admitted, cache-miss search is in flight for that session and
- * turn, and a just-finished run leaves behind nothing but a generic
- * completed receipt (no query).
+ * turn, and a just-finished run leaves behind only a short-lived receipt of
+ * the bounded queries that actually ran, for display by a late watcher.
  *
  * Shape: one owner-only exact GET route (`Connection.fetch.register`, the
  * same mechanism as the connection check) answering
  * `?sessionId=<id>&turn=<positive int>` with an NDJSON stream. Each line is
- * one JSON array of plain strings — the queries active at that moment. An
- * empty array is either a genuine condition-only recall (the preference lane
- * searches without a query) or a completed-receipt answer; a stream that
+ * one JSON array of plain strings — the queries active at that moment (or,
+ * from a just-finished receipt, the bounded queries that ran). An empty array
+ * is either a genuine condition-only recall (the preference lane searches
+ * without a query) or a receipt for a run that only searched conditions; a stream that
  * ends without any frame means the turn did no searchable work (admission,
  * identity, cache hits, skipped searches). The stream closes when the turn's
  * recall finishes, the watcher goes idle, the request aborts, the response
@@ -22,16 +23,17 @@
  *
  * Fast-recall receipts: a local search can settle in tens of milliseconds,
  * before the browser's watch even connects. A run that actually called
- * {@link RecallRun.started} and then finished leaves a generic receipt —
- * keyed only by `(sessionId, turn)` with a 500ms expiry, in a 64-key FIFO,
- * holding nothing else. A watcher joining inside that window — including
- * concurrent owner tabs and remount retries — receives one truthful `[]`
- * frame and EOF, same wire format; serving does not consume the receipt.
- * Runs that never started (cache hits, skips, admission, unkeyed turns)
- * leave nothing. A superseding begin on the same key invalidates the
- * receipt; disposal forgets every receipt. Live watchers need no extra
- * receipt: the pull-driven stream preloads one frame, so a fast run's
- * frame is buffered before the closing END arrives.
+ * {@link RecallRun.started} and then finished leaves a bounded, transient
+ * receipt — keyed by `(sessionId, turn)` with a 2s expiry, in a 64-key FIFO,
+ * holding only the bounded queries that actually ran in that turn. A watcher
+ * joining inside that window — including concurrent owner tabs and remount
+ * retries — receives those queries as one frame and EOF, same wire format;
+ * serving does not consume the receipt. The receipt is display-only: it
+ * replays nothing into recall, is never persisted, and is cleared when a
+ * turn is superseded, the plugin disposes, or the TTL elapses. Runs that
+ * never started (cache hits, skips, admission, unkeyed turns) leave nothing.
+ * Live watchers need no extra receipt: the pull-driven stream preloads one
+ * frame, so a fast run's frame is buffered before the closing END arrives.
  *
  * Safety properties:
  * - Owner-only by route: DSH exact routes are reachable by owner Peers only
@@ -74,11 +76,14 @@ const MAX_SESSION_ID_CHARS = 256;
 const TURN_PATTERN = /^[1-9][0-9]*$/;
 
 /**
- * How long a finished run's generic receipt answers late watchers. Short on
- * purpose: it only needs to cover the connect-lag of a browser whose recall
- * already raced past it, never to replay history.
+ * How long a finished run's receipt answers late watchers. It only needs to
+ * cover the connect-lag of a browser whose recall already raced past it,
+ * never to replay history.
  */
-const RECEIPT_TTL_MS = 500;
+const RECEIPT_TTL_MS = 2_000;
+
+/** Per-receipt query bound; matches the client's rotating display window. */
+const MAX_RECEIPT_QUERIES = 8;
 
 /** Hard ceiling on remembered receipts, across every session and turn. */
 const MAX_RECEIPTS = 64;
@@ -138,7 +143,7 @@ const END: WatchEvent = { kind: 'end' };
  * older one (frames are snapshots of the same active set, so nothing of
  * substance is lost while a slow consumer drains). The end discards any
  * still-pending frame: on finish, abort, cancel, idle and disposal alike,
- * nothing is delivered past the end — the generic completed-receipt (not
+ * nothing is delivered past the end — the short-lived receipt (not
  * the mailbox) is what answers a late joiner after a fast run.
  */
 class WatchMailbox {
@@ -182,7 +187,7 @@ interface TurnRecord {
   active: readonly string[];
   /**
    * Whether the owning run actually called `started` — the gate for leaving
-   * a generic completed-receipt behind. Cache hits, skips and admission
+   * a short-lived receipt behind. Cache hits, skips and admission
    * rejections never reach `started`, so they leave nothing behind.
    */
   searchStarted: boolean;
@@ -191,8 +196,17 @@ interface TurnRecord {
   readonly watchers: Set<WatchMailbox>;
 }
 
+/** Transient display data of one just-finished run. Never persisted. */
+interface RecallReceipt {
+  readonly at: number;
+  readonly queries: readonly string[];
+}
+
 /** The run handle handed out by {@link RecallProgress.begin}. */
 class RunHandle implements RecallRun {
+  /** Distinct queries that actually started during this run, in order. */
+  private readonly observed: string[] = [];
+
   constructor(
     private readonly service: RecallProgressService,
     private readonly records: Map<string, TurnRecord>,
@@ -227,6 +241,10 @@ class RunHandle implements RecallRun {
     if (!this.owns()) return;
     this.record.searchStarted = true;
     const bounded = boundRecallProgressQuery(query);
+    if (bounded !== undefined && !this.observed.includes(bounded)) {
+      this.observed.push(bounded);
+      if (this.observed.length > MAX_RECEIPT_QUERIES) this.observed.shift();
+    }
     if (bounded !== undefined && !this.record.active.includes(bounded)) {
       this.transition([...this.record.active, bounded].slice(-MAX_FRAME_QUERIES));
       return;
@@ -249,7 +267,7 @@ class RunHandle implements RecallRun {
     this.record.run = undefined;
     this.record.active = [];
     if (this.record.searchStarted) {
-      this.service.rememberReceipt(this.record.key);
+      this.service.rememberReceipt(this.record.key, this.observed);
     }
     for (const watcher of this.record.watchers) watcher.push(END);
     this.record.watchers.clear();
@@ -270,12 +288,12 @@ function retire(records: Map<string, TurnRecord>, record: TurnRecord): void {
 class RecallProgressService implements RecallProgress {
   private readonly records = new Map<string, TurnRecord>();
   /**
-   * Generic completed-receipts of just-finished runs, keyed by the same
+   * Display-only receipts of just-finished runs, keyed by the same
    * `(sessionId, turn)` string. FIFO order is the map's insertion order; a
    * re-remembered key is deleted and re-inserted to refresh both its expiry
-   * and its queue position. Holds no query, no result, nothing but the key.
+   * and its queue position. Each holds only the bounded queries that ran.
    */
-  private readonly receipts = new Map<string, number>();
+  private readonly receipts = new Map<string, RecallReceipt>();
   /** Cleanup closures of every open watch; also the concurrency bound. */
   private readonly openWatches = new Set<() => void>();
   private alive = true;
@@ -333,14 +351,14 @@ class RecallProgressService implements RecallProgress {
     const key = JSON.stringify([sessionId, turn]);
     const receipt = this.receiptFor(key);
     if (receipt !== undefined) {
-      // Truthful recently-completed generic recall receipt: one `[]` frame
-      // and EOF, in the exact live wire format. Checked before the busy
+      // Truthful recently-completed recall receipt: the bounded queries that
+      // actually ran, one frame and EOF in the exact live wire format. Checked before the busy
       // gate — an already-complete answer takes no watch seat, so it never
       // counts against the concurrency bound even at full capacity — and
       // not consumed by serving: concurrent owner tabs and a remount/retry
       // inside the TTL window all get the same answer (the TTL and the
       // FIFO bound, not the reads, retire it).
-      return new Response('[]\n', {
+      return new Response(`${JSON.stringify(receipt.queries)}\n`, {
         status: 200,
         headers: {
           'content-type': 'application/x-ndjson; charset=utf-8',
@@ -376,10 +394,10 @@ class RecallProgressService implements RecallProgress {
    * background between requests. Not on the {@link RecallProgress} contract:
    * reachable only by this module's runs.
    */
-  rememberReceipt(key: string): void {
+  rememberReceipt(key: string, queries: readonly string[]): void {
     if (!this.alive) return;
     this.receipts.delete(key);
-    this.receipts.set(key, Date.now());
+    this.receipts.set(key, { at: Date.now(), queries: [...queries] });
     while (this.receipts.size > MAX_RECEIPTS) {
       const oldest = this.receipts.keys().next();
       if (oldest.done === true) break;
@@ -388,14 +406,14 @@ class RecallProgressService implements RecallProgress {
   }
 
   /** The unexpired receipt of a key, if any; expired entries are dropped. */
-  private receiptFor(key: string): number | undefined {
-    const at = this.receipts.get(key);
-    if (at === undefined) return undefined;
-    if (Date.now() - at > RECEIPT_TTL_MS) {
+  private receiptFor(key: string): RecallReceipt | undefined {
+    const receipt = this.receipts.get(key);
+    if (receipt === undefined) return undefined;
+    if (Date.now() - receipt.at > RECEIPT_TTL_MS) {
       this.receipts.delete(key);
       return undefined;
     }
-    return at;
+    return receipt;
   }
 
   /** Get or create the record of one key; parked watchers survive this. */
