@@ -196,6 +196,45 @@ test('Python service methods return unmodified JSON, keeping wire fields and lis
   await service.close();
 });
 
+test('search keeps hits when the JSON media type has mixed case and parameters', async () => {
+  const data = { total: 1, search_result_list: [{ chunk_id: 'c1', score: 0.8 }] };
+  vi.stubGlobal('fetch', async () =>
+    Response.json(data, { headers: { 'Content-Type': 'Application/JSON; charset=utf-8' } }),
+  );
+  const client = new sdk.KnowledgeBaseClient({ endpoint });
+  try {
+    const result = await client.search('kb1', 'q');
+    expect(result.total).toBe(1);
+    expect(result.searchResultList[0]).toMatchObject({ chunkId: 'c1', score: 0.8 });
+  } finally {
+    await client.close();
+  }
+});
+
+test.each([
+  ['text/html', '<html>not a search result</html>'],
+  ['application/jsonp', '{}'],
+  ['application/json', 'null'],
+  ['application/json', '[]'],
+  ['application/json', 'false'],
+])('search rejects a successful %s response without a JSON object: %s', async (type, body) => {
+  vi.stubGlobal(
+    'fetch',
+    async () => new Response(body, { status: 201, headers: { 'Content-Type': type } }),
+  );
+  const client = new sdk.KnowledgeBaseClient({ endpoint });
+  try {
+    await expect(client.search('kb1', 'q')).rejects.toMatchObject({
+      name: 'KnowledgeBaseAPIException',
+      statusCode: 201,
+      errorCode: 'PARSE_ERROR',
+      retryable: false,
+    });
+  } finally {
+    await client.close();
+  }
+});
+
 test('AsyncKnowledgeBaseHttpService exposes the same wire methods and aclose', async () => {
   const service = new services.AsyncKnowledgeBaseHttpService({ endpoint, regionName: 'region-1' });
   expect(service.region).toBe('region-1');

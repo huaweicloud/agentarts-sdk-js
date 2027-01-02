@@ -56,11 +56,20 @@ async function readResponse(response: Response): Promise<Record<string, unknown>
   if (status === 204) return {};
   const text = await response.text();
   if (status === 200 || status === 201) {
-    if (!response.headers.get('content-type')?.startsWith('application/json')) {
-      return { response: text };
+    const mediaType = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase();
+    if (mediaType !== 'application/json') {
+      throw new KnowledgeBaseAPIException(
+        status,
+        'PARSE_ERROR',
+        'Expected an application/json response',
+      );
     }
     try {
-      return JSON.parse(text);
+      const data = JSON.parse(text);
+      if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+        throw new TypeError('Expected a JSON object');
+      }
+      return data;
     } catch (cause) {
       const error = new KnowledgeBaseAPIException(
         status,
