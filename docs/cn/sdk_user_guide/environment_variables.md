@@ -126,6 +126,15 @@ SDK 支持自定义服务端点，适用于私有化部署或测试环境。
 export AGENTARTS_CONTROL_ENDPOINT="https://agentarts.cn-north-4.myhuaweicloud.com"
 ```
 
+管理面调用（`ControlPlaneClient`）使用该端点；未设置时按区域拼接默认值：
+
+```ts
+import { ControlPlaneClient } from '@huaweicloud/agentarts-sdk';
+
+// endpoint 未传时读取 AGENTARTS_CONTROL_ENDPOINT，否则按 region 拼接默认端点
+const cp = new ControlPlaneClient({ region: 'cn-north-4' });
+```
+
 ### 数据面端点
 
 数据面端点用于实际的数据操作（如执行代码、存储记忆）：
@@ -235,7 +244,7 @@ export AGENTARTS_LOG_LEVEL="WARNING"
 **代码配置方式：**
 
 ```ts
-import { getLogger } from 'agentarts-sdk/sdk/utils/logging';
+import { getLogger } from '@huaweicloud/agentarts-sdk/sdk/utils/logging';
 
 // 日志级别由环境变量 AGENTARTS_LOG_LEVEL 控制（默认 INFO）
 const logger = getLogger('my-agent');
@@ -378,7 +387,7 @@ AGENTARTS_CODEINTERPRETER_DATA_ENDPOINT=https://code-interpreter-test.example.co
 ### Q1: 如何验证环境变量是否正确配置？
 
 ```ts
-import { getAk, getSk, getRegion } from 'agentarts-sdk/sdk/utils/constant';
+import { getAk, getSk, getRegion } from '@huaweicloud/agentarts-sdk/sdk/utils/constant';
 
 console.log(`AK: ${getAk()}`);
 console.log(`SK: ${getSk()}`);
@@ -397,10 +406,10 @@ console.log(`Region: ${getRegion()}`);
 大多数 SDK 类支持通过参数直接指定配置：
 
 ```ts
-import { MemoryClient } from 'agentarts-sdk/sdk/memory';
+import { MemoryClient } from '@huaweicloud/agentarts-sdk/sdk/memory';
 
 // 通过参数指定端点，优先级高于环境变量
-const client = new MemoryClient({
+const memoryClient = new MemoryClient({
   regionName: 'cn-north-4',
   endpoint: 'https://custom-endpoint.com',
 });

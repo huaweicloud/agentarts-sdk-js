@@ -25,6 +25,8 @@ import {
 import type { StsCredentials } from './identity/index.js';
 import { AsyncMemoryClient, MemoryClient } from './memory/index.js';
 import { AgentArtsRuntimeApp, AgentArtsRuntimeContext, PingStatus, RequestContext } from './runtime/index.js';
+import { ControlPlaneClient } from './service/index.js';
+import type { ControlPlaneClientOptions } from './service/index.js';
 import {
   Browser,
   BrowserSession,
@@ -46,6 +48,7 @@ export {
   BrowserSession,
   CodeInterpreter,
   CodeSession,
+  ControlPlaneClient,
   GatewayClient,
   IdentityClient,
   MemoryClient,
@@ -64,7 +67,7 @@ export {
   withCodeSession,
 };
 
-export type { CodeLanguage, StsCredentials };
+export type { CodeLanguage, ControlPlaneClientOptions, StsCredentials };
 export { ConcurrencyLimitError } from './runtime/index.js';
 export type { SlotLease } from './runtime/index.js';
 

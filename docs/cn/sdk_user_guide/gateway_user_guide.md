@@ -7,7 +7,7 @@ Gateway SDK 提供网关管理功能，支持创建、配置和管理 MCP（Mode
 ## 环境要求
 
 - Node.js 20 及以上
-- 已安装 AgentArts SDK：`pnpm add agentarts-sdk`（或 `npm install agentarts-sdk`）
+- 已安装 AgentArts SDK：`pnpm add @huaweicloud/agentarts-sdk`（或 `npm install @huaweicloud/agentarts-sdk`）
 
 ## 认证配置
 
@@ -33,14 +33,16 @@ export HUAWEICLOUD_SDK_SK="your-secret-key"
 
 ### 基本用法示例
 
+> 以下为兼容层 `GatewayClient` 示例；管理面接口的新调用方式见[管理面方法调用](#管理面方法调用)。
+
 ```ts
-import { GatewayClient } from 'agentarts-sdk';
+import { GatewayClient } from '@huaweicloud/agentarts-sdk';
 
 // 初始化客户端
-const client = new GatewayClient();
+const legacyGateway = new GatewayClient();
 
 // 创建网关
-const result = await client.createGateway({
+const result = await legacyGateway.createGateway({
   name: 'my-gateway',
   description: '我的网关',
   protocolType: 'mcp',
@@ -57,7 +59,7 @@ if (result.success) {
 
 // 创建目标
 if (gatewayId !== null) {
-  const targetResult = await client.createGatewayTarget(gatewayId, {
+  const targetResult = await legacyGateway.createGatewayTarget(gatewayId, {
     name: 'my-target',
     description: '我的目标',
     targetConfiguration: {
@@ -78,7 +80,7 @@ if (gatewayId !== null) {
 }
 
 // 列出网关
-const listResult = await client.listGateways({});
+const listResult = await legacyGateway.listGateways({});
 if (listResult.success) {
   console.log(`总网关数: ${listResult.data.total ?? 0}`);
   for (const gateway of listResult.data.gateways ?? []) {
@@ -87,9 +89,247 @@ if (listResult.success) {
 }
 ```
 
+## 管理面方法调用
+
+> **须知**
+>
+> 为与华为云SDK保持同步更新，管理面方法的调用方式发生变更，需使用请求类构造参数，调用后返回响应数据。原有调用方式暂时保留，后续不再更新，计划下线，建议您尽快完成切换。
+
+网关与网关目标的管理面方法通过`ControlPlaneClient`调用。配置项与异常说明请参见[管理面 API 调用方式说明](management_plane_migration.md)。
+
+**表1** 存量管理面方法对照
+
+| 存量方法（暂时保留） | 新方法（`getClient()`） | 说明 |
+| --- | --- | --- |
+| `createGateway` | **createCoreGateway** | 创建网关 |
+| `listGateways` | **listCoreGateways** | 查询网关列表 |
+| `getGateway` | **showCoreGateway** | 获取网关详情 |
+| `updateGateway` | **updateCoreGateway** | 更新网关 |
+| `deleteGateway` | **deleteCoreGateway** | 删除网关 |
+| `createGatewayTarget` | **createCoreGatewayTarget** | 创建网关目标 |
+| `listGatewayTargets` | **listCoreGatewayTargets** | 查询网关目标列表 |
+| `getGatewayTarget` | **showCoreGatewayTarget** | 获取网关目标详情 |
+| `updateGatewayTarget` | **updateCoreGatewayTarget** | 更新网关目标 |
+| `deleteGatewayTarget` | **deleteCoreGatewayTarget** | 删除网关目标 |
+
+存量`createGateway`与`createGatewayTarget`会在 SDK 内补默认值并编排 IAM 委托；生成接口直接透传请求体。**等价于存量行为的写法**：
+
+```ts
+import { ControlPlaneClient } from '@huaweicloud/agentarts-sdk';
+import { IAMClient } from '@huaweicloud/agentarts-sdk/sdk/service';
+import {
+  CoreGatewayCredentialProviderConfiguration,
+  CoreGatewayLogDeliveryConfigurationRequestBody,
+  CoreGatewayMcpServerTargetConfiguration,
+  CoreGatewayOutboundNetworkConfiguration,
+  CoreGatewayTargetConfiguration,
+  CreateCoreGatewayRequest,
+  CreateCoreGatewayRequestBody,
+  CreateCoreGatewayTargetRequest,
+  CreateCoreGatewayTargetRequestBody,
+} from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+const cp = new ControlPlaneClient({ region: 'cn-southwest-2' });
+
+// 1. 复刻存量 createGateway 的 IAM 委托引导（已存在则忽略 409）
+const iam = new IAMClient();
+try {
+  await iam.createAgencyWithPolicy(
+    'AgentArtsCoreGateway',
+    JSON.stringify({
+      Version: '5.0',
+      Statement: [{
+        Action: ['sts:agencies:assume'],
+        Effect: 'Allow',
+        Principal: { Service: ['service.WorkloadSandboxMetadata'] },
+      }],
+    }),
+    'AgentArtsCoreGatewayIdentityAgencyPolicy',
+  );
+} catch (error) {
+  if (!String(error).includes('409')) throw error;
+}
+
+// 2. 复刻存量 createGateway 的默认值（name 存量为 gateway-<8位随机串>）
+const resp = await cp.getClient().createCoreGateway(
+  new CreateCoreGatewayRequest().withBody(
+    new CreateCoreGatewayRequestBody()
+      .withName('gateway-xxxxxxxx')
+      .withProtocolType('mcp')
+      .withAuthorizerType('iam')
+      .withAgencyName('AgentArtsCoreGateway')
+      .withLogDeliveryConfiguration(
+        new CoreGatewayLogDeliveryConfigurationRequestBody().withEnabled(false))
+      .withOutboundNetworkConfiguration(
+        new CoreGatewayOutboundNetworkConfiguration().withNetworkMode('public')),
+  ),
+);
+
+// 3. 复刻存量 createGatewayTarget 的默认值（name 存量为 target-<8位随机串>）
+await cp.getClient().createCoreGatewayTarget(
+  new CreateCoreGatewayTargetRequest()
+    .withGatewayId((resp as any).gateway_id)
+    .withBody(new CreateCoreGatewayTargetRequestBody()
+      .withName('target-xxxxxxxx')
+      .withTargetConfiguration(new CoreGatewayTargetConfiguration()
+        .withMcpServer(new CoreGatewayMcpServerTargetConfiguration()
+          .withEndpoint('https://example.com/mcp')
+          .withServerType('sse')))
+      .withCredentialProviderConfiguration(
+        new CoreGatewayCredentialProviderConfiguration().withCredentialProviderType('none'))),
+);
+```
+
+**表2** 管理面方法请求与响应类
+
+| 新方法 | 请求类 | 响应类 | 参数说明 |
+| --- | --- | --- | --- |
+| createCoreGateway | CreateCoreGatewayRequest | CreateCoreGatewayResponse | [创建网关](https://support.huaweicloud.com/api-agentarts/CreateCoreGateway.html) |
+| updateCoreGateway | UpdateCoreGatewayRequest | UpdateCoreGatewayResponse | [网关](https://support.huaweicloud.com/api-agentarts/agentarts_07_0028.html) |
+| deleteCoreGateway | DeleteCoreGatewayRequest | DeleteCoreGatewayResponse | 同上 |
+| showCoreGateway | ShowCoreGatewayRequest | ShowCoreGatewayResponse | 同上 |
+| listCoreGateways | ListCoreGatewaysRequest | ListCoreGatewaysResponse | 同上 |
+| createCoreGatewayTarget | CreateCoreGatewayTargetRequest | CreateCoreGatewayTargetResponse | [创建网关目标](https://support.huaweicloud.com/api-agentarts/CreateCoreGatewayTarget.html) |
+| updateCoreGatewayTarget | UpdateCoreGatewayTargetRequest | UpdateCoreGatewayTargetResponse | [网关](https://support.huaweicloud.com/api-agentarts/agentarts_07_0028.html) |
+| deleteCoreGatewayTarget | DeleteCoreGatewayTargetRequest | DeleteCoreGatewayTargetResponse | 同上 |
+| showCoreGatewayTarget | ShowCoreGatewayTargetRequest | ShowCoreGatewayTargetResponse | 同上 |
+| listCoreGatewayTargets | ListCoreGatewayTargetsRequest | ListCoreGatewayTargetsResponse | 同上 |
+
+字段说明、是否必选、取值范围请参见[API参考](https://support.huaweicloud.com/api-agentarts/agentarts_07_0028.html)中对应接口页。请求类通过`withXxx(...)`链式设置参数；返回对象为服务端 JSON 普通对象（snake_case），必要时按需类型断言。网关与目标 ID 均为字符串。
+
+> 存量 `updateGateway` 与 `updateGatewayTarget` 会校验至少提供一个可更新字段；新接口不做客户端校验，请自行保证请求体非空。
+
+**创建网关**
+
+```ts
+import { ControlPlaneClient } from '@huaweicloud/agentarts-sdk';
+import {
+  CreateCoreGatewayRequest,
+  CreateCoreGatewayRequestBody,
+} from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+const cp = new ControlPlaneClient({ region: 'cn-southwest-2' });
+const managementClient = cp.getClient();
+
+const resp = await managementClient.createCoreGateway(
+  new CreateCoreGatewayRequest().withBody(
+    new CreateCoreGatewayRequestBody()
+      .withName('my-gateway')
+      .withDescription('我的网关')
+      .withProtocolType('mcp')
+      .withAuthorizerType('iam'),
+  ),
+);
+const gatewayId = (resp as any).gateway_id as string;
+console.log(gatewayId);
+```
+
+如需指定 IAM 委托，追加`.withAgencyName('your_agency_name')`。
+
+**查询网关列表**
+
+```ts
+import { ListCoreGatewaysRequest } from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+const resp = await managementClient.listCoreGateways(new ListCoreGatewaysRequest().withLimit(10));
+console.log(resp.total);
+for (const gateway of resp.gateways ?? []) {
+  console.log((gateway as any).gateway_id, gateway.name);
+}
+```
+
+**获取详情、更新与删除**
+
+```ts
+import {
+  DeleteCoreGatewayRequest,
+  ShowCoreGatewayRequest,
+  UpdateCoreGatewayRequest,
+  UpdateCoreGatewayRequestBody,
+} from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+const detail = await managementClient.showCoreGateway(
+  new ShowCoreGatewayRequest().withGatewayId(gatewayId),
+);
+console.log((detail as any).status, (detail as any).authorizer_type);
+
+await managementClient.updateCoreGateway(
+  new UpdateCoreGatewayRequest()
+    .withGatewayId(gatewayId)
+    .withBody(new UpdateCoreGatewayRequestBody().withDescription('updated description')),
+);
+
+await managementClient.deleteCoreGateway(
+  new DeleteCoreGatewayRequest().withGatewayId(gatewayId),
+);
+```
+
+**创建网关目标**
+
+```ts
+import {
+  CoreGatewayMcpServerTargetConfiguration,
+  CoreGatewayTargetConfiguration,
+  CreateCoreGatewayTargetRequest,
+  CreateCoreGatewayTargetRequestBody,
+} from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+const resp = await managementClient.createCoreGatewayTarget(
+  new CreateCoreGatewayTargetRequest()
+    .withGatewayId(gatewayId)
+    .withBody(new CreateCoreGatewayTargetRequestBody()
+      .withName('my-target')
+      .withTargetConfiguration(new CoreGatewayTargetConfiguration()
+        .withMcpServer(new CoreGatewayMcpServerTargetConfiguration()
+          .withEndpoint('https://example.com/mcp')
+          .withServerType('sse')))),
+);
+const targetId = (resp as any).target?.target_id as string;
+```
+
+**查询、更新与删除网关目标**
+
+```ts
+import {
+  DeleteCoreGatewayTargetRequest,
+  ListCoreGatewayTargetsRequest,
+  ShowCoreGatewayTargetRequest,
+  UpdateCoreGatewayTargetRequest,
+  UpdateCoreGatewayTargetRequestBody,
+} from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+const targets = await managementClient.listCoreGatewayTargets(
+  new ListCoreGatewayTargetsRequest().withGatewayId(gatewayId).withLimit(10),
+);
+console.log(targets.total);
+for (const target of targets.targets ?? []) {
+  console.log((target as any).target_id, target.name);
+}
+
+await managementClient.showCoreGatewayTarget(
+  new ShowCoreGatewayTargetRequest().withGatewayId(gatewayId).withTargetId(targetId),
+);
+
+await managementClient.updateCoreGatewayTarget(
+  new UpdateCoreGatewayTargetRequest()
+    .withGatewayId(gatewayId)
+    .withTargetId(targetId)
+    .withBody(new UpdateCoreGatewayTargetRequestBody()
+      .withDescription('updated target description')),
+);
+
+await managementClient.deleteCoreGatewayTarget(
+  new DeleteCoreGatewayTargetRequest().withGatewayId(gatewayId).withTargetId(targetId),
+);
+```
+
+网关会话、工具调用等数据面方法的调用方式不变，无需修改。
+
 ## API 参考
 
 ### GatewayClient 类
+
+> `GatewayClient` 为存量管理面封装，后续不再更新，计划下线；新的调用方式见[管理面方法调用](#管理面方法调用)。
 
 #### 初始化
 
@@ -341,14 +581,14 @@ listGatewayTargets(gatewayId: string, options: ListGatewayTargetsOptions = {}): 
 ## 错误处理
 
 ```ts
-import { GatewayClient } from 'agentarts-sdk';
-import { getLogger } from 'agentarts-sdk/sdk/utils/logging';
+import { GatewayClient } from '@huaweicloud/agentarts-sdk';
+import { getLogger } from '@huaweicloud/agentarts-sdk/sdk/utils/logging';
 
 const logger = getLogger('gateway-example');
 
 try {
-  const client = new GatewayClient();
-  const result = await client.createGateway({ name: 'my-gateway' });
+  const legacyGateway = new GatewayClient();
+  const result = await legacyGateway.createGateway({ name: 'my-gateway' });
 
   if (!result.success) {
     logger.error(`创建网关失败: ${result.error}`);

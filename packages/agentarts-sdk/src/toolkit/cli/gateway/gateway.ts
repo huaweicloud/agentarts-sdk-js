@@ -2,13 +2,45 @@
  * AgentArts Gateway CLI Commands.
  *
  * Provides CLI commands for MCP (Model Context Protocol) gateway operations.
+ *
+ * Management-plane calls go through `ControlPlaneClient` (the generated
+ * `AgentArtsClient`) using the generated request classes. The high-level
+ * `GatewayClient` is deliberately NOT used or modified here, so the published
+ * SDK surface keeps its original behaviour.
+ *
+ * Request fidelity: the generated request bodies declare every field the legacy
+ * payload sent, so only those fields are populated (generated extras such as
+ * `agent_gateway_id` / `is_check_permission` stay unset and are therefore not
+ * serialized). Nested configuration objects are the user-supplied JSON objects;
+ * the generated client serializes the body with `JSON.stringify`, so unknown
+ * user keys are preserved. No supplement classes are needed for the gateway
+ * models.
  */
 
 import { createInterface } from 'node:readline/promises';
 import { Command, InvalidArgumentError } from 'commander';
 
-import { createGatewayOperations } from '../../operations/gateway/index.js';
+import {
+  CreateCoreGatewayRequest,
+  CreateCoreGatewayRequestBody,
+  CreateCoreGatewayTargetRequest,
+  CreateCoreGatewayTargetRequestBody,
+  DeleteCoreGatewayRequest,
+  DeleteCoreGatewayTargetRequest,
+  ListCoreGatewaysRequest,
+  ListCoreGatewayTargetsRequest,
+  ShowCoreGatewayRequest,
+  ShowCoreGatewayTargetRequest,
+  UpdateCoreGatewayRequest,
+  UpdateCoreGatewayRequestBody,
+  UpdateCoreGatewayTargetRequest,
+  UpdateCoreGatewayTargetRequestBody,
+} from '@huaweicloud/huaweicloud-sdk-agentarts';
+
+import { ControlPlaneClient } from '../../../sdk/service/control-plane-client.js';
 import type { RequestResult } from '../../../sdk/service/http-client.js';
+import { IAMClient } from '../../../sdk/service/iam-client.js';
+import { generateRandomString } from '../../../sdk/utils/common.js';
 import { echoError, echoSuccess, echoWarning } from '../../utils/common.js';
 
 /** Parse a JSON string to an object. */
@@ -32,8 +64,73 @@ function resourceId(value: string): string {
   return value;
 }
 
-function getGatewayClient(verifySsl = true) {
-  return createGatewayOperations(verifySsl);
+/** `ControlPlaneClient` used for gateway management calls. */
+async function getGatewayControl(verifySsl = true): Promise<ControlPlaneClient> {
+  return ControlPlaneClient.create({ ignoreSslVerification: !verifySsl });
+}
+
+/** Response body without the transport status field added by the SDK client. */
+function responseBody(response: any): Record<string, any> | null {
+  if (response === null || response === undefined) {
+    return null;
+  }
+  if (typeof response !== 'object') {
+    return response;
+  }
+  const body = { ...(response as Record<string, any>) };
+  delete body['httpStatusCode'];
+  return body;
+}
+
+/** HTTP status of a generated-client service error, `undefined` for transport errors. */
+function serviceStatus(error: unknown): number | undefined {
+  const status = (error as { httpStatusCode?: unknown } | null)?.httpStatusCode;
+  return typeof status === 'number' ? status : undefined;
+}
+
+/** Legacy `RequestResult`-shaped view of one generated-client call. */
+type GatewayCallResult = Pick<RequestResult, 'success' | 'data' | 'error'>;
+
+/**
+ * Run one generated-client call and adapt it to the legacy `RequestResult` shape.
+ *
+ * The generated SDK returns plain JSON response objects and raises on failure,
+ * while the rendering helpers below consume `RequestResult`:
+ *
+ * - success: `data` is the response JSON without `httpStatusCode` - the same
+ *   body the legacy raw JSON response produced.
+ * - service error: `data` carries `error_code` / `error_msg` so `handleError`
+ *   prints `Error <op> (Code: <code>): <msg>`.
+ * - transport error: `error` keeps `BaseHTTPClient`'s `Request error: ...`
+ *   wording.
+ *
+ * Retry policy and failure logging are applied by `ControlPlaneClient.invoke`.
+ */
+async function callGenerated(
+  operation: string,
+  control: ControlPlaneClient,
+  call: () => Promise<any>,
+): Promise<GatewayCallResult> {
+  try {
+    return { success: true, data: responseBody(await control.invoke(operation, call)), error: null };
+  } catch (error) {
+    const status = serviceStatus(error);
+    if (status !== undefined) {
+      const details = error as { errorCode?: string; errorMsg?: string };
+      const errorCode = details.errorCode ?? String(status);
+      const errorMsg = details.errorMsg ?? (error instanceof Error ? error.message : String(error));
+      return {
+        success: false,
+        data: { error_code: errorCode, error_msg: errorMsg },
+        error: errorMsg,
+      };
+    }
+    return {
+      success: false,
+      data: null,
+      error: `Request error: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
 }
 
 /** Format data as indented JSON, or as a string when serialization fails. */
@@ -110,6 +207,53 @@ function commaList(value?: string | null): string[] | null {
   return value ? value.split(',') : null;
 }
 
+/**
+ * Return the gateway agency name, bootstrapping the agency when missing.
+ *
+ * Reproduces the agency bootstrap the legacy `GatewayClient.createGateway`
+ * performed. `IAMClient.createAgencyWithPolicy` treats a 409 Conflict as "already
+ * exists" and attaches the identity policy itself, so it only returns once the
+ * agency carries that policy; any error here fails the command. Creating the IAM
+ * agency is an IAM v5 call, not an AgentArts management-plane call, so it keeps
+ * the `IAMClient` flow.
+ */
+async function ensureAgencyName(verifySsl: boolean): Promise<string> {
+  const iamClient = new IAMClient(verifySsl);
+
+  const agencyName = 'AgentArtsCoreGateway';
+  const servicePrincipal = 'service.WorkloadSandboxMetadata';
+  const trustPolicy = {
+    Version: '5.0',
+    Statement: [
+      {
+        Action: ['sts:agencies:assume'],
+        Effect: 'Allow',
+        Principal: {
+          Service: [servicePrincipal],
+        },
+      },
+    ],
+  };
+
+  try {
+    await iamClient.createAgencyWithPolicy(
+      agencyName,
+      JSON.stringify(trustPolicy),
+      'AgentArtsCoreGatewayIdentityAgencyPolicy',
+    );
+  } catch (error) {
+    // A 409 never reaches this point as a raw exception: `createAgencyWithPolicy` resolves an
+    // existing agency and attaches the policy itself. Any error therefore means the agency or
+    // its policy could not be confirmed, and the gateway must not be created.
+    throw new Error(
+      `Failed to create agency with policy. Please provide a valid agency_name parameter. ` +
+        `Error: ${error}`,
+      { cause: error },
+    );
+  }
+  return agencyName;
+}
+
 /** Build the `agentarts gateway` command tree. */
 export function createGatewayCommand(): Command {
   const gateway = new Command('gateway').description('Gateway management commands');
@@ -133,19 +277,39 @@ export function createGatewayCommand(): Command {
     .option('-k, --skip-ssl-verification', 'Skip SSL certificate verification', false)
     .action(async (options: Record<string, any>) => {
       try {
-        const client = getGatewayClient(!options.skipSslVerification);
-        const result = await client.createGateway({
-          name: options.name,
-          description: options.description,
-          protocolType: options.protocolType,
-          authorizerType: options.authorizerType,
-          agencyName: options.agencyName,
-          authorizerConfiguration: parseJson(options.authorizerConfiguration),
-          protocolConfiguration: parseJson(options.protocolConfiguration),
-          logDeliveryConfiguration: parseJson(options.logDeliveryConfiguration),
-          outboundNetworkConfiguration: parseJson(options.outboundNetworkConfiguration),
-          tags: parseJson(options.tags, 'array') as any,
-        });
+        const authorizerConfiguration = parseJson(options.authorizerConfiguration);
+        const protocolConfiguration = parseJson(options.protocolConfiguration);
+        let logDeliveryConfiguration = parseJson(options.logDeliveryConfiguration);
+        let outboundNetworkConfiguration = parseJson(options.outboundNetworkConfiguration);
+        const tags = parseJson(options.tags, 'array');
+
+        const name = options.name ?? `gateway-${generateRandomString(8)}`;
+        const verifySsl = !options.skipSslVerification;
+        const agencyName = options.agencyName ?? (await ensureAgencyName(verifySsl));
+
+        if (logDeliveryConfiguration === null) {
+          logDeliveryConfiguration = { enabled: false };
+        }
+        if (outboundNetworkConfiguration === null) {
+          outboundNetworkConfiguration = { network_mode: 'public' };
+        }
+
+        const body = new CreateCoreGatewayRequestBody();
+        body.name = name;
+        body.description = options.description;
+        body.protocolType = options.protocolType ?? 'mcp';
+        body.authorizerType = options.authorizerType ?? 'iam';
+        body.agencyName = agencyName;
+        body.authorizerConfiguration = authorizerConfiguration ?? undefined;
+        body.protocolConfiguration = protocolConfiguration ?? undefined;
+        body.logDeliveryConfiguration = logDeliveryConfiguration;
+        body.outboundNetworkConfiguration = outboundNetworkConfiguration;
+        body.tags = tags ?? undefined;
+
+        const control = await getGatewayControl(verifySsl);
+        const result = await callGenerated('CreateCoreGateway', control, () =>
+          control.getClient().createCoreGateway(new CreateCoreGatewayRequest().withBody(body)),
+        );
 
         if (result.success) {
           echoSuccess('Gateway created successfully:');
@@ -174,13 +338,41 @@ export function createGatewayCommand(): Command {
     .option('-k, --skip-ssl-verification', 'Skip SSL certificate verification', false)
     .action(async (gatewayId: string, options: Record<string, any>) => {
       try {
-        const client = getGatewayClient(!options.skipSslVerification);
-        const result = await client.updateGateway(gatewayId, {
-          description: options.description,
-          protocolConfiguration: parseJson(options.protocolConfiguration),
-          logDeliveryConfiguration: parseJson(options.logDeliveryConfiguration),
-          tags: parseJson(options.tags, 'array') as any,
-        });
+        const protocolConfiguration = parseJson(options.protocolConfiguration);
+        const logDeliveryConfiguration = parseJson(options.logDeliveryConfiguration);
+        const tags = parseJson(options.tags, 'array');
+
+        if (
+          options.description === undefined &&
+          protocolConfiguration === null &&
+          logDeliveryConfiguration === null &&
+          tags === null
+        ) {
+          const updateableFields = [
+            'description',
+            'protocol_configuration',
+            'log_delivery_configuration',
+            'tags',
+          ];
+          throw new Error(
+            `At least one parameter must be provided for update. Available fields: ${updateableFields.join(', ')}`,
+          );
+        }
+
+        const body = new UpdateCoreGatewayRequestBody();
+        body.description = options.description;
+        body.protocolConfiguration = protocolConfiguration ?? undefined;
+        body.logDeliveryConfiguration = logDeliveryConfiguration ?? undefined;
+        body.tags = tags ?? undefined;
+
+        const control = await getGatewayControl(!options.skipSslVerification);
+        const result = await callGenerated('UpdateCoreGateway', control, () =>
+          control
+            .getClient()
+            .updateCoreGateway(
+              new UpdateCoreGatewayRequest().withGatewayId(gatewayId).withBody(body),
+            ),
+        );
 
         if (result.success) {
           echoSuccess('Gateway updated successfully:');
@@ -213,8 +405,12 @@ export function createGatewayCommand(): Command {
           return;
         }
 
-        const client = getGatewayClient(!options.skipSslVerification);
-        const result = await client.deleteGateway(gatewayId);
+        const control = await getGatewayControl(!options.skipSslVerification);
+        const result = await callGenerated('DeleteCoreGateway', control, () =>
+          control
+            .getClient()
+            .deleteCoreGateway(new DeleteCoreGatewayRequest().withGatewayId(gatewayId)),
+        );
         if (result.success) {
           echoSuccess('Gateway deleted successfully');
         } else {
@@ -233,8 +429,12 @@ export function createGatewayCommand(): Command {
     .option('-k, --skip-ssl-verification', 'Skip SSL certificate verification', false)
     .action(async (gatewayId: string, options: Record<string, any>) => {
       try {
-        const client = getGatewayClient(!options.skipSslVerification);
-        const result = await client.getGateway(gatewayId);
+        const control = await getGatewayControl(!options.skipSslVerification);
+        const result = await callGenerated('ShowCoreGateway', control, () =>
+          control
+            .getClient()
+            .showCoreGateway(new ShowCoreGatewayRequest().withGatewayId(gatewayId)),
+        );
         if (result.success) {
           echoSuccess('Gateway details:');
           echoSuccess(formatOutput(result.data));
@@ -267,18 +467,38 @@ export function createGatewayCommand(): Command {
           offset: options.offset !== undefined ? Number(options.offset) : undefined,
         });
 
-        const client = getGatewayClient(!options.skipSslVerification);
-        const result = await client.listGateways({
-          name: options.name,
-          status: options.status,
-          gatewayId: options.gatewayId,
-          tagKeyExists: commaList(options.tagKeyExists),
-          tagKeyMatches: commaList(options.tagKeyMatches),
-          tagValueMatches: commaList(options.tagValueMatches),
-          tagMatchPolicy: options.tagMatchPolicy,
-          limit,
-          offset,
-        });
+        const request = new ListCoreGatewaysRequest();
+        if (options.name !== undefined) {
+          request.withName(options.name);
+        }
+        if (options.status !== undefined) {
+          request.withStatus(options.status);
+        }
+        if (options.gatewayId !== undefined) {
+          request.withGatewayId(options.gatewayId);
+        }
+        const tagKeyExists = commaList(options.tagKeyExists);
+        if (tagKeyExists !== null) {
+          request.withTagKeyExists(tagKeyExists);
+        }
+        const tagKeyMatches = commaList(options.tagKeyMatches);
+        if (tagKeyMatches !== null) {
+          request.withTagKeyMatches(tagKeyMatches);
+        }
+        const tagValueMatches = commaList(options.tagValueMatches);
+        if (tagValueMatches !== null) {
+          request.withTagValueMatches(tagValueMatches);
+        }
+        if (options.tagMatchPolicy !== undefined) {
+          request.withTagMatchPolicy(options.tagMatchPolicy);
+        }
+        request.withLimit(limit);
+        request.withOffset(offset);
+
+        const control = await getGatewayControl(!options.skipSslVerification);
+        const result = await callGenerated('ListCoreGateways', control, () =>
+          control.getClient().listCoreGateways(request),
+        );
 
         if (result.success) {
           echoSuccess(`Total gateways: ${(result.data as any)?.total ?? 0}`);
@@ -307,13 +527,28 @@ export function createGatewayCommand(): Command {
     .option('-k, --skip-ssl-verification', 'Skip SSL certificate verification', false)
     .action(async (gatewayId: string, options: Record<string, any>) => {
       try {
-        const client = getGatewayClient(!options.skipSslVerification);
-        const result = await client.createGatewayTarget(gatewayId, {
-          name: options.name,
-          description: options.description,
-          targetConfiguration: parseJson(options.targetConfiguration),
-          credentialProviderConfiguration: parseJson(options.credentialProviderConfiguration),
-        });
+        const targetConfiguration = parseJson(options.targetConfiguration);
+        let credentialProviderConfiguration = parseJson(options.credentialProviderConfiguration);
+
+        const name = options.name ?? `target-${generateRandomString(8)}`;
+        if (credentialProviderConfiguration === null) {
+          credentialProviderConfiguration = { credential_provider_type: 'none' };
+        }
+
+        const body = new CreateCoreGatewayTargetRequestBody();
+        body.name = name;
+        body.description = options.description;
+        body.targetConfiguration = targetConfiguration;
+        body.credentialProviderConfiguration = credentialProviderConfiguration;
+
+        const control = await getGatewayControl(!options.skipSslVerification);
+        const result = await callGenerated('CreateCoreGatewayTarget', control, () =>
+          control
+            .getClient()
+            .createCoreGatewayTarget(
+              new CreateCoreGatewayTargetRequest().withGatewayId(gatewayId).withBody(body),
+            ),
+        );
 
         if (result.success) {
           echoSuccess('Target created successfully:');
@@ -346,13 +581,43 @@ export function createGatewayCommand(): Command {
     .option('-k, --skip-ssl-verification', 'Skip SSL certificate verification', false)
     .action(async (gatewayId: string, targetId: string, options: Record<string, any>) => {
       try {
-        const client = getGatewayClient(!options.skipSslVerification);
-        const result = await client.updateGatewayTarget(gatewayId, targetId, {
-          name: options.name,
-          description: options.description,
-          targetConfiguration: parseJson(options.targetConfiguration),
-          credentialProviderConfiguration: parseJson(options.credentialProviderConfiguration),
-        });
+        const targetConfiguration = parseJson(options.targetConfiguration);
+        const credentialProviderConfiguration = parseJson(options.credentialProviderConfiguration);
+
+        if (
+          options.name === undefined &&
+          options.description === undefined &&
+          targetConfiguration === null &&
+          credentialProviderConfiguration === null
+        ) {
+          const updateableFields = [
+            'name',
+            'description',
+            'target_configuration',
+            'credential_provider_configuration',
+          ];
+          throw new Error(
+            `At least one parameter must be provided for update. Available fields: ${updateableFields.join(', ')}`,
+          );
+        }
+
+        const body = new UpdateCoreGatewayTargetRequestBody();
+        body.name = options.name;
+        body.description = options.description;
+        body.targetConfiguration = targetConfiguration ?? undefined;
+        body.credentialProviderConfiguration = credentialProviderConfiguration ?? undefined;
+
+        const control = await getGatewayControl(!options.skipSslVerification);
+        const result = await callGenerated('UpdateCoreGatewayTarget', control, () =>
+          control
+            .getClient()
+            .updateCoreGatewayTarget(
+              new UpdateCoreGatewayTargetRequest()
+                .withGatewayId(gatewayId)
+                .withTargetId(targetId)
+                .withBody(body),
+            ),
+        );
 
         if (result.success) {
           echoSuccess('Target updated successfully:');
@@ -386,8 +651,16 @@ export function createGatewayCommand(): Command {
           return;
         }
 
-        const client = getGatewayClient(!options.skipSslVerification);
-        const result = await client.deleteGatewayTarget(gatewayId, targetId);
+        const control = await getGatewayControl(!options.skipSslVerification);
+        const result = await callGenerated('DeleteCoreGatewayTarget', control, () =>
+          control
+            .getClient()
+            .deleteCoreGatewayTarget(
+              new DeleteCoreGatewayTargetRequest()
+                .withGatewayId(gatewayId)
+                .withTargetId(targetId),
+            ),
+        );
         if (result.success) {
           echoSuccess('Target deleted successfully');
         } else {
@@ -407,8 +680,14 @@ export function createGatewayCommand(): Command {
     .option('-k, --skip-ssl-verification', 'Skip SSL certificate verification', false)
     .action(async (gatewayId: string, targetId: string, options: Record<string, any>) => {
       try {
-        const client = getGatewayClient(!options.skipSslVerification);
-        const result = await client.getGatewayTarget(gatewayId, targetId);
+        const control = await getGatewayControl(!options.skipSslVerification);
+        const result = await callGenerated('ShowCoreGatewayTarget', control, () =>
+          control
+            .getClient()
+            .showCoreGatewayTarget(
+              new ShowCoreGatewayTargetRequest().withGatewayId(gatewayId).withTargetId(targetId),
+            ),
+        );
         if (result.success) {
           echoSuccess('Target details:');
           echoSuccess(formatOutput(result.data));
@@ -435,8 +714,15 @@ export function createGatewayCommand(): Command {
           offset: options.offset !== undefined ? Number(options.offset) : undefined,
         });
 
-        const client = getGatewayClient(!options.skipSslVerification);
-        const result = await client.listGatewayTargets(gatewayId, { limit, offset });
+        const request = new ListCoreGatewayTargetsRequest()
+          .withGatewayId(gatewayId)
+          .withLimit(limit)
+          .withOffset(offset);
+
+        const control = await getGatewayControl(!options.skipSslVerification);
+        const result = await callGenerated('ListCoreGatewayTargets', control, () =>
+          control.getClient().listCoreGatewayTargets(request),
+        );
         if (result.success) {
           echoSuccess(`Total targets: ${(result.data as any)?.total ?? 0}`);
           echoSuccess('Targets:');

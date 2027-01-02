@@ -207,13 +207,13 @@ sequenceDiagram
 使用 `pnpm` 安装 SDK：
 
 ```bash
-pnpm add agentarts-sdk
+pnpm add @huaweicloud/agentarts-sdk
 ```
 
 或者使用 `npm`：
 
 ```bash
-npm install agentarts-sdk
+npm install @huaweicloud/agentarts-sdk
 ```
 
 ## 快速入门
@@ -260,8 +260,8 @@ Python 的 `@require_access_token` 等装饰器在 TypeScript 中改为**工厂�
 会作为**最后一个位置参数**传入原函数。
 
 ```ts
-import { requireAccessToken, requireApiKey, requireStsToken } from 'agentarts-sdk';
-import type { StsCredentials } from 'agentarts-sdk/sdk/identity/types';
+import { requireAccessToken, requireApiKey, requireStsToken } from '@huaweicloud/agentarts-sdk';
+import type { StsCredentials } from '@huaweicloud/agentarts-sdk/sdk/identity/types';
 
 // OAuth2 Access Token 注入（异步）
 const fetchGoogleData = requireAccessToken({
@@ -324,13 +324,13 @@ await secured({ fileId: 'abc' });
 使用 `IdentityClient` 进行手动控制，例如在 Web 回调中完成会话绑定。
 
 ```ts
-import { IdentityClient } from 'agentarts-sdk';
+import { IdentityClient } from '@huaweicloud/agentarts-sdk';
 import { UserIdentifier } from 'huaweicloud-sdk-agentidentity';
 
-const client = new IdentityClient('cn-north-4');
+const identityClient = new IdentityClient('cn-north-4');
 
 // 手动获取令牌
-const token = await client.getResourceOauth2Token({
+const token = await identityClient.getResourceOauth2Token({
   providerName: 'google',
   scopes: ['...'],
   workloadAccessToken: '...',
@@ -338,7 +338,7 @@ const token = await client.getResourceOauth2Token({
 });
 
 // 手动获取 STS 凭据
-const stsCredentials = await client.getResourceStsToken({
+const stsCredentials = await identityClient.getResourceStsToken({
   providerName: 'huaweicloud-iam',
   workloadAccessToken: '...',
   agencySessionName: 'my-session',
@@ -346,7 +346,7 @@ const stsCredentials = await client.getResourceStsToken({
 
 // 完成会话绑定 (3LO 流程)
 const userIdentifier = new UserIdentifier({ userId: 'user-123' });
-await client.completeResourceTokenAuth('urn:uuid:...', userIdentifier);
+await identityClient.completeResourceTokenAuth('urn:uuid:...', userIdentifier);
 ```
 
 ### 4. 使用 AgentIdentityContext
@@ -355,7 +355,7 @@ await client.completeResourceTokenAuth('urn:uuid:...', userIdentifier);
 例如当前用户 ID 或回调 URL。
 
 ```ts
-import { AgentArtsRuntimeContext } from 'agentarts-sdk';
+import { AgentArtsRuntimeContext } from '@huaweicloud/agentarts-sdk';
 
 // 在调用包装函数之前设置上下文
 AgentArtsRuntimeContext.setUserId('user-123');

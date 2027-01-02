@@ -14,6 +14,8 @@ export {
 } from './http-client.js';
 export type { RequestOptions } from './http-client.js';
 
+export { ControlPlaneClient } from './control-plane-client.js';
+export type { ControlPlaneClientOptions } from './control-plane-client.js';
 export { IAMClient } from './iam-client.js';
 export { SWRClient } from './swr-client.js';
 export {

@@ -23,9 +23,9 @@
   },
   "devDependencies": {
     "@changesets/cli": "^3.0.3",
-    "@huaweicloud/huaweicloud-sdk-core": "3.1.222",
-    "@huaweicloud/huaweicloud-sdk-iam": "3.1.222",
-    "@huaweicloud/huaweicloud-sdk-swr": "3.1.222",
+    "@huaweicloud/huaweicloud-sdk-core": "3.1.227",
+    "@huaweicloud/huaweicloud-sdk-iam": "3.1.226",
+    "@huaweicloud/huaweicloud-sdk-swr": "3.1.224",
     "@langchain/core": "^1.4.1",
     "@langchain/langgraph": "^1.7.5",
     "@modelcontextprotocol/sdk": "^1.32.2",
@@ -37,6 +37,7 @@
     "vite": "^7.3.8",
     "vitest": "^4.1.11",
     "ws": "^8.23.0",
-    "yaml": "^2.9.1"
+    "yaml": "^2.9.1",
+    "@huaweicloud/huaweicloud-sdk-agentarts": "3.1.227"
   }
 }

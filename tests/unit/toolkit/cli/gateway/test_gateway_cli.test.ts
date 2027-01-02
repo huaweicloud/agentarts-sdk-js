@@ -1,24 +1,21 @@
 ﻿/**
- * Unit tests for the Gateway CLI commands.
- *
- * Ported 1:1 from `tests/unit/toolkit/cli/gateway/test_gateway_cli.py`.
+ * Unit tests for the Gateway CLI commands after migrating the management plane
+ * to `ControlPlaneClient` (the generated `AgentArtsClient`).
  *
  * Mock strategy:
  * - `typer.testing.CliRunner` → `createGatewayCommand()` +
  *   `program.parseAsync(args, { from: "user" })` (never exits the process);
- * - `patch.object(gateway_module, "_get_gateway_client")` → `vi.mock` of the
- *   gateway SDK module with `GatewayClient` replaced by a `vi.fn()` returning a
- *   mock client (the CLI helper itself is module-private);
+ * - the generated client is faked through `ControlPlaneClient.getClient()`, so
+ *   no network or credentials are used; `invoke` simply runs the call so the
+ *   retry/diagnostics wrapper stays out of the assertions;
+ * - `IAMClient` is mocked (the gateway create agency bootstrap);
  * - `runner.invoke(..., input="y"/"n")` → `vi.mock("node:readline/promises")`
  *   whose `question()` resolves the canned answer (the delete confirmation);
  * - `result.output` → the toolkit console `print`/`printPanel` spies.
- *
- * Behaviour differences: `_handle_error` and `_get_gateway_client` are not
- * exported by the TypeScript module, so they are exercised through the commands
- * (`get` for the error branches, `create`/`create -k` for the client factory).
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { ClientRequestException } from '@huaweicloud/huaweicloud-sdk-core/exception/ClientRequestException.js';
 
 import {
   createGatewayCommand,
@@ -26,7 +23,6 @@ import {
   parseJson,
 } from 'agentarts-sdk/toolkit/cli/gateway/gateway';
 import { console as toolkitConsole } from 'agentarts-sdk/toolkit/utils/console';
-import { RequestResult } from 'agentarts-sdk/sdk/service/http-client';
 
 /** Canned answer returned by the mocked readline question. */
 const readlineMocks = vi.hoisted(() => ({ answer: 'n' }));
@@ -38,31 +34,46 @@ vi.mock('node:readline/promises', () => ({
   }),
 }));
 
-/** Mock gateway client returned by the mocked `GatewayClient` constructor. */
-const gatewayMocks = vi.hoisted(() => ({
-  instance: {} as Record<string, any>,
-  GatewayClient: null as any,
+/** Fake generated client and clients returned by the mocked constructors. */
+const controlPlaneMocks = vi.hoisted(() => ({
+  client: {} as Record<string, any>,
+  iam: {} as Record<string, any>,
+  ControlPlaneClient: null as any,
+  IAMClient: null as any,
 }));
 
-vi.mock('agentarts-sdk/sdk/gateway/index', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('agentarts-sdk/sdk/gateway/index')>();
-  gatewayMocks.GatewayClient = vi.fn(function () {
-    return gatewayMocks.instance;
+vi.mock('agentarts-sdk/sdk/service/control-plane-client', () => {
+  controlPlaneMocks.ControlPlaneClient = vi.fn(function () {
+    return {
+      getClient: () => controlPlaneMocks.client,
+      invoke: (_operation: string, call: () => Promise<any>) => call(),
+    };
   });
-  return {
-    ...actual,
-    GatewayClient: gatewayMocks.GatewayClient as unknown as typeof actual.GatewayClient,
-  };
+  (controlPlaneMocks.ControlPlaneClient as any).create = vi.fn(async (options: any) =>
+    new controlPlaneMocks.ControlPlaneClient(options));
+  return { ControlPlaneClient: controlPlaneMocks.ControlPlaneClient };
 });
 
-/** Successful request result carrying `data`. */
-function okResult(data: Record<string, any> | null = null): RequestResult {
-  return new RequestResult({ success: true, statusCode: 200, data });
+vi.mock('agentarts-sdk/sdk/service/iam-client', () => {
+  controlPlaneMocks.IAMClient = vi.fn(function () {
+    return controlPlaneMocks.iam;
+  });
+  return { IAMClient: controlPlaneMocks.IAMClient };
+});
+
+/** Successful generated-client response (parsed JSON + transport status). */
+function okResponse(data: Record<string, any> = {}): Record<string, any> {
+  return { ...data, httpStatusCode: 200 };
 }
 
-/** Failed request result (Python `Mock(success=False, data=..., error=...)`). */
-function errorResult(data: Record<string, any> | null, error: string | null = null): RequestResult {
-  return new RequestResult({ success: false, statusCode: 400, data, error });
+/** Service-side failure as raised by the generated client. */
+function serviceError(status: number, errorCode: string, errorMsg: string): Error {
+  return Object.assign(new Error(errorMsg), {
+    name: 'ServiceResponseException',
+    httpStatusCode: status,
+    errorCode,
+    errorMsg,
+  });
 }
 
 let output: string[];
@@ -74,18 +85,20 @@ beforeEach(() => {
   });
   vi.spyOn(toolkitConsole, 'printPanel').mockImplementation(() => undefined);
 
-  gatewayMocks.instance = {
-    close: vi.fn(),
-    createGateway: vi.fn().mockResolvedValue(okResult({ gateway_id: 'test-id' })),
-    updateGateway: vi.fn().mockResolvedValue(okResult({ gateway_id: 'test-id' })),
-    deleteGateway: vi.fn().mockResolvedValue(okResult()),
-    getGateway: vi.fn().mockResolvedValue(okResult({ gateway_id: 'test-id' })),
-    listGateways: vi.fn().mockResolvedValue(okResult({ total: 0, gateways: [] })),
-    createGatewayTarget: vi.fn().mockResolvedValue(okResult({ target_id: 'test-target-id' })),
-    updateGatewayTarget: vi.fn().mockResolvedValue(okResult({ target_id: 'test-target-id' })),
-    deleteGatewayTarget: vi.fn().mockResolvedValue(okResult()),
-    getGatewayTarget: vi.fn().mockResolvedValue(okResult({ target_id: 'test-target-id' })),
-    listGatewayTargets: vi.fn().mockResolvedValue(okResult({ total: 0, targets: [] })),
+  controlPlaneMocks.iam = {
+    createAgencyWithPolicy: vi.fn().mockResolvedValue({}),
+  };
+  controlPlaneMocks.client = {
+    createCoreGateway: vi.fn().mockResolvedValue(okResponse({ gateway_id: 'test-id' })),
+    updateCoreGateway: vi.fn().mockResolvedValue(okResponse({ gateway_id: 'test-id' })),
+    deleteCoreGateway: vi.fn().mockResolvedValue(okResponse()),
+    showCoreGateway: vi.fn().mockResolvedValue(okResponse({ gateway_id: 'test-id' })),
+    listCoreGateways: vi.fn().mockResolvedValue(okResponse({ total: 0, gateways: [] })),
+    createCoreGatewayTarget: vi.fn().mockResolvedValue(okResponse({ target_id: 'test-target-id' })),
+    updateCoreGatewayTarget: vi.fn().mockResolvedValue(okResponse({ target_id: 'test-target-id' })),
+    deleteCoreGatewayTarget: vi.fn().mockResolvedValue(okResponse()),
+    showCoreGatewayTarget: vi.fn().mockResolvedValue(okResponse({ target_id: 'test-target-id' })),
+    listCoreGatewayTargets: vi.fn().mockResolvedValue(okResponse({ total: 0, targets: [] })),
   };
   readlineMocks.answer = 'n';
 });
@@ -150,23 +163,97 @@ describe('create', () => {
     const result = await runGateway(['create', '--name', 'test-gateway']);
 
     expect(process.exitCode ?? 0).toBe(0);
-    expect(gatewayMocks.instance['createGateway']).toHaveBeenCalledTimes(1);
+    expect(controlPlaneMocks.client.createCoreGateway).toHaveBeenCalledTimes(1);
     expect(result).toContain('Gateway created successfully');
   });
 
-  it('passes the JSON configuration', async () => {
-    const result = await runGateway([
+  it('sends the legacy payload with the documented defaults', async () => {
+    await runGateway([
       'create',
       '--name',
       'test-gateway',
+      '--description',
+      'A gateway',
       '--protocol-configuration',
       '{"mcp": {"search_configuration": {}}}',
+      '--tags',
+      '[{"key": "k", "value": "v"}]',
     ]);
 
-    expect(process.exitCode ?? 0).toBe(0);
-    const options = gatewayMocks.instance['createGateway'].mock.calls[0]![0];
-    expect(options['protocolConfiguration']).toEqual({ mcp: { search_configuration: {} } });
-    expect(result).toContain('Gateway created successfully');
+    const request = controlPlaneMocks.client.createCoreGateway.mock.calls[0]![0];
+    const body = request.body;
+    expect(body.name).toBe('test-gateway');
+    expect(body.description).toBe('A gateway');
+    expect(body.protocolType).toBe('mcp');
+    expect(body.authorizerType).toBe('iam');
+    expect(body.agencyName).toBe('AgentArtsCoreGateway');
+    expect(body.protocolConfiguration).toEqual({ mcp: { search_configuration: {} } });
+    expect(body.logDeliveryConfiguration).toEqual({ enabled: false });
+    expect(body.outboundNetworkConfiguration).toEqual({ network_mode: 'public' });
+    expect(body.tags).toEqual([{ key: 'k', value: 'v' }]);
+    // Generated extras stay unset and are therefore not serialized.
+    expect(JSON.parse(JSON.stringify(body))).not.toHaveProperty('agent_gateway_id');
+    expect(JSON.parse(JSON.stringify(body))).not.toHaveProperty('is_check_permission');
+  });
+
+  it('omits optional JSON fields instead of sending null', async () => {
+    await runGateway(['create', '--name', 'test-gateway']);
+
+    const request = controlPlaneMocks.client.createCoreGateway.mock.calls[0]![0];
+    const wire = JSON.parse(JSON.stringify(request.body));
+    expect(wire).not.toHaveProperty('authorizer_configuration');
+    expect(wire).not.toHaveProperty('protocol_configuration');
+    expect(wire).not.toHaveProperty('tags');
+  });
+
+  it('generates a gateway name when none is given', async () => {
+    await runGateway(['create']);
+
+    const request = controlPlaneMocks.client.createCoreGateway.mock.calls[0]![0];
+    expect(request.body.name).toMatch(/^gateway-.{8}$/);
+  });
+
+  it('bootstraps the agency through IAM when --agency-name is omitted', async () => {
+    await runGateway(['create', '--name', 'test-gateway']);
+
+    expect(controlPlaneMocks.iam.createAgencyWithPolicy).toHaveBeenCalledWith(
+      'AgentArtsCoreGateway',
+      expect.any(String),
+      'AgentArtsCoreGatewayIdentityAgencyPolicy',
+    );
+  });
+
+  it('fails when the agency exists but its policy cannot be confirmed', async () => {
+    controlPlaneMocks.iam.createAgencyWithPolicy.mockRejectedValueOnce(
+      new Error("Agency 'AgentArtsCoreGateway' already exists but cannot be found in list"),
+    );
+
+    const result = await runGateway(['create', '--name', 'test-gateway']);
+
+    expect(process.exitCode).not.toBe(0);
+    expect(result).toContain('Failed to create agency with policy');
+    expect(controlPlaneMocks.client.createCoreGateway).not.toHaveBeenCalled();
+  });
+
+  it('fails when IAM reports a bare 409 and the policy attachment is unconfirmed', async () => {
+    // Shape produced by the generated SDK: the status is a property and the message has no "409".
+    controlPlaneMocks.iam.createAgencyWithPolicy.mockRejectedValueOnce(
+      new ClientRequestException(409, 'The agency already exists.', 'IAM.1003', 'req-1', undefined),
+    );
+
+    const result = await runGateway(['create', '--name', 'test-gateway']);
+
+    expect(process.exitCode).not.toBe(0);
+    expect(result).toContain('Failed to create agency with policy');
+    expect(controlPlaneMocks.client.createCoreGateway).not.toHaveBeenCalled();
+  });
+
+  it('skips the agency bootstrap when --agency-name is given', async () => {
+    await runGateway(['create', '--name', 'test-gateway', '--agency-name', 'my-agency']);
+
+    expect(controlPlaneMocks.iam.createAgencyWithPolicy).not.toHaveBeenCalled();
+    const request = controlPlaneMocks.client.createCoreGateway.mock.calls[0]![0];
+    expect(request.body.agencyName).toBe('my-agency');
   });
 
   it('reports invalid JSON', async () => {
@@ -182,19 +269,32 @@ describe('create', () => {
     expect(result).toContain('Invalid JSON format');
   });
 
-  it('reports an error response', async () => {
-    gatewayMocks.instance['createGateway'].mockResolvedValue(
-      errorResult({ error_code: '400', error_msg: 'Bad request' }),
+  it('reports a service error response', async () => {
+    controlPlaneMocks.client.createCoreGateway.mockRejectedValue(
+      serviceError(400, '400', 'Bad request'),
     );
 
     const result = await runGateway(['create', '--name', 'test-gateway']);
 
     expect(process.exitCode ?? 0).toBe(1);
     expect(result).toContain('Error creating gateway');
+    expect(result).toContain('Bad request');
+  });
+
+  it('reports a transport error', async () => {
+    controlPlaneMocks.client.createCoreGateway.mockRejectedValue(
+      new Error('socket hang up'),
+    );
+
+    const result = await runGateway(['create', '--name', 'test-gateway']);
+
+    expect(process.exitCode ?? 0).toBe(1);
+    expect(result).toContain('Error creating gateway');
+    expect(result).toContain('Request error');
   });
 
   it('reports an unexpected error', async () => {
-    gatewayMocks.instance['createGateway'].mockRejectedValue(new Error('Unexpected error'));
+    controlPlaneMocks.client.createCoreGateway.mockRejectedValue(new Error('Unexpected error'));
 
     const result = await runGateway(['create', '--name', 'test-gateway']);
 
@@ -202,16 +302,20 @@ describe('create', () => {
     expect(result).toContain('Unexpected error');
   });
 
-  it('builds the client with SSL verification enabled', async () => {
+  it('builds the control plane with SSL verification enabled', async () => {
     await runGateway(['create', '--name', 'test-gateway']);
 
-    expect(gatewayMocks.GatewayClient).toHaveBeenCalledWith(true);
+    expect(controlPlaneMocks.ControlPlaneClient).toHaveBeenCalledWith({
+      ignoreSslVerification: false,
+    });
   });
 
-  it('builds the client with SSL verification skipped', async () => {
+  it('builds the control plane with SSL verification skipped', async () => {
     await runGateway(['create', '--name', 'test-gateway', '--skip-ssl-verification']);
 
-    expect(gatewayMocks.GatewayClient).toHaveBeenCalledWith(false);
+    expect(controlPlaneMocks.ControlPlaneClient).toHaveBeenCalledWith({
+      ignoreSslVerification: true,
+    });
   });
 });
 
@@ -220,8 +324,20 @@ describe('update', () => {
     const result = await runGateway(['update', 'test-id', '--description', 'Updated']);
 
     expect(process.exitCode ?? 0).toBe(0);
-    expect(gatewayMocks.instance['updateGateway']).toHaveBeenCalledTimes(1);
+    expect(controlPlaneMocks.client.updateCoreGateway).toHaveBeenCalledTimes(1);
+
+    const request = controlPlaneMocks.client.updateCoreGateway.mock.calls[0]![0];
+    expect(request.gatewayId).toBe('test-id');
+    expect(request.body.description).toBe('Updated');
     expect(result).toContain('Gateway updated successfully');
+  });
+
+  it('requires at least one update field', async () => {
+    const result = await runGateway(['update', 'test-id']);
+
+    expect(process.exitCode ?? 0).toBe(1);
+    expect(result).toContain('At least one parameter must be provided for update');
+    expect(controlPlaneMocks.client.updateCoreGateway).not.toHaveBeenCalled();
   });
 
   it('reports invalid JSON', async () => {
@@ -236,13 +352,16 @@ describe('update', () => {
     expect(result).toContain('Invalid JSON format');
   });
 
-  it('reports an unexpected error', async () => {
-    gatewayMocks.instance['updateGateway'].mockRejectedValue(new Error('Unexpected error'));
+  it('reports a service error response', async () => {
+    controlPlaneMocks.client.updateCoreGateway.mockRejectedValue(
+      serviceError(404, 'AgentArts.02000100', 'Resource not found.'),
+    );
 
     const result = await runGateway(['update', 'test-id', '--description', 'Updated']);
 
     expect(process.exitCode ?? 0).toBe(1);
-    expect(result).toContain('Unexpected error');
+    expect(result).toContain('Error updating gateway');
+    expect(result).toContain('Resource not found.');
   });
 });
 
@@ -254,7 +373,7 @@ describe('delete', () => {
 
     expect(process.exitCode ?? 0).toBe(0);
     expect(result).toContain('Deletion cancelled');
-    expect(gatewayMocks.instance['deleteGateway']).not.toHaveBeenCalled();
+    expect(controlPlaneMocks.client.deleteCoreGateway).not.toHaveBeenCalled();
   });
 
   it('deletes the gateway when confirmed', async () => {
@@ -263,13 +382,15 @@ describe('delete', () => {
     const result = await runGateway(['delete', 'test-id']);
 
     expect(process.exitCode ?? 0).toBe(0);
-    expect(gatewayMocks.instance['deleteGateway']).toHaveBeenCalledTimes(1);
+    expect(controlPlaneMocks.client.deleteCoreGateway).toHaveBeenCalledTimes(1);
+    const request = controlPlaneMocks.client.deleteCoreGateway.mock.calls[0]![0];
+    expect(request.gatewayId).toBe('test-id');
     expect(result).toContain('Gateway deleted successfully');
   });
 
   it('reports an unexpected error', async () => {
     readlineMocks.answer = 'y';
-    gatewayMocks.instance['deleteGateway'].mockRejectedValue(new Error('Unexpected error'));
+    controlPlaneMocks.client.deleteCoreGateway.mockRejectedValue(new Error('Unexpected error'));
 
     const result = await runGateway(['delete', 'test-id']);
 
@@ -283,37 +404,40 @@ describe('get', () => {
     const result = await runGateway(['get', 'test-id']);
 
     expect(process.exitCode ?? 0).toBe(0);
-    expect(gatewayMocks.instance['getGateway']).toHaveBeenCalledTimes(1);
+    expect(controlPlaneMocks.client.showCoreGateway).toHaveBeenCalledTimes(1);
     expect(result).toContain('Gateway details');
   });
 
-  it('reports an error response with error fields', async () => {
-    gatewayMocks.instance['getGateway'].mockResolvedValue(
-      errorResult({ error_code: '400', error_msg: 'Bad request' }),
+  it('prints the response body without the transport status', async () => {
+    controlPlaneMocks.client.showCoreGateway.mockResolvedValue(
+      okResponse({ gateway_id: 'test-id', name: 'gateway' }),
     );
 
     const result = await runGateway(['get', 'test-id']);
 
+    expect(result).toContain('"gateway_id": "test-id"');
+    expect(result).not.toContain('httpStatusCode');
+  });
+
+  it('reports an error response with error fields', async () => {
+    controlPlaneMocks.client.showCoreGateway.mockRejectedValue(
+      serviceError(400, '400', 'Bad request'),
+    );
+
+    const result = await runGateway(['get', 'test-id']);
+
+    expect(process.exitCode ?? 0).toBe(1);
     expect(result).toContain('Error getting gateway');
     expect(result).toContain('400');
     expect(result).toContain('Bad request');
   });
 
-  it('reports an error response without error fields', async () => {
-    gatewayMocks.instance['getGateway'].mockResolvedValue(
-      errorResult({ message: 'Unknown error' }, 'Connection failed'),
-    );
-
-    const result = await runGateway(['get', 'test-id']);
-
-    expect(result).toContain('Error getting gateway');
-  });
-
   it('reports an unexpected error', async () => {
-    gatewayMocks.instance['getGateway'].mockRejectedValue(new Error('Unexpected error'));
+    controlPlaneMocks.client.showCoreGateway.mockRejectedValue(new Error('Unexpected error'));
 
     const result = await runGateway(['get', 'test-id']);
 
+    expect(process.exitCode ?? 0).toBe(1);
     expect(result).toContain('Unexpected error');
   });
 });
@@ -323,13 +447,13 @@ describe('list', () => {
     const result = await runGateway(['list']);
 
     expect(process.exitCode ?? 0).toBe(0);
-    expect(gatewayMocks.instance['listGateways']).toHaveBeenCalledTimes(1);
+    expect(controlPlaneMocks.client.listCoreGateways).toHaveBeenCalledTimes(1);
     expect(result).toContain('Total gateways');
   });
 
-  it('passes the filters', async () => {
-    gatewayMocks.instance['listGateways'].mockResolvedValue(
-      okResult({ total: 1, gateways: [{ name: 'test' }] }),
+  it('passes the filters as generated request fields', async () => {
+    controlPlaneMocks.client.listCoreGateways.mockResolvedValue(
+      okResponse({ total: 1, gateways: [{ name: 'test' }] }),
     );
 
     await runGateway([
@@ -344,11 +468,14 @@ describe('list', () => {
       'key1,key2',
     ]);
 
-    const options = gatewayMocks.instance['listGateways'].mock.calls[0]![0];
-    expect(options['name']).toBe('test');
-    expect(options['limit']).toBe(10);
-    expect(options['offset']).toBe(0);
-    expect(options['tagKeyExists']).toEqual(['key1', 'key2']);
+    const request = controlPlaneMocks.client.listCoreGateways.mock.calls[0]![0];
+    expect(request.name).toBe('test');
+    expect(request.limit).toBe(10);
+    expect(request.offset).toBe(0);
+    expect(request.tagKeyExists).toEqual(['key1', 'key2']);
+    // Unset filters are not serialized as empty query parameters.
+    expect(JSON.parse(JSON.stringify(request))).not.toHaveProperty('status');
+    expect(JSON.parse(JSON.stringify(request))).not.toHaveProperty('gateway_id');
   });
 
   it('rejects a negative offset', async () => {
@@ -380,7 +507,7 @@ describe('list', () => {
   });
 
   it('reports an unexpected error', async () => {
-    gatewayMocks.instance['listGateways'].mockRejectedValue(new Error('Unexpected error'));
+    controlPlaneMocks.client.listCoreGateways.mockRejectedValue(new Error('Unexpected error'));
 
     const result = await runGateway(['list']);
 
@@ -399,7 +526,15 @@ describe('create-target', () => {
     ]);
 
     expect(process.exitCode ?? 0).toBe(0);
-    expect(gatewayMocks.instance['createGatewayTarget']).toHaveBeenCalledTimes(1);
+    expect(controlPlaneMocks.client.createCoreGatewayTarget).toHaveBeenCalledTimes(1);
+
+    const request = controlPlaneMocks.client.createCoreGatewayTarget.mock.calls[0]![0];
+    expect(request.gatewayId).toBe('test-gateway-id');
+    expect(request.body.targetConfiguration).toEqual({ type: 'http' });
+    expect(request.body.credentialProviderConfiguration).toEqual({
+      credential_provider_type: 'none',
+    });
+    expect(request.body.name).toMatch(/^target-.{8}$/);
     expect(result).toContain('Target created successfully');
   });
 
@@ -416,7 +551,9 @@ describe('create-target', () => {
   });
 
   it('reports an unexpected error', async () => {
-    gatewayMocks.instance['createGatewayTarget'].mockRejectedValue(new Error('Unexpected error'));
+    controlPlaneMocks.client.createCoreGatewayTarget.mockRejectedValue(
+      new Error('Unexpected error'),
+    );
 
     const result = await runGateway([
       'create-target',
@@ -441,8 +578,20 @@ describe('update-target', () => {
     ]);
 
     expect(process.exitCode ?? 0).toBe(0);
-    expect(gatewayMocks.instance['updateGatewayTarget']).toHaveBeenCalledTimes(1);
+    expect(controlPlaneMocks.client.updateCoreGatewayTarget).toHaveBeenCalledTimes(1);
+
+    const request = controlPlaneMocks.client.updateCoreGatewayTarget.mock.calls[0]![0];
+    expect(request.gatewayId).toBe('test-gateway-id');
+    expect(request.targetId).toBe('test-target-id');
+    expect(request.body.name).toBe('updated-target');
     expect(result).toContain('Target updated successfully');
+  });
+
+  it('requires at least one update field', async () => {
+    const result = await runGateway(['update-target', 'test-gateway-id', 'test-target-id']);
+
+    expect(result).toContain('At least one parameter must be provided for update');
+    expect(controlPlaneMocks.client.updateCoreGatewayTarget).not.toHaveBeenCalled();
   });
 
   it('reports invalid JSON', async () => {
@@ -459,7 +608,9 @@ describe('update-target', () => {
   });
 
   it('reports an unexpected error', async () => {
-    gatewayMocks.instance['updateGatewayTarget'].mockRejectedValue(new Error('Unexpected error'));
+    controlPlaneMocks.client.updateCoreGatewayTarget.mockRejectedValue(
+      new Error('Unexpected error'),
+    );
 
     const result = await runGateway([
       'update-target',
@@ -482,7 +633,7 @@ describe('delete-target', () => {
 
     expect(process.exitCode ?? 0).toBe(0);
     expect(result).toContain('Deletion cancelled');
-    expect(gatewayMocks.instance['deleteGatewayTarget']).not.toHaveBeenCalled();
+    expect(controlPlaneMocks.client.deleteCoreGatewayTarget).not.toHaveBeenCalled();
   });
 
   it('deletes the target when confirmed', async () => {
@@ -491,13 +642,18 @@ describe('delete-target', () => {
     const result = await runGateway(['delete-target', 'test-gateway-id', 'test-target-id']);
 
     expect(process.exitCode ?? 0).toBe(0);
-    expect(gatewayMocks.instance['deleteGatewayTarget']).toHaveBeenCalledTimes(1);
+    expect(controlPlaneMocks.client.deleteCoreGatewayTarget).toHaveBeenCalledTimes(1);
+    const request = controlPlaneMocks.client.deleteCoreGatewayTarget.mock.calls[0]![0];
+    expect(request.gatewayId).toBe('test-gateway-id');
+    expect(request.targetId).toBe('test-target-id');
     expect(result).toContain('Target deleted successfully');
   });
 
   it('reports an unexpected error', async () => {
     readlineMocks.answer = 'y';
-    gatewayMocks.instance['deleteGatewayTarget'].mockRejectedValue(new Error('Unexpected error'));
+    controlPlaneMocks.client.deleteCoreGatewayTarget.mockRejectedValue(
+      new Error('Unexpected error'),
+    );
 
     const result = await runGateway(['delete-target', 'test-gateway-id', 'test-target-id']);
 
@@ -511,12 +667,15 @@ describe('get-target', () => {
     const result = await runGateway(['get-target', 'test-gateway-id', 'test-target-id']);
 
     expect(process.exitCode ?? 0).toBe(0);
-    expect(gatewayMocks.instance['getGatewayTarget']).toHaveBeenCalledTimes(1);
+    expect(controlPlaneMocks.client.showCoreGatewayTarget).toHaveBeenCalledTimes(1);
+    const request = controlPlaneMocks.client.showCoreGatewayTarget.mock.calls[0]![0];
+    expect(request.gatewayId).toBe('test-gateway-id');
+    expect(request.targetId).toBe('test-target-id');
     expect(result).toContain('Target details');
   });
 
   it('reports an unexpected error', async () => {
-    gatewayMocks.instance['getGatewayTarget'].mockRejectedValue(new Error('Unexpected error'));
+    controlPlaneMocks.client.showCoreGatewayTarget.mockRejectedValue(new Error('Unexpected error'));
 
     const result = await runGateway(['get-target', 'test-gateway-id', 'test-target-id']);
 
@@ -530,7 +689,11 @@ describe('list-targets', () => {
     const result = await runGateway(['list-targets', 'test-gateway-id']);
 
     expect(process.exitCode ?? 0).toBe(0);
-    expect(gatewayMocks.instance['listGatewayTargets']).toHaveBeenCalledTimes(1);
+    expect(controlPlaneMocks.client.listCoreGatewayTargets).toHaveBeenCalledTimes(1);
+    const request = controlPlaneMocks.client.listCoreGatewayTargets.mock.calls[0]![0];
+    expect(request.gatewayId).toBe('test-gateway-id');
+    expect(request.limit).toBe(50);
+    expect(request.offset).toBe(0);
     expect(result).toContain('Total targets');
   });
 
@@ -549,7 +712,9 @@ describe('list-targets', () => {
   });
 
   it('reports an unexpected error', async () => {
-    gatewayMocks.instance['listGatewayTargets'].mockRejectedValue(new Error('Unexpected error'));
+    controlPlaneMocks.client.listCoreGatewayTargets.mockRejectedValue(
+      new Error('Unexpected error'),
+    );
 
     const result = await runGateway(['list-targets', 'test-gateway-id']);
 
@@ -564,7 +729,7 @@ describe('Gateway validation regression', () => {
     async (limit) => {
       await runGateway(['list', '--limit', limit]);
       expect(process.exitCode).toBe(1);
-      expect(gatewayMocks.instance['listGateways']).not.toHaveBeenCalled();
+      expect(controlPlaneMocks.client.listCoreGateways).not.toHaveBeenCalled();
       process.exitCode = 0;
     },
   );
@@ -573,7 +738,7 @@ describe('Gateway validation regression', () => {
     async (configuration) => {
       await runGateway(['create', '--protocol-configuration', configuration]);
       expect(process.exitCode).toBe(1);
-      expect(gatewayMocks.instance['createGateway']).not.toHaveBeenCalled();
+      expect(controlPlaneMocks.client.createCoreGateway).not.toHaveBeenCalled();
       process.exitCode = 0;
     },
   );
