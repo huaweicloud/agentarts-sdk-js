@@ -164,23 +164,27 @@ test('strategy types match the backend vocabulary', () => {
   ]);
 });
 
-test('no absolute machine path is baked into the sources', async () => {
-  // The resolver may legitimately *find* a path on this machine; what must not
-  // ship is a personal absolute path written into the code.
-  const root = new URL('../../../../packages/dsh-agentarts-memory/src/', import.meta.url);
-  const files: URL[] = [];
-  const walk = async (directory: URL): Promise<void> => {
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
-      const entryUrl = new URL(`${entry.name}${entry.isDirectory() ? '/' : ''}`, directory);
-      if (entry.isDirectory()) await walk(entryUrl);
-      else if (entry.name.endsWith('.ts')) files.push(entryUrl);
+test('plugin sources, docs, examples and tests are free of local environment references', async () => {
+  const root = new URL('../../../../', import.meta.url);
+  const privateProject = ['memory', 'design'].join('-');
+  const homePath = /(?:\/(?:home|Users)\/|[A-Za-z]:[\\/]+Users[\\/]+)[^\s"'\/\\]+[\\/]/i;
+  const check = async (path: string): Promise<void> => {
+    const content = await readFile(new URL(path, root), 'utf8');
+    if (content.includes(privateProject) || homePath.test(content)) {
+      assert.fail(`Local environment reference in ${path}`);
     }
   };
-  await walk(root);
-  for (const file of files) {
-    const text = await readFile(file, 'utf8');
-    assert.ok(!text.includes('/Users/'), `${file.pathname} must not contain an absolute home path`);
-  }
+  const walk = async (path: string): Promise<void> => {
+    const entries = await readdir(new URL(path, root), { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || ['node_modules', 'dist'].includes(entry.name)) continue;
+      if (entry.isDirectory()) await walk(path + entry.name + '/');
+      else if (entry.isFile() && !entry.name.endsWith('.tgz')) await check(path + entry.name);
+    }
+  };
+  await walk('packages/dsh-agentarts-memory/');
+  await walk('tests/unit/dsh/');
+  await check('tests/smoke/dsh-memory-http.test.mjs');
 });
 
 test('the bundle selects persistence through its Loader expression and ships the linked documentation', async () => {

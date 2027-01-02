@@ -1,6 +1,5 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
-import { Context } from '@deepseek-ai/cordis';
 
 import {
   createRecallMessage,
@@ -14,7 +13,6 @@ import {
   createDshCodec,
   type DshEvent,
 } from '../../../../packages/dsh-agentarts-memory/src/persistence/message-codec.js';
-import { DshSessionPersistence } from '../../../../packages/dsh-agentarts-memory/src/persistence/session-persistence.js';
 import { SessionIdentities } from '../../../../packages/dsh-agentarts-memory/src/shared/identity.js';
 import { SessionStoreError } from '../../../../packages/dsh-agentarts-memory/src/shared/session-store-error.js';
 import {
@@ -40,12 +38,11 @@ import {
   unavailable,
   userText,
   type Payload,
-  type TestContext,
 } from './append-fixture.js';
 
 // Guards for the extraction toggle on the append path: eligibility, the
 // whitelist, per-instance isolation, frozen eligibility across live switches
-// and retries, provider-mode actor checks, and replay. Split out of the
+// and retries, fixed writer identity, and replay. Split out of the
 // append-queue suite; both share the append-fixture store and mount.
 
 const record = (seq: number, data?: Record<string, unknown>): DshEvent =>
@@ -372,100 +369,40 @@ test('a retained batch keeps its original eligibility across the retry', async (
   await queue.close();
 });
 
-// ---------------------------------------------------- idle batching window
-
-test('live extraction checks the exact session actor before batching', async (t) => {
+test('appends use the writer identity and the extraction settings at reception', async (t) => {
   const store = memoryStore({ header });
-  const ctx = new Context();
-  t.onTestFinished(() => ctx.fiber.dispose());
-  const session = { id };
-  // The mock memoryIdentity binding flips per event, exactly like a host
-  // revoking or re-pointing a session between turns.
-  let actor: string | null = 'owner';
-  const identities = new SessionIdentities({
+  const toggle = liveToggle();
+  const resolutions: string[] = [];
+  const identity = new SessionIdentities({
     mode: 'provider',
-    actorId: 'ignored-in-provider-mode',
+    actorId: 'unused',
     assistantId: 'bot',
     provider: {
-      resolve: async (sessionId: string) =>
-        sessionId === id && actor !== null ? { actorId: actor, assistantId: 'bot' } : undefined,
+      async resolve(sessionId) {
+        resolutions.push(sessionId);
+        return { actorId: 'owner' };
+      },
     },
   });
-  await ctx.plugin(
-    DshSessionPersistence,
-    new SessionJournal(store, createDshCodec(), {
-      extractEnabled: true,
-      identity: identities,
-      appendDebounceMs: 0,
-    }),
-  );
-  const mounted = ctx as unknown as TestContext;
-  const handle = await mounted.sessionPersistence.create(header);
-  actor = 'different';
-  mounted.emit('session/event', session, liveUser(0));
-  actor = null;
-  mounted.emit('session/event', session, liveToolCall(1));
-  actor = 'owner';
-  mounted.emit('session/event', session, liveUser(2));
+  const ctx = await mount(t, store, { ...toggle.options, identity });
+  const handle = await ctx.sessionPersistence.create(header);
+  assert.deepEqual(resolutions, [id]);
+  await handle.append([liveUser(0)]);
+  toggle.set(false);
+  ctx.emit('session/event', { id }, liveUser(1));
+  toggle.set(true);
+  ctx.emit('session/event', { id }, liveUser(2));
   await handle.flush();
-  assert.deepEqual(rowFlags(store.line(id)), [true, true, false]);
-  assert.deepEqual(rowIds(store.line(id)), ['hmsg-0', 'hmsg-1', 'hmsg-2']);
-  // The rows keep the writer's fixed identity regardless of the flips above.
+  ctx.emit('session/event', { id }, liveUser(3));
+  await handle.close();
+
+  assert.deepEqual(resolutions, [id]);
+  assert.deepEqual(rowFlags(store.line(id)), [false, true, false, false]);
+  assert.deepEqual(rowIds(store.line(id)), ['hmsg-0', 'hmsg-1', 'hmsg-2', 'hmsg-3']);
   for (const row of store.line(id).rows) {
     assert.equal(row.actor_id, 'owner');
     assert.equal(row.assistant_id, 'bot');
   }
-});
-
-test('a binding restored after a refused row never reopens it', async (t) => {
-  const store = memoryStore({ header });
-  const ctx = new Context();
-  t.onTestFinished(() => ctx.fiber.dispose());
-  const session = { id };
-  // The writer is created while the binding matches (owner); the binding then
-  // points elsewhere at the refused row's reception, returns to the owner
-  // before the flush, and the master switch dips off in the same flight.
-  let actor: string | null = 'owner';
-  let enabled = true;
-  const identities = new SessionIdentities({
-    mode: 'provider',
-    actorId: 'ignored-in-provider-mode',
-    assistantId: 'bot',
-    provider: {
-      resolve: async (sessionId: string) =>
-        sessionId === id && actor !== null ? { actorId: actor, assistantId: 'bot' } : undefined,
-    },
-  });
-  await ctx.plugin(
-    DshSessionPersistence,
-    new SessionJournal(store, createDshCodec(), {
-      extractEnabled: () => enabled,
-      identity: identities,
-      appendDebounceMs: 0,
-    }),
-  );
-  const mounted = ctx as unknown as TestContext;
-  const handle = await mounted.sessionPersistence.create(header);
-  // Reception while the binding points at a different actor: the row's
-  // eligibility ceiling latches to "not extractable" there.
-  actor = 'different';
-  mounted.emit('session/event', session, liveUser(0));
-  // The binding and the master switch both return to permissive before the
-  // flush: neither can retroactively release the refused row.
-  actor = 'owner';
-  mounted.emit('session/event', session, liveUser(1));
-  // And an append accepted while the switch is off stays skipped even after
-  // the switch comes back on in the same flight.
-  enabled = false;
-  mounted.emit('session/event', session, liveUser(2));
-  enabled = true;
-  await handle.flush();
-  assert.deepEqual(
-    rowFlags(store.line(id)),
-    [true, false, true],
-    'a refused row and an off-switch row stay skipped; only the healthy row extracts',
-  );
-  await handle.close();
 });
 
 test('a recalled block survives live DSH validation and replay without becoming user input', async (t) => {
@@ -497,11 +434,11 @@ test('a recalled block survives live DSH validation and replay without becoming 
   assert.deepEqual(events[0].data, recalled);
 });
 
-test('provider mode never confirms a foreign actor in a receipt or its recovery page', async () => {
+test.each(['static', 'provider'] as const)('%s mode rejects a foreign receipt and recovery page', async (mode) => {
   const store = memoryStore({ header });
   const identity = new SessionIdentities({
-    mode: 'provider',
-    actorId: 'ignored',
+    mode,
+    actorId: 'owner',
     assistantId: 'bot',
     provider: { resolve: async () => ({ actorId: 'owner' }) },
   });

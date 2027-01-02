@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { AgentArtsMemoryClient } from '../../../../packages/dsh-agentarts-memory/src/shared/agentarts-memory-client.js';
 import { DshSessionPersistence } from '../../../../packages/dsh-agentarts-memory/src/persistence/session-persistence.js';
 import type { SessionJournal } from '../../../../packages/dsh-agentarts-memory/src/persistence/journal.js';
+import { makeSession } from './session.js';
 import { startStub } from './stub.js';
 import { apply, Config, type DshConfig } from '../../../../packages/dsh-agentarts-memory/src/index.js';
 import { makeCtx, configured, userMessage } from './plugin-fixture.js';
@@ -324,6 +325,89 @@ function withSessionHistory() {
   });
   return made;
 }
+
+test('source sessions survive auto recall and dedup only when history is available', async (t) => {
+  const stub = await startStub({
+    responseFor(_url, body) {
+      const preference = body.strategy_type === 'user_preference';
+      return { records: [{
+        record: {
+          id: preference ? 'p' : 't',
+          content: preference ? 'reply in English' : 'build with pnpm',
+          strategy_type: preference ? 'user_preference' : 'semantic',
+          session_id: preference ? 'preference-source' : 'task-source',
+        },
+        score: 0.9,
+      }] };
+    },
+  });
+  t.onTestFinished(stub.close);
+  for (const enabled of [true, false]) {
+    const { ctx, log } = withSessionHistory();
+    await apply(ctx, configured(stub.url, {
+      recall: { mode: 'auto', minQueryChars: 1, preferenceTokenBudget: 120 },
+      tools: { enabled },
+    }));
+    const { session, append } = makeSession();
+    const agent = { session };
+    const result = await log.listeners[0].handler({ agent, step: 1 }, async () => ({
+      kind: 'enter', messages: [userMessage('check build')],
+    }));
+    const injected = result.messages[0];
+    const text = injected.content[0].text;
+    assert.match(text, /reply in English/);
+    assert.match(text, /build with pnpm/);
+    if (!enabled) {
+      assert.doesNotMatch(text, /session_id=/);
+      continue;
+    }
+    assert.match(text, /\[session_id=preference-source\] reply in English/);
+    assert.match(text, /\[session_id=task-source\] build with pnpm/);
+    for (const ref of injected.source.memories) {
+      const body = text.slice(ref.start + ref.presentation.contentOffset, ref.end);
+      assert.equal(body, ref.id === 'p' ? 'reply in English' : 'build with pnpm');
+    }
+    append('user/message', injected);
+    const search = await log.tools[0]!.execute({ query: 'check build' }, { agent });
+    assert.deepEqual(search, { total: 1, already_in_context: 1, results: [] });
+  }
+});
+
+test('explicit memory search cleans the wire query and rejects a sensitive-only query', async (t) => {
+  const stub = await startStub();
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx();
+  await apply(ctx, configured(stub.url));
+  const tool = log.tools[0]!;
+  await assert.rejects(tool.execute({ query: 'api_key=example' }, {}), /empty/);
+  await tool.execute({ query: 'check build\napi_key=example' }, {});
+  assert.equal(stub.requests.length, 1);
+  assert.match(stub.requests[0]!.body.query, /check build/);
+  assert.doesNotMatch(stub.requests[0]!.body.query, /example/);
+});
+
+test('disabled tools discard in-flight search results and refuse stale history calls', async (t) => {
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  const search = vi.spyOn(AgentArtsMemoryClient.prototype, 'searchMemories')
+    .mockImplementation(async () => {
+      await blocked;
+      return { records: [] };
+    });
+  t.onTestFinished(() => { release(); search.mockRestore(); });
+  const { ctx, log, configChanged } = withSessionHistory();
+  const endpoint = 'http://127.0.0.1:1';
+  const config = configured(endpoint);
+  await apply(ctx, config);
+  const [tool, , history] = log.tools;
+  const pending = tool!.execute({ query: 'check build' }, {});
+  await vi.waitFor(() => assert.equal(search.mock.calls.length, 1));
+  config.memory = configured(endpoint, { tools: { enabled: false } }).memory;
+  configChanged([['memory', 'tools', 'enabled']]);
+  release();
+  await assert.rejects(pending, { code: 'aborted' });
+  await assert.rejects(history!.execute({ query: 'check build' }, {}), { code: 'aborted' });
+});
 
 test('recall.mode tool guides search through the tool description without a prompt section', async () => {
   const { ctx, log } = makeCtx();

@@ -33,3 +33,9 @@ export async function within<T>(work: Promise<T>, signal: AbortSignal): Promise<
     signal.removeEventListener('abort', abort);
   }
 }
+
+/** A tool can outlive its registration if a setting changes during execution. */
+export function toolDeadline(timeoutMs: number, scope: AbortSignal, host?: AbortSignal): AbortSignal {
+  const limit = AbortSignal.timeout(timeoutMs);
+  return AbortSignal.any(host ? [scope, host, limit] : [scope, limit]);
+}

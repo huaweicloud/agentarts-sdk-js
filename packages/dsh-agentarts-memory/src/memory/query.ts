@@ -14,21 +14,17 @@
  * @module dsh-agentarts-memory/memory/query
  */
 
+import {
+  hasCredentialLikeContent,
+  hasQuerySignal,
+  PRIVATE_KEY_BEGIN,
+  PRIVATE_KEY_END,
+  redactSensitiveQuery,
+} from '../shared/query-privacy.js';
+
 /** The AgentArts search-query length limit, in UTF-16 units. */
 export const MAX_QUERY_CHARS = 2000;
 
-/**
- * Credential-assignment shapes: a secret keyword actually being *assigned*
- * (`password=…`, `API_KEY: …`), the Huawei Cloud IAM credential variables this
- * repo's SDK reads (`HUAWEICLOUD_SDK_AK/SK=…`), an Authorization header, a
- * bearer blob, or a private-key block. The bare keyword alone never matches —
- * "优化 token 消耗" and "请检查 auth 模块报错" are ordinary task text and must
- * survive.
- */
-const SENSITIVE_LINE =
-  /(?:(?:\b|_)(?:password|passwd|passphrase|secret|token|api[-_]?key|access[-_]?key|credentials?|aws_access_key_id|authorization|huaweicloud_sdk_ak|huaweicloud_sdk_sk)\b|密码|口令|密钥|凭证)["']?\s*[:=：]|\bbearer\s+\S+|AKID[\w-]{10,}/i;
-const PRIVATE_KEY_BEGIN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i;
-const PRIVATE_KEY_END = /-----END [A-Z0-9 ]*PRIVATE KEY-----/i;
 /** Opaque blobs: long base64/hex runs are never signal. */
 const BLOB_LINE = /^[A-Za-z0-9+/=_-]{40,}$/;
 /** Install progress, timings and spinners. */
@@ -51,7 +47,7 @@ const FOLLOWUP_ZH =
 
 /** English follow-up cues, case-insensitive, punctuation stripped before matching. */
 const FOLLOWUP_EN =
-  /^(?:continue|go on|keep going|next|again|try again|once more|still (?:not )?(?:working|broken|failing|fails|wrong|no luck)|not working|no luck|it (?:still )?(?:fails|failed|errors|crashes))$/;
+  /^(?:continue|go on|keep going|next|again|try again|once more|still (?:not working|broken|failing|fails|wrong|no luck)|not working|no luck|it (?:still )?(?:fails|failed|errors|crashes))$/;
 
 /**
  * Whether a short admitted input is an explicit follow-up on the current task
@@ -94,7 +90,7 @@ export function truncateByCodePoints(text: string, max: number = MAX_QUERY_CHARS
 }
 
 function safe(line: string): boolean {
-  return !SENSITIVE_LINE.test(line) && !BLOB_LINE.test(line) && !NOISY_LINE.test(line);
+  return !hasCredentialLikeContent(line) && !BLOB_LINE.test(line) && !NOISY_LINE.test(line);
 }
 
 /** Split into trimmed, de-duplicated, safe lines in original order. */
@@ -111,9 +107,14 @@ function cleanLines(raw: string): string[] {
       continue;
     }
     const trimmed = line.replace(/\s+/g, ' ').trim();
-    if (trimmed === '' || seen.has(trimmed) || !safe(trimmed)) continue;
-    seen.add(trimmed);
-    lines.push(trimmed);
+    if (trimmed === '' || !safe(trimmed)) continue;
+    // Redact paths and credentials that survive the line-level filter. A
+    // line that held nothing but a secret is dropped rather than searched.
+    const redacted = redactSensitiveQuery(trimmed);
+    if (redacted !== trimmed && !hasQuerySignal(redacted)) continue;
+    if (redacted === '' || seen.has(redacted)) continue;
+    seen.add(redacted);
+    lines.push(redacted);
   }
   return lines;
 }
@@ -151,4 +152,26 @@ export function composeQuery(raw: string): string {
   if (/[\uDC00-\uDFFF]/.test(reduced[tail]!)) tail++;
   const suffix = separator + reduced.slice(tail);
   return truncateByCodePoints(reduced, MAX_QUERY_CHARS - suffix.length) + suffix;
+}
+
+/**
+ * Clean a query passed to an explicit tool (memory search / session history).
+ *
+ * Unlike {@link composeQuery}, explicit queries keep their original wording,
+ * whitespace, line structure and case: only sensitive fragments (user home
+ * path prefixes, credentials, authenticated URLs, private keys) are redacted,
+ * and the shared UTF-16 cap is applied after redaction so a secret is never
+ * truncated into a misleading fragment. Returns an empty string when nothing
+ * but sensitive material remains, so callers can reject the parameter instead
+ * of searching for a placeholder.
+ *
+ * @param raw - the caller-supplied tool query
+ */
+export function cleanToolQuery(raw: string): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (trimmed === '') return '';
+  const redacted = redactSensitiveQuery(trimmed);
+  if (redacted !== trimmed && !hasQuerySignal(redacted)) return '';
+  return truncateByCodePoints(redacted, MAX_QUERY_CHARS);
 }

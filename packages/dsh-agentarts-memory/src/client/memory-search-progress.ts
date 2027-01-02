@@ -1,8 +1,7 @@
+import { MEMORY_SEARCH_TOOL, SESSION_HISTORY_TOOL_NAME } from '../shared/tool-names.js';
 import { boundRecallProgressQuery } from '../shared/recall-progress.js';
 
 export const MEMORY_SEARCH_PROGRESS_KIND = 'agentarts-memory-search-progress';
-const MEMORY_SEARCH_TOOL = 'huawei_memory_search';
-const SESSION_HISTORY_TOOL = 'huawei_session_history';
 
 export interface MemorySearchProgressData {
   readonly id: string;
@@ -45,7 +44,7 @@ function claim(id: string | undefined, role: 'start' | 'update') {
 }
 
 function isRecallTool(name: unknown): boolean {
-  return name === MEMORY_SEARCH_TOOL || name === SESSION_HISTORY_TOOL;
+  return name === MEMORY_SEARCH_TOOL || name === SESSION_HISTORY_TOOL_NAME;
 }
 
 function searchQueries(args: unknown): readonly string[] {

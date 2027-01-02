@@ -1064,6 +1064,56 @@ test('a cached preference never blocks a newer same-id task hit (cross-lane vers
   assert.equal(third.messages.length, 1);
 });
 
+test('turning off recall cancels an admitted search even if the backend ignores abort', async (t) => {
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  const search = vi.spyOn(AgentArtsMemoryClient.prototype, 'searchMemories')
+    .mockImplementation(async () => {
+      await blocked;
+      return { records: [{ record: RECORD, score: 0.9 }] };
+    });
+  t.onTestFinished(() => { release(); search.mockRestore(); });
+  const { ctx, log, configChanged } = makeCtx();
+  const endpoint = 'http://127.0.0.1:1';
+  const config = configured(endpoint, {
+    recall: { mode: 'auto', minQueryChars: 1, preferenceTokenBudget: 0, timeoutMs: 5000 },
+  });
+  await apply(ctx, config);
+  const decision = { kind: 'enter', messages: [userMessage('check build')] };
+  const pending = log.listeners[0].handler({ step: 1 }, async () => decision);
+  await vi.waitFor(() => assert.equal(search.mock.calls.length, 1));
+  config.memory = configured(endpoint, { enabled: false }).memory;
+  configChanged([['memory', 'enabled']]);
+  assert.equal(search.mock.calls[0]![1]?.aborted, true);
+  release();
+  assert.equal(await pending, decision);
+  assert.deepEqual(log.warns, []);
+});
+
+test('malformed search results are never cached as misses or echoed to the model', async (t) => {
+  let malformed = true;
+  const stub = await startStub({
+    responseFor: () => malformed
+      ? { unexpected: 'private upstream text' }
+      : { records: [{ record: RECORD, score: 0.9 }] },
+  });
+  t.onTestFinished(stub.close);
+  const { ctx, log } = makeCtx();
+  await apply(ctx, configured(stub.url, {
+    recall: { mode: 'auto', minQueryChars: 1, preferenceTokenBudget: 0 },
+  }));
+  const decision = { kind: 'enter', messages: [userMessage('check build')] };
+  const recall = () => log.listeners[0].handler({ step: 1 }, async () => decision);
+  assert.equal(await recall(), decision);
+  await assert.rejects(log.tools[0]!.execute({ query: 'check build' }, {}), {
+    code: 'request', message: /unexpected response format/,
+  });
+  assert.doesNotMatch(log.warns.join(' '), /private upstream text/);
+  malformed = false;
+  assert.match((await recall()).messages[0].content[0].text, /TypeScript/);
+  assert.equal(stub.requests.length, 3);
+});
+
 test('a stalled task search preserves a timely preference under the same deadline', async (t) => {
   const search = vi
     .spyOn(AgentArtsMemoryClient.prototype, 'searchMemories')
@@ -1107,11 +1157,17 @@ test('a stalled initial identity lookup cannot block the step', async (t) => {
       memory: { recall: { mode: 'auto', timeoutMs: 100, minQueryChars: 1 } },
     }) as DshConfig,
   );
+  const hook = log.listeners[0].handler;
+  const payload = { step: 1, agent: { session: { id: 's1' } } };
+  const systemOnly = {
+    kind: 'enter',
+    messages: [{ ...userMessage('runtime context'), source: { kind: 'system' } }],
+  };
+  assert.equal(await hook(payload, async () => systemOnly), systemOnly);
+  assert.equal(resolve.mock.calls.length, 0, 'no identity lookup without user input');
+
   const decision = { kind: 'enter', messages: [userMessage('检查构建')] };
-  const result = await log.listeners[0].handler(
-    { step: 1, agent: { session: { id: 's1' } } },
-    async () => decision,
-  );
+  const result = await hook(payload, async () => decision);
   assert.equal(result, decision);
   assert.equal(resolve.mock.calls.length, 1);
   assert.equal(stub.requests.length, 0);

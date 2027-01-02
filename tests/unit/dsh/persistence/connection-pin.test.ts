@@ -158,7 +158,6 @@ function switchingStore() {
     async appendMessages(
       sessionId: string,
       body: Record<string, unknown>,
-      _checkIdentity?: unknown,
       connection?: PinnedConnection,
     ) {
       const spaceName = dispatch(connection);

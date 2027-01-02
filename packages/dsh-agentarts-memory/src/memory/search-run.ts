@@ -75,7 +75,7 @@ export function createSearch(
       const payload = await within(client.searchMemories(body, signal, backend.target), signal);
       signal.throwIfAborted();
       assertCurrent(client, backend);
-      const hits = normalizeSearchResponse(payload);
+      const hits = normalizeSearchResponse(payload, identity);
       outcome = { kind: 'success' };
       return hits;
     } catch (error) {

@@ -2,6 +2,7 @@ import { test } from 'vitest';
 import assert from 'node:assert/strict';
 
 import {
+  cleanToolQuery,
   composeQuery,
   isExplicitFollowUp,
   MAX_QUERY_CHARS,
@@ -179,4 +180,113 @@ test('a long sequence of diagnostic lines leaves room for the final user constra
   const query = composeQuery('检查构建\n' + logs + '\n仅修改插件配置');
   assert.ok(query.length <= MAX_QUERY_CHARS && query.isWellFormed());
   assert.match(query, /仅修改插件配置$/);
+});
+
+test('English "still working" is not misread as a failed-follow-up cue', () => {
+  assert.equal(isExplicitFollowUp('still working'), false);
+  assert.equal(isExplicitFollowUp('Still working.'), false);
+  // Real failure follow-ups still inherit the previous task.
+  assert.equal(isExplicitFollowUp('still not working'), true);
+  assert.equal(isExplicitFollowUp('still broken'), true);
+});
+
+// Synthetic paths exercise each platform without embedding a developer home.
+const unixRoot = '/home';
+const macRoot = '/Users';
+const windowsRoot = 'C:\\Users';
+
+test('automatic queries strip user home prefixes but keep relative paths and task text', () => {
+  assert.equal(
+    composeQuery(`修复 ${unixRoot}/alice/project/src/parser.ts 的构建\n看看 packages/app/src/parser.ts`),
+    '修复 ~/project/src/parser.ts 的构建\n看看 packages/app/src/parser.ts',
+  );
+  assert.equal(composeQuery(`处理 ${macRoot}/bob/App/main.ts 报错`), '处理 ~/App/main.ts 报错');
+  assert.equal(
+    composeQuery(`打开 ${windowsRoot}\\carol\\work\\app.ts 检查`),
+    '打开 ~\\work\\app.ts 检查',
+  );
+  assert.equal(
+    composeQuery('查看 https://example.com/home/page 文档'),
+    '查看 https://example.com/home/page 文档',
+  );
+  const hosts = composeQuery(
+    `${unixRoot}/alice/proj/a.ts\n${macRoot}/bob/proj/a.ts\nC:${macRoot}/carol/proj/a.ts`,
+  );
+  assert.doesNotMatch(hosts, /alice|bob|carol|\/home\/|\/Users\/|C:\/Users/i);
+});
+
+test('automatic queries redact authenticated URLs and command-line secrets', () => {
+  const url = composeQuery('排查 https://alice:s3cr3tPass@example.com/api 报错');
+  assert.equal(url, '排查 https://[redacted]@example.com/api 报错');
+  assert.equal(composeQuery('https://alice:s3cr3tPass@example.com/api'), '');
+  assert.equal(
+    composeQuery('查看 https://example.com/cb?signature=sigvalue123&x=1 说明'),
+    '查看 https://example.com/cb?signature=[redacted]&x=1 说明',
+  );
+  const withToken = composeQuery('inspect https://example.com/?token=sampleValue&x=1 please');
+  assert.match(withToken, /inspect .*x=1 please/);
+  assert.doesNotMatch(withToken, /sampleValue/);
+  const cli = composeQuery('mysql --password hunter2 --host db 连接失败');
+  assert.ok(cli.includes('连接失败'));
+  assert.doesNotMatch(cli, /hunter2/);
+  assert.equal(composeQuery('--token abc123'), '');
+  const paired = composeQuery('curl -u alice:s3cr3tPass https://api.example.com/health');
+  assert.doesNotMatch(paired, /alice|s3cr3tPass/);
+  assert.ok(paired.includes('api.example.com'));
+  const short = composeQuery('mysql -pSecret123 db');
+  assert.doesNotMatch(short, /Secret123/);
+  assert.equal(composeQuery('Bearer eyJhbGciOi.payload.sig'), '');
+  assert.equal(composeQuery('密码: hunter2'), '');
+  assert.equal(
+    composeQuery('排查 ghp_abcdefghijklmnopqrstuvwxyz012345 报错'),
+    '排查 [redacted] 报错',
+  );
+});
+
+test('cleanToolQuery preserves explicit non-sensitive semantics, redacts sensitive input and caps length', () => {
+  // Ordinary explicit queries are untouched (including internal whitespace).
+  assert.equal(cleanToolQuery('  优化  token   消耗  '), '优化  token   消耗');
+  const relative = '修复 packages/dsh-agentarts-memory/src/memory/query.ts 的构建';
+  assert.equal(cleanToolQuery(relative), relative);
+
+  // User home prefixes are stripped, relative tails and tasks survive.
+  assert.equal(cleanToolQuery(`${unixRoot}/alice/project/src/a.ts 报错`), '~/project/src/a.ts 报错');
+  assert.equal(cleanToolQuery(`${windowsRoot}\\alice\\proj\\a.ts 报错`), '~\\proj\\a.ts 报错');
+
+  // URL credentials, assignments and private keys never reach a search.
+  assert.equal(cleanToolQuery('https://alice:s3cr3tPass@example.com/x'), '');
+  assert.equal(
+    cleanToolQuery('查看 https://example.com/cb?token=abc123&x=1 说明'),
+    '查看 https://example.com/cb?token=[redacted]&x=1 说明',
+  );
+  assert.equal(cleanToolQuery('password=hunter2'), '');
+  assert.equal(cleanToolQuery('--password hunter2'), '');
+  const key = '-----BEGIN PRIVATE KEY-----\nMIIEsecretbody\n-----END PRIVATE KEY-----';
+  assert.equal(cleanToolQuery(key), '');
+  const mixedKey = cleanToolQuery('检查证书\n' + key + '\n定位问题');
+  assert.doesNotMatch(mixedKey, /MIIEsecretbody|BEGIN PRIVATE KEY/);
+  assert.ok(mixedKey.includes('检查证书'));
+  assert.ok(mixedKey.includes('定位问题'));
+  // A headerless DER/OpenSSH private-key body is sensitive too.
+  assert.equal(cleanToolQuery('MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ'), '');
+  const mixedFragment = cleanToolQuery(
+    '排查 MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ 失败',
+  );
+  assert.doesNotMatch(mixedFragment, /MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ/);
+  assert.ok(mixedFragment.includes('排查'));
+  assert.ok(mixedFragment.includes('失败'));
+
+  // A pasted, unfinished command may have a missing closing quote.
+  for (const raw of ['--api-key "sample value', 'api_key="sample value']) {
+    assert.equal(cleanToolQuery(raw), '');
+  }
+
+  // Length cap stays in UTF-16 code units and applies after redaction.
+  const long = cleanToolQuery('a'.repeat(MAX_QUERY_CHARS + 20));
+  assert.equal(long.length, MAX_QUERY_CHARS);
+  const nearBoundary = cleanToolQuery(
+    'x'.repeat(MAX_QUERY_CHARS - 30) + ' https://alice:s3cr3tPass@example.com/x',
+  );
+  assert.ok(nearBoundary.length <= MAX_QUERY_CHARS);
+  assert.doesNotMatch(nearBoundary, /alice|s3cr3tPass/);
 });

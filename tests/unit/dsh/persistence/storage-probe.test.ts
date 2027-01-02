@@ -131,7 +131,7 @@ test('a create timeout permits an independent lookup to confirm absence', async 
 
 test('cancelling after creation does not cancel cleanup', async () => {
   const { run, controller, append, remove } = fixture();
-  append.mockImplementation(async (_, __, ___, ____, signal) => {
+  append.mockImplementation(async (_, __, ___, signal) => {
     controller.abort();
     signal!.throwIfAborted();
   });

@@ -30,30 +30,28 @@ import { randomUUID } from 'node:crypto';
 import type { Session } from '@deepseek-ai/dsh-session';
 import {
   offsetRefs,
-  renderFragments,
-  renderMemory,
   read,
-  memoryKey,
   type MemoryRef,
-  type PositionedFragment,
   type RecallContext,
 } from './context.js';
 
 import type { ResolvedMemoryConfig } from './memory-config.js';
 import type { RecallProgress, RecallRun } from './recall-progress.js';
 import type { MemoryHit, SearchBodyOptions } from './search-shape.js';
+import { fitMemoryBlock, type RenderedBlock } from './recall-render.js';
 import { SearchCache } from './search-cache.js';
 import { SearchCooldown } from './search-throttle.js';
 import { assertCurrent, backendOf, createSearch, type SearchBackend } from './search-run.js';
 import { composeQuery, isExplicitFollowUp, LOOKBACK_LIMIT, LOOKBACK_WINDOW } from './query.js';
-import { PREFERENCE_TOP_K, renderPreferenceBlock, selectPreferences } from './preferences.js';
+import { PREFERENCE_TOP_K, renderPreferenceBlock, recallCandidates } from './preferences.js';
 import { within } from './abort.js';
+import { CHARS_PER_TOKEN } from '../shared/memory-budget.js';
 import { identityKey, type SessionIdentities } from '../shared/identity.js';
 import type { AgentArtsMemoryClient } from '../shared/agentarts-memory-client.js';
 import type { CordisContext } from '../types.js';
 
 /** Rough characters-per-token ratio used for the injection budget (conservative). */
-export const CHARS_PER_TOKEN = 3;
+export { CHARS_PER_TOKEN };
 
 /** Marker that makes injected context recognisable in the transcript. */
 export const RECALL_MARKER = '[AgentArts memory]';
@@ -97,11 +95,7 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 /** Result of {@link renderRecallBlock}: the text plus the hits it contains. */
-export interface RenderedRecall {
-  block: string;
-  included: MemoryHit[];
-  refs: MemoryRef[];
-}
+export type RenderedRecall = RenderedBlock;
 
 /**
  * Concatenate the text of the messages entering this step into one raw query.
@@ -145,7 +139,12 @@ export function extractQuery(messages: unknown): string {
  */
 export function renderRecallBlock(
   hits: unknown,
-  limits: { tokenBudget: number; minScore: number; searchToolAvailable?: boolean },
+  limits: {
+    tokenBudget: number;
+    minScore: number;
+    searchToolAvailable?: boolean;
+    historyAvailable?: boolean;
+  },
 ): RenderedRecall {
   const usable = (Array.isArray(hits) ? hits : [])
     .filter(
@@ -160,7 +159,6 @@ export function renderRecallBlock(
 
   if (usable.length === 0) return { block: '', included: [], refs: [] };
 
-  const budgetChars = Math.max(120, Math.round(limits.tokenBudget * CHARS_PER_TOKEN));
   // Only point at the search tool when it is actually registered: telling the
   // model to call `huawei_memory_search` with tools disabled hands it an
   // instruction the current configuration cannot execute. The relevance
@@ -168,43 +166,7 @@ export function renderRecallBlock(
   const header = `${RECALL_MARKER} Use relevant memories only.${
     limits.searchToolAvailable === false ? '' : ' huawei_memory_search finds more.'
   }`;
-  // The budget caps the WHOLE injected block (RFC 0009: the header, separators
-  // and necessary prompts are deducted first, then entries are selected). The
-  // header never displaces a hit: it is subtracted from the budget up front,
-  // so what remains buys recalled content only.
-  const contentBudget = Math.max(0, budgetChars - header.length - 1);
-  return fitFragments(header, usable, contentBudget);
-}
-
-/**
- * Fit fragments under a character budget, skipping what does not fit.
- *
- * The budget has already been reduced by the header, so the whole rendered
- * block — scaffolding included — stays within the configured token budget.
- * A hit that alone exceeds the remaining budget is still not injected (a
- * truncated memory can mislead); the guarantee is that the budget buys
- * recalled content, never a partially-cut memory.
- */
-function fitFragments(
-  header: string,
-  hits: MemoryHit[],
-  budgetChars: number,
-): RenderedRecall {
-  const fragments: PositionedFragment[] = [];
-  const included: MemoryHit[] = [];
-  let used = 0;
-  for (const hit of hits) {
-    const text = renderMemory(hit);
-    // A hit that does not fit does not end the sweep: shorter, lower-ranked
-    // hits may still fit, and only what is actually written counts as injected.
-    if (used + text.length + 1 > budgetChars) continue;
-    fragments.push({ text, hit });
-    included.push(hit);
-    used += text.length + 1;
-  }
-  if (fragments.length === 0) return { block: '', included: [], refs: [] };
-  const { text, refs } = renderFragments(header, fragments);
-  return { block: text, included, refs };
+  return fitMemoryBlock(header, usable, limits);
 }
 
 /**
@@ -262,6 +224,7 @@ export function createRecallMessage(text: string, refs: readonly MemoryRef[] = [
  * @param progress - optional live publisher of this turn's search activity;
  *   reported only for admitted, identity-validated turns, and only when an
  *   actual cache-miss search begins — it can never delay or fail a recall
+ * @param historyAvailable - whether the model can read source sessions
  */
 export function applyRecall(
   ctx: CordisContext,
@@ -271,6 +234,7 @@ export function applyRecall(
   identities: SessionIdentities,
   cooldown: SearchCooldown = new SearchCooldown(),
   progress?: RecallProgress,
+  historyAvailable = false,
 ): () => void {
   /** Identity + full search options → hits (RFC 0002), behind the TTL cache. */
   const cache = new SearchCache(config.recall.cacheMs);
@@ -378,6 +342,7 @@ export function applyRecall(
     | { kind: 'reject' }
     | { kind: 'enter'; messages: readonly PendingMessage[]; startsRequestSeries?: true };
 
+  const scope = new AbortController();
   const disposeListener = ctx.on('agent/pre-step', async (payload: PreStepPayload, next: () => Promise<Decision>) => {
     // Admission belongs to the whole waterfall. Never retry or swallow a downstream error.
     const decision = await next();
@@ -396,7 +361,9 @@ export function applyRecall(
       // checks, even when one search never responds.
       const ms = config.recall.timeoutMs;
       const limit = AbortSignal.timeout(ms);
-      const deadline = payload.signal ? AbortSignal.any([payload.signal, limit]) : limit;
+      const deadline = AbortSignal.any(
+        payload.signal ? [payload.signal, limit, scope.signal] : [limit, scope.signal],
+      );
       deadline.throwIfAborted();
       // Cancellation and a local budget expiry are not backend faults: check
       // the host signal before any identity work, and let the deadline fire
@@ -406,12 +373,6 @@ export function applyRecall(
         deadline,
         AbortSignal.timeout(ms - Math.min(50, Math.ceil(ms / 10))),
       ]);
-      const backend = backendOf(client);
-      const identity = await within(identities.searchIdentity(sessionId), retrieval);
-      if (!identity || retrieval.aborted) return decision;
-      // Identity-validated turn: from here the progress run is keyed and live.
-      run = progress?.begin(sessionId, payload.turn);
-
       // Search the admitted user input only. Other listeners can redact text
       // or append runtime context that must not become a search query.
       const userText = extractQuery(
@@ -421,6 +382,12 @@ export function applyRecall(
       );
 
       if (!userText) return decision;
+
+      const backend = backendOf(client);
+      const identity = await within(identities.searchIdentity(sessionId), retrieval);
+      if (!identity || retrieval.aborted) return decision;
+      // Identity-validated turn: from here the progress run is keyed and live.
+      run = progress?.begin(sessionId, payload.turn);
 
       const loadPreferences = async () => {
         if (config.recall.preferenceTokenBudget <= 0) return undefined;
@@ -464,46 +431,13 @@ export function applyRecall(
       const preferences = preferenceRead?.hits ?? [];
       if ((!preferenceRead?.due || !preferences.length) && !recalled.length) return decision;
 
-      // Resolve conflicts before visibility filtering. A discarded preference
-      // must not come back through a matching semantic search result.
-      // `claimed` maps each preference-lane key to its newest copy, so a
-      // same-key task hit can be compared against it by version.
-      const claimed = new Map<string, MemoryHit>();
-      for (const hit of preferences) {
-        const key = memoryKey(hit);
-        const prior = claimed.get(key);
-        if (!prior || (hit.version ?? '') > (prior.version ?? '')) claimed.set(key, hit);
-      }
-      const taskHits = recalled.filter((hit) => hit.score >= config.recall.minScore);
-      const typedPreferences =
-        config.recall.preferenceTokenBudget > 0
-          ? taskHits.filter((hit) => hit.strategyType === 'user_preference')
-          : [];
-      const selected = new Set(selectPreferences([...preferences, ...typedPreferences]));
-      // The preference lane owns claimed keys whenever it renders this turn.
-      // When it is cached out (not due), a strictly newer same-key task hit
-      // still passes to the visibility check instead of being blocked by the
-      // stale cached copy; an equal version stays deduplicated.
-      const preferenceRenders = preferenceRead?.due === true && preferences.length > 0;
-      const taskCandidates = taskHits.filter((hit) => {
-        const cached = claimed.get(memoryKey(hit));
-        if (cached !== undefined) {
-          if (preferenceRenders) return false;
-          return (hit.version ?? '') > '' && (hit.version ?? '') > (cached.version ?? '');
-        }
-        return (
-          config.recall.preferenceTokenBudget <= 0 ||
-          hit.strategyType !== 'user_preference' ||
-          selected.has(hit)
-        );
-      });
+      const candidates = recallCandidates(
+        preferences, preferenceRead?.due === true, recalled, config.recall.minScore,
+      );
       const [preferenceSelected, taskSelected] = await within(
         Promise.all([
-          context.select(
-            session,
-            preferenceRead?.due ? [...selected].filter((hit) => claimed.has(memoryKey(hit))) : [],
-          ),
-          context.select(session, taskCandidates),
+          context.select(session, candidates.preferences),
+          context.select(session, candidates.task),
         ]),
         deadline,
       );
@@ -518,25 +452,28 @@ export function applyRecall(
       const totalBudgetTokens = config.recall.tokenBudget;
       const preference = renderPreferenceBlock(preferenceSelected.fresh, {
         tokenBudget: Math.min(config.recall.preferenceTokenBudget, totalBudgetTokens),
+        historyAvailable,
       });
       const totalBudgetChars = Math.round(totalBudgetTokens * CHARS_PER_TOKEN);
       const preferenceSpent = preference.block !== '' ? preference.block.length : 0;
       const taskBudgetChars =
         totalBudgetChars - preferenceSpent - (preference.block !== '' ? 2 : 0);
       const task =
-        taskSelected.fresh.length > 0 && taskBudgetChars >= 120
+        taskSelected.fresh.length > 0 && taskBudgetChars > 0
           ? renderRecallBlock(
               taskSelected.fresh,
               {
                 tokenBudget: taskBudgetChars / CHARS_PER_TOKEN,
                 minScore: config.recall.minScore,
                 searchToolAvailable: config.tools.enabled,
+                historyAvailable,
               },
             )
           : { block: '', included: [], refs: [] as MemoryRef[] };
 
       if (!preference.block && !task.block) return decision;
-      if (!(await within(identities.confirmBinding(sessionId, identity), deadline))) return decision;
+      if (identities.mode === 'provider' &&
+          !(await within(identities.confirmBinding(sessionId, identity), deadline))) return decision;
       deadline.throwIfAborted();
       assertCurrent(client, backend);
       if (preference.block !== '') {
@@ -576,9 +513,9 @@ export function applyRecall(
       run?.finish();
     }
   });
-  // The listener is returned, not owned by `ctx.effect`: the caller-owned
-  // recall scope disposes it on every settings-driven reconfiguration, so a
-  // mode switch replaces the listener (with its captured config and cache)
-  // instead of stacking a second one.
-  return disposeListener;
+  // Invalidate in-flight searches as well as removing the old listener.
+  return () => {
+    scope.abort();
+    disposeListener?.();
+  };
 }

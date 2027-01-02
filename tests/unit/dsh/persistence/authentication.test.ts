@@ -271,7 +271,7 @@ test('plugin defaults to Bearer and signs IAM requests with the metadata token',
       headers: iamHeaders,
       body: JSON.stringify({ ...session, actor_id: 'dsh-user', assistant_id: 'dsh' }),
     })
-    .reply(201, session, json);
+    .reply(201, { ...session, actor_id: 'dsh-user', assistant_id: 'dsh' }, json);
   process.env.AGENTARTS_MEMORY_DATA_ENDPOINT = origin;
   await apply(
     context as never,

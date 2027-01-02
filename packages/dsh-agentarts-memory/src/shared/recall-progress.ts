@@ -9,6 +9,8 @@
  * @module dsh-agentarts-memory/shared/recall-progress
  */
 
+import { hasQuerySignal, redactSensitiveQuery } from './query-privacy.js';
+
 /** Owner-only exact route streaming the live queries of one recall turn. */
 export const RECALL_PROGRESS_PATH = '/api/dsh-agentarts-memory/recall-progress';
 
@@ -25,12 +27,20 @@ export const RECALL_PROGRESS_TURN_PARAM = 'turn';
  */
 export const RECALL_PROGRESS_QUERY_MAX_CHARS = 200;
 
+/**
+ * Prepare one query for live display: redact sensitive content first, then
+ * apply the shared length cap. Redacting before truncating keeps a secret
+ * near the boundary from being cut into a partial (and therefore unredacted)
+ * fragment. A query that consisted only of sensitive material is omitted.
+ */
 export function boundRecallProgressQuery(query: unknown): string | undefined {
   if (typeof query !== 'string' || query === '') return undefined;
-  if (query.length <= RECALL_PROGRESS_QUERY_MAX_CHARS) return query;
+  const redacted = redactSensitiveQuery(query);
+  if (redacted !== query && !hasQuerySignal(redacted)) return undefined;
+  if (redacted.length <= RECALL_PROGRESS_QUERY_MAX_CHARS) return redacted;
   let end = RECALL_PROGRESS_QUERY_MAX_CHARS;
   // Retreat if the last kept unit would leave only the high surrogate.
-  const last = query.charCodeAt(end - 1);
+  const last = redacted.charCodeAt(end - 1);
   if (last >= 0xd800 && last <= 0xdbff) end -= 1;
-  return query.slice(0, end);
+  return redacted.slice(0, end);
 }

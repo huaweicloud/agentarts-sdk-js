@@ -58,7 +58,7 @@ afterEach(() => vi.unstubAllEnvs());
 type SessionFixture = { head: Record<string, unknown>; rows: Array<Record<string, unknown>> };
 
 /** A stateful AgentArts data-plane fake: sessions, messages and search. */
-function dataPlane() {
+function dataPlane(compact = false) {
   const sessions = new Map<string, SessionFixture>();
   const searches: Array<Record<string, unknown>> = [];
   const requests: Array<{ method?: string; url?: string; body: any }> = [];
@@ -80,14 +80,17 @@ function dataPlane() {
       if (request.method === 'POST' && url.pathname === `${BASE}/sessions`) {
         if (sessions.has(String(body.id))) return fail(409, 'AgentArts.01020101', 'exists');
         sessions.set(String(body.id), { head: { ...body }, rows: [] });
-        return send(200, body);
+        return send(200, compact ? { id: body.id } : body);
       }
       if (request.method === 'GET' && url.pathname === `${BASE}/sessions`) {
         const offset = Number(url.searchParams.get('offset') ?? '0');
         const limit = Number(url.searchParams.get('limit') ?? '100');
         const items = [...sessions.keys()]
           .slice(offset, offset + limit)
-          .map((id) => sessions.get(id)!.head);
+          .map((id) => {
+            const head = sessions.get(id)!.head;
+            return compact ? { id, meta: head.meta } : head;
+          });
         return send(200, { items, total: sessions.size, offset });
       }
       const session = url.pathname.match(/^\/v1\/core\/spaces\/space-1\/sessions\/([^/]+)$/);
@@ -400,7 +403,7 @@ test('a conflicting binding refuses to resume, read or stat the session', async 
   );
 });
 
-test('unbound or failing bindings refuse writers but keep persisting live rows', async (t) => {
+test('binding changes affect new writers and leave active writer extraction policy intact', async (t) => {
   const plane = dataPlane();
   await plane.ready;
   const mock = mockProvider();
@@ -413,25 +416,23 @@ test('unbound or failing bindings refuse writers but keep persisting live rows',
   );
 
   const handle = await persistence.create(header('session-c'));
-  emit('session/event', { id: 'session-c' }, liveUser(0, 'bound, so extracted'));
-  // A revoking (undefined) and a failing provider both drop extraction only.
+  mock.calls.length = 0;
+  emit('session/event', { id: 'session-c' }, liveUser(0, 'bound'));
   mock.bindings.delete('session-c');
-  emit('session/event', { id: 'session-c' }, liveUser(1, 'kept without binding'));
+  emit('session/event', { id: 'session-c' }, liveUser(1, 'unbound'));
   mock.bindings.set('session-c', new Error('identity backend down'));
-  emit('session/event', { id: 'session-c' }, liveUser(2, 'kept through failure'));
-  await handle.flush();
-  const rows = plane.sessions.get('session-c')!.rows;
-  assert.deepEqual(
-    rows.map((row) => row.skip_extract),
-    [false, true, true],
-    'only the event the binding covered participates in extraction',
-  );
-  assert.deepEqual(
-    rows.map((row) => row.actor_id),
-    ['user-c', 'user-c', 'user-c'],
-    'persisted rows keep the writer identity resolved at create',
-  );
+  emit('session/event', { id: 'session-c' }, liveUser(2, 'provider unavailable'));
+  mock.bindings.set('session-c', { actorId: 'other' });
+  emit('session/event', { id: 'session-c' }, liveUser(3, 'rebound'));
   await handle.close();
+  assert.deepEqual(mock.calls, []);
+  const rows = plane.sessions.get('session-c')!.rows;
+  assert.equal(rows.length, 4);
+  for (const row of rows) {
+    assert.equal(row.actor_id, 'user-c');
+    assert.equal(row.assistant_id, 'cfg-bot');
+    assert.equal(row.skip_extract, false);
+  }
 
   // New writers for unbound or failing ids are refused outright.
   mock.bindings.delete('session-c');
@@ -636,37 +637,92 @@ test('static mode ignores a provided memoryIdentity service', async (t) => {
   assert.equal(plane.searches[0]!.actor_id, 'row-actor');
 });
 
-test('close drains accepted events even while the extraction decision is pending', async (t) => {
+test('static sessions require a matching owner before any message read or fork', async (t) => {
   const plane = dataPlane();
   await plane.ready;
-  let unblock!: () => void;
-  const blocked = new Promise<void>((resolve) => {
-    unblock = resolve;
+  const { persistence } = await mount(t, plane, undefined, { actorId: 'current' });
+  const writer = await persistence.create(header('s'));
+  await writer.close();
+  const { head } = plane.sessions.get('s')!;
+  plane.requests.length = 0;
+  for (const [actor, assistant] of [
+    ['other', 'cfg-bot'], ['current', 'other'], [undefined, undefined],
+  ]) {
+    head.actor_id = actor;
+    head.assistant_id = assistant;
+    assert.deepEqual(await persistence.list(), []);
+    assert.equal(await persistence.stat('s'), undefined);
+    for (const mode of ['read', 'write']) {
+      await assert.rejects(persistence.open('s', mode), SessionIdentityError);
+    }
+    await assert.rejects(persistence.forkSession('s', 'child'), SessionIdentityError);
+  }
+  assert.equal(plane.requests.some(({ url }) => url?.includes('/messages')), false);
+  assert.equal(plane.sessions.has('child'), false);
+});
+
+test('compact create and list responses require an owned detail before probing messages', async (t) => {
+  const plane = dataPlane(true);
+  await plane.ready;
+  const { persistence } = await mount(t, plane, undefined, { actorId: 'current' });
+  const writer = await persistence.create(header('s'));
+  await writer.close();
+  const { head } = plane.sessions.get('s')!;
+  assert.equal((await persistence.list()).length, 1);
+  head.actor_id = 'other';
+  plane.requests.length = 0;
+  assert.deepEqual(await persistence.list(), []);
+  assert.deepEqual(plane.requests.map(({ url }) => url?.split('?')[0]),
+    [BASE + '/sessions', BASE + '/sessions/s']);
+});
+
+test('verified static sessions can replay unattributed legacy rows but reject conflicting rows', async (t) => {
+  const plane = dataPlane();
+  await plane.ready;
+  const { persistence, emit } = await mount(t, plane, undefined, { actorId: 'current' });
+  const writer = await persistence.create(header('s'));
+  emit('session/event', { id: 's' }, liveUser(0, 'original'));
+  await writer.close();
+  const row = plane.sessions.get('s')!.rows[0]!;
+  delete row.actor_id;
+  delete row.assistant_id;
+  const reader = await persistence.open('s', 'read');
+  await reader.read();
+  row.actorId = 'other';
+  row.assistantId = 'cfg-bot';
+  await assert.rejects(reader.read(), identityError('SESSION_IDENTITY_CONFLICT'));
+  await reader.close();
+});
+
+test('when tools start disabled, unknown and marked results still skip extraction', async (t) => {
+  const plane = dataPlane();
+  await plane.ready;
+  const { persistence, emit, tools } = await mount(t, plane, undefined, {
+    memory: { enabled: false },
+    extract: { enabled: true, types: ['tool/call', 'tool/result'] },
   });
-  let wait = false;
-  const provider = {
-    async resolve() {
-      if (wait) await blocked;
-      return { actorId: 'a' };
+  assert.equal(tools.length, 0);
+  const writer = await persistence.create(header('s'));
+  const result = (seq: number, callId: string, meta?: object) => ({
+    type: 'tool/result', seq, time: 1000 + seq, surfaceOp: 'append',
+    data: {
+      turn: 1, step: 1, ...(meta && { meta }),
+      message: {
+        id: 'r' + seq, role: 'tool', source: { kind: 'tool', callId },
+        content: [{ type: 'text', text: 'sample' }], toolCallId: callId,
+      },
     },
-  };
-  const { persistence, emit } = await mount(
-    t,
-    plane,
-    provider,
-    providerConfig({ extract: { enabled: true } }),
-  );
-  const writer = await persistence.create(header('closing'));
-  wait = true;
-  emit('session/event', { id: 'closing' }, liveUser(0, 'last message'));
-  const closing = writer.close();
-  unblock();
-  await closing;
-  const rows = plane.sessions.get('closing')!.rows;
-  assert.deepEqual(
-    rows.map((row) => [row.actor_id, row.skip_extract]),
-    [['a', false]],
-  );
+  });
+  emit('session/event', { id: 's' }, result(0, 'orphan'));
+  emit('session/event', { id: 's' }, result(1, 'marked', { agentartsMemory: {} }));
+  emit('session/event', { id: 's' }, {
+    type: 'tool/call', seq: 2, time: 1002,
+    data: { name: 'read_file', arguments: '{}', callId: 'ordinary', turn: 1, step: 1 },
+  });
+  emit('session/event', { id: 's' }, result(3, 'ordinary'));
+  await writer.close();
+  assert.deepEqual(plane.sessions.get('s')!.rows.map((row) => row.skip_extract),
+    [true, true, false, false]);
 });
 
 test('foreign session checks reject before fetching any message page', async (t) => {

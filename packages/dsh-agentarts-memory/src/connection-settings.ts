@@ -1,4 +1,4 @@
-import { DEFAULT_ACTOR_ID } from './memory/memory-config.js';
+import { DEFAULT_ACTOR_ID } from './shared/memory-config.js';
 import { resolveMemoryEndpoint } from './shared/agentarts-memory-client.js';
 import { CHECK_FIELDS, SETTING_POLICIES, type ConnectionDraft } from './shared/connection-check.js';
 import { CredentialProvider, MEMORY_API_KEY_ENV } from './shared/credential-provider.js';

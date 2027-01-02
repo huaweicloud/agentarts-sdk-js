@@ -108,9 +108,26 @@ export interface SessionIdentitiesOptions {
   provider?: MemoryIdentityProvider;
 }
 
-/** Fixed host policy with a per-session provider binding checked on each operation. */
+interface StoredOwner {
+  actor_id?: unknown;
+  assistant_id?: unknown;
+  actorId?: unknown;
+  assistantId?: unknown;
+}
+
+/** Require the actor and every supplied spelling of each identity field to agree. */
+export function matchesOwner(stored: StoredOwner, expected: SessionIdentity): boolean {
+  return !!expected.actorId &&
+    (stored.actor_id ?? stored.actorId) === expected.actorId &&
+    (stored.assistant_id ?? stored.assistantId) === expected.assistantId &&
+    (stored.actorId === undefined || stored.actorId === expected.actorId) &&
+    (stored.assistantId === undefined || stored.assistantId === expected.assistantId);
+}
+
+/** Resolve session ownership and track the fixed identity of each open writer. */
 export class SessionIdentities {
-  readonly #settings: SessionIdentitiesOptions;
+  readonly #provider?: MemoryIdentityProvider;
+  readonly #configured: MemoryIdentity;
   #writers = new Map<string, MemoryIdentity>();
   // Only a newly created, explicitly unbound child may inherit. Remember its
   // source for the lifetime of that writer, never across unrelated reopens.
@@ -118,24 +135,21 @@ export class SessionIdentities {
 
   constructor(settings: SessionIdentitiesOptions) {
     if (!settings.actorId.trim()) throw new Error('A static memory identity requires an actorId');
-    if (settings.mode === 'provider' && !settings.provider)
-      throw new Error('Provider identity mode requires a memoryIdentity service');
-    this.#settings = { ...settings };
+    if (settings.mode === 'provider') {
+      if (!settings.provider) throw new Error('Provider identity mode requires a memoryIdentity service');
+      this.#provider = settings.provider;
+    }
+    const { actorId, assistantId } = settings;
+    this.#configured = Object.freeze(assistantId.trim() ? { actorId, assistantId } : { actorId });
   }
 
   get mode(): IdentityMode {
-    return this.#settings.mode;
-  }
-
-  /** The static identity under the settings in force right now. */
-  get #staticIdentity(): MemoryIdentity {
-    const { actorId, assistantId } = this.#settings;
-    return assistantId.trim() !== '' ? { actorId, assistantId } : { actorId };
+    return this.#provider ? 'provider' : 'static';
   }
 
   /** Record the fixed identity of a writer this process opened. */
   bindWriter(sessionId: string, identity: MemoryIdentity): void {
-    this.#writers.set(sessionId, identity);
+    if (this.#provider) this.#writers.set(sessionId, identity);
   }
 
   /** Drop a writer's registration; a newer binding for the id survives. */
@@ -145,31 +159,19 @@ export class SessionIdentities {
 
   /** Verify the current binding even when a writer or a recall cache is warm. */
   async searchIdentity(sessionId: string | undefined): Promise<MemoryIdentity | undefined> {
+    if (!this.#provider) return this.#configured;
+    if (!sessionId) return undefined;
     try {
-      if (sessionId) return await this.resolveWriter(sessionId);
-      return this.mode === 'static' ? this.#staticIdentity : undefined;
+      return await this.resolveWriter(sessionId);
     } catch {
       return undefined;
     }
   }
 
-  /**
-   * Re-confirm that `identity` is still the session's binding — the check
-   * search paths run again after their awaits (the HTTP query, the session
-   * reads) before returning anything to the caller. A binding revoked or
-   * changed while a search was in flight must not leak its results into the
-   * session anymore.
-   */
+  /** A provider binding can change while a search or history read is in flight. */
   async confirmBinding(sessionId: string | undefined, identity: MemoryIdentity): Promise<boolean> {
-    const current = await this.searchIdentity(sessionId);
+    const current = this.#provider ? await this.searchIdentity(sessionId) : this.#configured;
     return current !== undefined && sameIdentity(current, identity);
-  }
-
-  /** Refuse to append with a static identity that no longer matches the writer. */
-  assertStaticBinding(sessionId: string, writer: SessionIdentity | undefined): void {
-    if (this.mode === 'static' && writer && !sameIdentity(this.#staticIdentity, writer)) {
-      throw changedIdentity(sessionId);
-    }
   }
 
   async resolveWriter(
@@ -177,33 +179,22 @@ export class SessionIdentities {
     parent?: { sessionId: string },
     visited = new Set<string>(),
   ): Promise<MemoryIdentity> {
-    const settings = this.#settings;
+    if (!this.#provider) return this.#configured;
     const writer = this.#writers.get(sessionId);
-    if (settings.mode === 'static') {
-      const bound = this.#staticIdentity;
-      if (writer && !sameIdentity(bound, writer)) throw changedIdentity(sessionId);
-      return bound;
-    }
-    if (settings.provider === undefined) {
-      throw new SessionIdentityError(
-        'Provider identity mode requires a memoryIdentity service',
-        'SESSION_IDENTITY_UNBOUND',
-      );
-    }
     if (visited.has(sessionId))
       throw new SessionIdentityError('Circular session ancestry', 'SESSION_IDENTITY_UNBOUND');
     visited.add(sessionId);
     const parentId = parent?.sessionId ?? (writer && this.#inherited.get(writer));
     let bound: MemoryIdentity | undefined;
     try {
-      const raw = await settings.provider.resolve(sessionId);
+      const raw = await this.#provider.resolve(sessionId);
       if (raw === undefined && parentId && parentId !== sessionId) {
         // An error or malformed answer is never permission to inherit.
         const owner = await this.resolveWriter(parentId, undefined, visited);
         bound = { ...owner };
         this.#inherited.set(bound, parentId);
       } else {
-        bound = normalizeIdentity(raw, settings.assistantId);
+        bound = normalizeIdentity(raw, this.#configured.assistantId);
       }
     } catch {
       bound = undefined;
@@ -218,33 +209,20 @@ export class SessionIdentities {
     return bound;
   }
 
-  async allowExtraction(sessionId: string, writer: SessionIdentity | undefined): Promise<boolean> {
-    const bound = await this.searchIdentity(sessionId);
-    return !!bound && bound.actorId === writer?.actorId && bound.assistantId === writer.assistantId;
-  }
-
   /** Check ownership before requesting any part of the message stream. */
   assertOwnership(
-    session: {
-      actor_id?: unknown;
-      assistant_id?: unknown;
-      actorId?: unknown;
-      assistantId?: unknown;
-    },
+    session: StoredOwner,
     identity: SessionIdentity,
     id: string,
-    requireOwner = this.mode === 'provider',
   ): void {
-    if (!requireOwner) return;
     const actor = session.actor_id ?? session.actorId;
-    const assistant = session.assistant_id ?? session.assistantId;
     if (typeof actor !== 'string' || !actor.trim()) {
       throw new SessionIdentityError(
         `Session ${id} has no stored owner`,
         'SESSION_IDENTITY_UNATTRIBUTED',
       );
     }
-    if (actor !== identity.actorId || assistant !== identity.assistantId) {
+    if (!matchesOwner(session, identity)) {
       throw new SessionIdentityError(
         `Session ${id} identity mismatch`,
         'SESSION_IDENTITY_CONFLICT',

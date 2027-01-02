@@ -1124,6 +1124,20 @@ function settingsPage(value: Record<string, unknown>, savedKey = false) {
   };
 }
 
+test('the storage disclosure follows the selected target independently of recall and extraction', () => {
+  const page = settingsPage({
+    desktopSessionStorage: 'local',
+    desktopStorageStatus: { current: 'local', restartRequired: false },
+    memory: { enabled: false },
+    extract: { enabled: false },
+  });
+  assert.doesNotMatch(JSON.stringify(page.tree()), /工具参数和结果/);
+  page.edit('desktopSessionStorage', 'agentarts');
+  assert.match(JSON.stringify(page.tree()), /工具参数和结果.*关闭记忆提取或召回后仍会保存/);
+  page.edit('desktopSessionStorage', 'local');
+  assert.doesNotMatch(JSON.stringify(page.tree()), /工具参数和结果/);
+});
+
 test.each(['agentarts', undefined])('a policy save skips validation and storage selection (storage %s)', async storage => {
   const page = settingsPage({
     desktopSessionStorage: storage,

@@ -37,14 +37,15 @@ import {
   ENV_SPACE_ID,
   ENV_USER_ID,
   resolveConfig,
-} from './memory/memory-config.js';
+} from './shared/memory-config.js';
 import { RecallContext } from './memory/context.js';
 import { applyRecall } from './memory/recall.js';
 import { installRecallProgress } from './memory/recall-progress.js';
-import { applyTools, MEMORY_TOOL_NAMES } from './memory/tools.js';
-import { SESSION_HISTORY_TOOL_NAME, createSessionHistoryTool } from './memory/session-history.js';
+import { MEMORY_TOOL_NAMES, SESSION_HISTORY_TOOL_NAME } from './shared/tool-names.js';
+import { applyTools } from './memory/tools.js';
+import { createSessionHistoryTool } from './memory/session-history.js';
 import { SearchCooldown } from './memory/search-throttle.js';
-import { MemoryToolOrigin } from './memory/tool-origin.js';
+import { MemoryToolOrigin } from './persistence/tool-origin.js';
 import { DshSessionPersistence } from './persistence/session-persistence.js';
 import { SessionJournal } from './persistence/journal.js';
 import { createDshCodec } from './persistence/message-codec.js';
@@ -290,7 +291,13 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
   const readMemoryConfig = () =>
     resolveConfig(config.memory, { [ENV_RERANK]: envOf(ENV_RERANK) }, active);
   readExtraction();
+  // Classify late results from previous runs even when tools start disabled.
+  let toolsActive = false;
   const journal = new SessionJournal(client, codec, {
+    toolOrigin: new MemoryToolOrigin(
+      [...MEMORY_TOOL_NAMES, SESSION_HISTORY_TOOL_NAME],
+      () => toolsActive,
+    ),
     identity: identities,
     hostSource: readHostSource(serviceOf(ctx, 'profileContext')),
     extractEnabled: () => readExtraction().extractEnabled,
@@ -304,7 +311,6 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
   // Share the cooldown across policy changes and both search entry points.
   const cooldown = new SearchCooldown();
   const recallScope: { dispose?: Dispose | void } = {};
-  let toolsActive = false;
   const configureRecall = (): void => {
     recallScope.dispose?.();
     recallScope.dispose = undefined;
@@ -323,11 +329,18 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
     // rethrows — no partial round ever leaks registrations or leaves
     // `toolsActive` stuck on.
     recallScope.dispose = ctx.effect(() => {
+      const scope = new AbortController();
       const teardown: Array<() => void> = [];
+      const disposeScope = () => {
+        scope.abort();
+        toolsActive = false;
+        for (const dispose of teardown.reverse()) dispose();
+      };
+      let historyAvailable = false;
       try {
         if (memoryConfig.tools.enabled) {
           const historyTool = createSessionHistoryTool(
-            ctx, client, memoryConfig, identities, journal,
+            ctx, client, memoryConfig, identities, journal, scope.signal,
           );
           teardown.push(
             applyTools(
@@ -338,17 +351,15 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
               identities,
               cooldown,
               historyTool !== undefined,
+              scope.signal,
             ),
           );
           toolsActive = true;
           if (historyTool) {
             const dispose = ctx.tools.register(historyTool);
+            historyAvailable = true;
             teardown.push(typeof dispose === 'function' ? dispose : () => {});
           }
-          journal.toolOrigin ??= new MemoryToolOrigin(
-            [...MEMORY_TOOL_NAMES, SESSION_HISTORY_TOOL_NAME],
-            () => toolsActive,
-          );
         }
         if (memoryConfig.recall.mode === 'auto') {
           teardown.push(
@@ -360,17 +371,15 @@ export async function apply(ctx: ToolContext, config: DshConfig = {}): Promise<v
               identities,
               cooldown,
               recallProgress,
+              historyAvailable,
             ),
           );
         }
       } catch (error) {
-        toolsActive = false;
-        for (const dispose of teardown.reverse()) dispose();
+        disposeScope();
         throw error;
       }
-      return () => {
-        for (const dispose of teardown.reverse()) dispose();
-      };
+      return disposeScope;
     }, `${name}: recall settings`);
   };
   await waitForPersistenceRelease(ctx);

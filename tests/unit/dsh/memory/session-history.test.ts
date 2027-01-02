@@ -332,7 +332,12 @@ test('a known session_id is read directly with no search request', async (t) => 
   const plane = dataPlane();
   const run = await mount(t, plane);
   await run.writeSession('direct-1', ['alpha', 'beta', 'gamma']);
+  const before = plane.requests.length;
   const result = (await run.history.execute({ session_id: 'direct-1' }, execOf(CALLER))) as any;
+  const targetReads = plane.requests.slice(before).filter(
+    ({ method, url }) => method === 'GET' && url === `${BASE}/sessions/direct-1`,
+  );
+  assert.equal(targetReads.length, 3, 'open, range read and final verification');
   assert.equal(result.sessions.length, 1);
   assert.equal(result.sessions[0].session_id, 'direct-1');
   assert.equal(result.sessions[0].events.length, 3);
@@ -510,6 +515,42 @@ test('mixed stored events project only text and page by raw positions', async (t
   assert.deepEqual(back.sessions[0].events.map((item: any) => item.seq), [1, 3, 4, 5]);
 });
 
+test('retrieved memory text is excluded from source evidence across page boundaries', async (t) => {
+  const run = await mount(t, dataPlane());
+  const handle = await run.persistence.create(header('previous-search'));
+  const meta = run.history.output!.presentationMeta!({}, {});
+  const events = [
+    userEvent(0, 'original question'),
+    {
+      type: 'tool/call', seq: 1, time: 1001,
+      data: { turn: 0, step: 0, callId: 'h', name: run.history.name, arguments: '{}' },
+    },
+    {
+      type: 'tool/result', seq: 2, time: 1002, surfaceOp: 'append',
+      data: {
+        turn: 0, step: 0, meta,
+        message: {
+          id: 'r', role: 'tool', source: { kind: 'tool', callId: 'h' },
+          toolCallId: 'h', content: [{ type: 'text', text: 'earlier retrieval' }], isError: false,
+        },
+      },
+    },
+  ];
+  try {
+    await handle.append(events as SessionEvent[]);
+  } finally {
+    await handle.close();
+  }
+  for (const offset of [0, 2]) {
+    const result = await run.history.execute(
+      { session_id: 'previous-search', offset }, execOf(CALLER),
+    ) as any;
+    const window = result.sessions[0];
+    assert.equal(window.total_events, 3);
+    assert.deepEqual(window.events.map((event: SessionEvent) => event.seq), offset ? [] : [0]);
+  }
+});
+
 test('a different working directory reads nothing and reports no session ids', async (t) => {
   const plane = dataPlane({
     searchRecords: [hit(summaryRecord('other-cwd-session'))],
@@ -517,7 +558,7 @@ test('a different working directory reads nothing and reports no session ids', a
   const run = await mount(t, plane);
   await run.writeSession('other-cwd-session', ['stored elsewhere']);
   // The candidate's stored header records a different working directory than
-  // the caller's own; the read is refused at stat, before any message page.
+  // the caller's own; the read is refused at open, before any message page.
   plane.sessions.get('other-cwd-session')!.head.meta.harness.header.cwd = '/elsewhere';
   // Warm the caller probe so the count below isolates the candidate's reads.
   await run.history.execute({ query: 'warmup' }, execOf(CALLER));
@@ -683,6 +724,16 @@ test('an upstream search failure surfaces a sanitized memory failure', async (t)
   });
 });
 
+test('an unsupported history version is unreadable and releases the reader', async (t) => {
+  const plane = dataPlane();
+  const run = await mount(t, plane);
+  await run.writeSession('future', ['newer format']);
+  plane.sessions.get('future')!.head.meta.harness.header.version = 'unsupported';
+  const result = await run.history.execute({ session_id: 'future' }, execOf(CALLER));
+  assert.deepEqual(result, { no_matching_summary: false, unreadable: 1, sessions: [] });
+  assert.equal(run.persistence.handles.size, 0);
+});
+
 test('a missing direct-read target is uniformly unreadable', async (t) => {
   const plane = dataPlane();
   const run = await mount(t, plane);
@@ -720,7 +771,11 @@ test('host cancellation aborts the call and releases the read handle', async (t)
 test('invalid arguments are parameter errors', async (t) => {
   const plane = dataPlane();
   const run = await mount(t, plane);
-  await assert.rejects(run.history.execute({}, execOf(CALLER)), /provide query or session_id/);
+  const before = plane.requests.length;
+  for (const args of [{}, { query: 'api_key=example' }, { query: 'api_key=example', session_id: 'a' }]) {
+    await assert.rejects(run.history.execute(args, execOf(CALLER)), /provide query or session_id|empty/);
+  }
+  assert.equal(plane.requests.length, before);
   await assert.rejects(
     run.history.execute({ query: 'q', session_id: 'a' }, execOf(CALLER)),
     /not both/,

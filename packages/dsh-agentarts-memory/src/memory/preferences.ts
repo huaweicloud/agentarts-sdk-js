@@ -9,11 +9,12 @@
  * @module dsh-agentarts-memory/memory/preferences
  */
 
-import { memoryBody, renderFragments, type MemoryRef, type PositionedFragment } from './context.js';
+import { memoryKey } from './context.js';
+import { fitMemoryBlock, type RenderedBlock } from './recall-render.js';
+import { readPreference } from '../shared/memory-content.js';
 import { normalizedContent, type MemoryHit } from './search-shape.js';
 
-/** Rough characters-per-token ratio used for the injection budget (conservative). */
-export const CHARS_PER_TOKEN = 3;
+export { CHARS_PER_TOKEN } from '../shared/memory-budget.js';
 
 /** Candidates the preference read asks the service for (RFC 0005). */
 export const PREFERENCE_TOP_K = 10;
@@ -64,6 +65,46 @@ function languageOf(content: string): string | undefined {
   return raw !== undefined ? (LANGUAGE_ALIASES[raw] ?? raw) : undefined;
 }
 
+/** A language claim together with the applicability conditions it was made under. */
+interface LanguageClaim {
+  language: string;
+  condition: string;
+}
+
+/**
+ * Canonical applicability signature. Records with different conditions (for
+ * example a context scoped to code review versus one scoped to writing) can
+ * both hold, so they never conflict.
+ */
+function conditionOf(
+  context: string | undefined,
+  categories: readonly string[] | undefined,
+): string {
+  const scope = context?.trim() ?? '';
+  const tags = (categories ?? []).map((category) => category.trim()).filter(Boolean).sort();
+  return JSON.stringify([scope, tags]);
+}
+
+/**
+ * Extract the reply-language claim from plain or JSON-wrapped preference
+ * content. Unrecognized wrappers make no claim, so they never trigger a
+ * conflict on their own.
+ */
+function languageClaim(content: string): LanguageClaim | undefined {
+  const text = content.trim();
+  let preference = text;
+  let condition = conditionOf(undefined, undefined);
+  if (text.startsWith('{')) {
+    const record = readPreference(text);
+    if (!record) return undefined;
+    preference = record.preference;
+    condition = conditionOf(record.context, record.categories);
+  }
+  const language = languageOf(preference);
+  if (language === undefined) return undefined;
+  return { language, condition };
+}
+
 /** What a conflict between two candidates means for their fate. */
 export type ConflictOutcome = 'keep-first' | 'keep-second' | 'drop-both';
 
@@ -78,11 +119,19 @@ export function preferenceConflict(
   first: MemoryHit,
   second: MemoryHit,
 ): ConflictOutcome | undefined {
-  const a = languageOf(first.content);
-  const b = languageOf(second.content);
-  if (a === undefined || b === undefined || a === b) return undefined;
+  const a = languageClaim(first.content);
+  const b = languageClaim(second.content);
+  if (a === undefined || b === undefined) return undefined;
+  // Different applicability conditions (context, categories) are not exclusive.
+  if (a.condition !== b.condition) return undefined;
+  if (a.language === b.language) return undefined;
   // Generic Chinese permits either script. Two explicit script choices conflict.
-  if ((a === 'zh' && b.startsWith('zh-')) || (b === 'zh' && a.startsWith('zh-'))) return undefined;
+  if (
+    (a.language === 'zh' && b.language.startsWith('zh-')) ||
+    (b.language === 'zh' && a.language.startsWith('zh-'))
+  ) {
+    return undefined;
+  }
   const at = first.version ?? '';
   const bt = second.version ?? '';
   if (at !== '' && bt !== '' && at !== bt) return at > bt ? 'keep-first' : 'keep-second';
@@ -111,7 +160,7 @@ export function selectPreferences(hits: unknown): MemoryHit[] {
   ) as MemoryHit[];
   const byKey = new Map<string, MemoryHit>();
   for (const hit of usable) {
-    const key = hit.id ? 'id:' + hit.id : 'text:' + normalizedContent(hit.content);
+    const key = memoryKey(hit);
     const prior = byKey.get(key);
     if (!prior || (hit.version ?? '') > (prior.version ?? '')) byKey.set(key, hit);
   }
@@ -149,12 +198,39 @@ export function selectPreferences(hits: unknown): MemoryHit[] {
     });
 }
 
-/** Result of {@link renderPreferenceBlock}: the text plus the hits it contains. */
-export interface RenderedPreference {
-  block: string;
-  included: MemoryHit[];
-  refs: MemoryRef[];
+/**
+ * Resolve contradictions across both recall lanes before visible hits are
+ * removed. Even with the separate preference read off, a task search can
+ * return two mutually exclusive language preferences.
+ */
+export function recallCandidates(
+  preferences: MemoryHit[],
+  due: boolean,
+  recalled: MemoryHit[],
+  minScore: number,
+): { preferences: MemoryHit[]; task: MemoryHit[] } {
+  const claimed = new Map<string, string>();
+  for (const hit of preferences) {
+    const key = memoryKey(hit);
+    const version = hit.version ?? '';
+    if (!claimed.has(key) || version > claimed.get(key)!) claimed.set(key, version);
+  }
+  const task = recalled.filter((hit) => hit.score >= minScore);
+  const typed = task.filter((hit) => hit.strategyType === 'user_preference');
+  const selected = new Set(selectPreferences([...preferences, ...typed]));
+  return {
+    preferences: due ? [...selected].filter((hit) => claimed.has(memoryKey(hit))) : [],
+    task: task.filter((hit) => {
+      if (hit.strategyType === 'user_preference' && !selected.has(hit)) return false;
+      const previous = claimed.get(memoryKey(hit));
+      // Only a newer version may displace a cached preference on a later turn.
+      return previous === undefined || (!due && (hit.version ?? '') > previous);
+    }),
+  };
 }
+
+/** Result of {@link renderPreferenceBlock}: the text plus the hits it contains. */
+export type RenderedPreference = RenderedBlock;
 
 /**
  * Render the standing-preferences section. Every line renders bare: the
@@ -166,29 +242,7 @@ export interface RenderedPreference {
  */
 export function renderPreferenceBlock(
   hits: unknown,
-  limits: { tokenBudget: number },
+  limits: { tokenBudget: number; historyAvailable?: boolean },
 ): RenderedPreference {
-  const selected = selectPreferences(hits);
-  if (!selected.length) { return { block: '', included: [], refs: [] }; }
-  // The budget caps the whole section (RFC 0009): the header is deducted
-  // first, and what remains buys preference lines — the header never
-  // displaces a preference, and the section never exceeds the budget.
-  const budgetChars = Math.max(120, Math.round(limits.tokenBudget * CHARS_PER_TOKEN));
-  const contentBudget = Math.max(0, budgetChars - PREFERENCE_HEADER.length - 1);
-  const fragments: PositionedFragment[] = [];
-  const included: MemoryHit[] = [];
-  let used = 0;
-  for (const hit of selected) {
-    // The ref's strategyType falls back to user_preference for strategyless
-    // hits, including when decoding a preference record.
-    const preference = hit.strategyType ? hit : { ...hit, strategyType: 'user_preference' };
-    const text = `- ${memoryBody(preference)}`;
-    if (used + text.length + 1 > contentBudget) continue;
-    fragments.push({ text, hit: preference });
-    included.push(hit);
-    used += text.length + 1;
-  }
-  if (fragments.length === 0) return { block: '', included: [], refs: [] };
-  const { text, refs } = renderFragments(PREFERENCE_HEADER, fragments);
-  return { block: text, included, refs };
+  return fitMemoryBlock(PREFERENCE_HEADER, selectPreferences(hits), limits, 'preferences');
 }

@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
-import type { OriginVerdict } from '../memory/tool-origin.js';
 import { sameConnection, type PinnedConnection } from '../shared/agentarts-memory-client.js';
 import type { MemoryIdentity } from '../shared/identity.js';
 import type { MessageRow, SessionIdentity } from '../shared/message-parts.js';
 import { SessionStoreError } from '../shared/session-store-error.js';
 import type { DecodedJournalEvent, SessionHead, SessionJournal } from './journal.js';
 import type { DshEvent } from './message-codec.js';
+import type { OriginVerdict } from './tool-origin.js';
 
 /** Messages per page / per batch, the data-plane maximum. */
 export const MESSAGE_LIMIT = 100;
@@ -75,7 +75,6 @@ export class AppendQueue {
     expected?: number,
     batchId: string = randomUUID(),
     signal?: AbortSignal,
-    allowExtraction = true,
     originVerdicts?: readonly OriginVerdict[],
   ): Promise<{ events: DecodedJournalEvent[] }> {
     if (this.closed) throw new Error('Append queue closed');
@@ -91,7 +90,6 @@ export class AppendQueue {
     this.#pendingBytes += bytes;
     return this.#enqueue({
       records: captured,
-      allowExtraction,
       originVerdicts,
       start: expected ?? this.#line,
       batchId,
@@ -154,34 +152,13 @@ export class AppendQueue {
     });
     this.#line = Math.max(this.#line, entry.start + entry.total);
     this.#entries.push(entry);
-    // Reserve synchronously so same-tick flush and close cover the async checks.
-    // Per-row eligibility may only narrow between acceptance and encoding.
-    // The identity binding gates the look-back: reading history the platform
-    // may already refuse to attribute to this writer is a data leak, so the
-    // origin lookup only starts once the binding is confirmed.
-    const identities = this.#journal.identities;
-    let extractEligible: boolean[] | undefined;
+    // Capture eligibility now. Live settings may only narrow it before encoding.
     try {
-      extractEligible = spec.records?.map(
-        (record) =>
-          (spec.allowExtraction ?? false) && this.#journal.extractFor(record.payload?.type),
+      entry.extractEligible = spec.records?.map((record) =>
+        this.#journal.extractFor(record.payload?.type),
       );
-      entry.extractEligible = extractEligible;
       if (spec.originVerdicts) entry.verdicts = [...spec.originVerdicts];
-      if (identities?.mode === 'provider' && extractEligible?.some((allowed) => allowed)) {
-        entry.identityCheck = identities
-          .allowExtraction(this.id, this.identity)
-          .then((allowed) => {
-            entry.identityCheck = undefined;
-            if (!allowed) {
-              extractEligible!.fill(false);
-              return;
-            }
-            this.#startOriginCheck(entry);
-          });
-      } else {
-        this.#startOriginCheck(entry);
-      }
+      this.#startOriginCheck(entry);
     } catch (error) {
       // A synchronous eligibility failure (a broken live `extractEnabled`)
       // retires the line the same way its send would, instead of leaving a
@@ -266,8 +243,7 @@ export class AppendQueue {
         if (this.#failed) return;
         const unit = this.#unit ?? this.#cut();
         if (!unit) {
-          const head = this.#entries[0];
-          const check = head?.identityCheck ?? head?.originCheck;
+          const check = this.#entries[0]?.originCheck;
           if (!check) return;
           await check;
           continue;
@@ -308,9 +284,8 @@ export class AppendQueue {
 
   // Cut the next batch from the head of the line. Records join one batch only
   // when their positions are contiguous, so an append that claims another
-  // position is still submitted there on its own. An entry whose origin or
-  // identity check is still pending blocks the line here — positions must not
-  // overtake it — until the check latches its per-row verdicts.
+  // position is still submitted there on its own. Later rows wait for any
+  // pending tool origin lookup to preserve the order of the log.
   #cut(): BatchUnit | undefined {
     let head = this.#entries[0];
     while (head && !head.seed && !head.started && head.signal?.aborted) {
@@ -320,7 +295,7 @@ export class AppendQueue {
       head = this.#entries[0];
       if (!head) this.#line = this.next;
     }
-    if (!head || head.identityCheck || head.originCheck) return undefined;
+    if (!head || head.originCheck) return undefined;
     const start = head.start + head.taken;
     const connection = head.connection;
     if (head.seed) {
@@ -349,7 +324,6 @@ export class AppendQueue {
     for (const entry of this.#entries) {
       if (
         entry.seed ||
-        entry.identityCheck ||
         entry.originCheck ||
         !sameConnection(entry.connection, connection) ||
         entry.start + entry.taken !== start + records.length
@@ -458,7 +432,7 @@ export class AppendQueue {
     const stable = () => !this.closed && !this.#failed && !this.#overflow &&
       !this.#driving && !this.#scheduled && this.#ordinal === ordinal &&
       this.#unit === unit && this.#paused === pause &&
-      this.#entries.every(entry => !entry.originCheck && !entry.identityCheck);
+      this.#entries.every(entry => !entry.originCheck);
     if (!stable() || (unit && unit.start !== this.next) || (pause?.retryAt ?? 0) > Date.now())
       throw new RotationBusyError();
     const head = await candidate.head(this.id, signal, { identity: this.identity, verifyAccess: true });
@@ -536,7 +510,6 @@ export class AppendQueue {
 
 /** One queued write as `#enqueue` captured it. */
 interface QueueSpec {
-  allowExtraction?: boolean;
   /** Enqueue-time origin verdicts (RFC 0004), one per record. */
   originVerdicts?: readonly OriginVerdict[];
   records?: DshEvent[];
@@ -556,7 +529,6 @@ interface QueueEntry extends QueueSpec {
   verdicts?: OriginVerdict[];
   /** In-flight shared origin lookup; the line waits for it at `#cut`. */
   originCheck?: Promise<void>;
-  identityCheck?: Promise<void>;
   taken: number;
   confirmed: number;
   started: boolean;

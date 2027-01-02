@@ -182,8 +182,7 @@ const originJournal = (store: MemoryStore, names?: readonly string[]) =>
   });
 
 const flags = (line: StoreLine): boolean[] => line.rows.map((row) => row.skip_extract as boolean);
-// Let pending microtasks (the identity check, the look-back start) run.
-const turn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
 test('memory-tool calls and results skip extraction; ordinary tools keep it (RFC 0004)', async (t) => {
   const store = memoryStore({ header });
   const ctx = await mount(t, store, originJournal(store));
@@ -573,81 +572,36 @@ test('an unselected result type never triggers a remote origin lookup (S3)', asy
   await handle.close();
 });
 
-test('the identity snapshot latches at event reception, not at flush time (S2)', async (t) => {
+test('tool origin lookup uses the open writer without resolving its binding again', async (t) => {
   const store = memoryStore({ header });
-  let bound: { actorId: string } | undefined = { actorId: 'P' };
-  const identities = new SessionIdentities({
+  let resolutions = 0;
+  const identity = new SessionIdentities({
     mode: 'provider',
     actorId: 'unused',
     assistantId: 'dsh',
-    provider: { resolve: async () => bound },
+    provider: {
+      async resolve() {
+        resolutions++;
+        return resolutions === 1 ? { actorId: 'owner' } : undefined;
+      },
+    },
   });
   const journal = new SessionJournal(store, createDshCodec(), {
     extractEnabled: true,
     appendDebounceMs: 0,
-    toolOrigin: new MemoryToolOrigin(['huawei_memory_search']),
-    identity: identities,
+    toolOrigin: new MemoryToolOrigin(['memory_search']),
+    identity,
   });
-  const ctx = await mount(t, store, journal);
-  const handle = await ctx.sessionPersistence.create(header);
-  // The provider check must pass before the look-back: wait until the
-  // committed-range read has actually been entered, so the ordering below
-  // observes a binding that is revoked only after the lookup started.
-  let releaseRead!: () => void;
-  const readEntered = new Promise<void>((resolve) => {
-    store.line(id).readHooks.push(
-      () =>
-        new Promise<void>((resolveRead) => {
-          resolve();
-          releaseRead = resolveRead;
-        }),
-    );
-  });
-  ctx.emit('session/event', { id }, toolResult(0, 'call-ghost', 'unknown origin'));
-  await readEntered;
-  // A dialogue row arrives while the binding is revoked: its extraction
-  // verdict is snapshotted at reception and must not flip back when the
-  // binding returns before the flush.
-  bound = undefined;
-  ctx.emit('session/event', { id }, userMessage(1, 'written while unbound'));
-  bound = { actorId: 'P' };
-  releaseRead();
-  await handle.flush();
-  assert.deepEqual(flags(store.line(id)), [true, true]);
-  await handle.close();
-});
-
-test('a revoked provider binding starts no look-back read (S2)', async (t) => {
-  const store = memoryStore({ header });
-  let bound: { actorId: string } | undefined = { actorId: 'P' };
-  const identities = new SessionIdentities({
-    mode: 'provider',
-    actorId: 'unused',
-    assistantId: 'dsh',
-    provider: { resolve: async () => bound },
-  });
-  const journal = new SessionJournal(store, createDshCodec(), {
-    extractEnabled: true,
-    appendDebounceMs: 0,
-    toolOrigin: new MemoryToolOrigin(['huawei_memory_search']),
-    identity: identities,
-  });
-  // The writer is created under a matching binding; the binding then points
-  // elsewhere before the unknown result arrives.
   const ctx = await mount(t, store, journal);
   const handle = await ctx.sessionPersistence.create(header);
   const before = store.line(id).reads;
-  bound = { actorId: 'other' };
   ctx.emit('session/event', { id }, toolResult(0, 'call-ghost', 'unknown origin'));
-  await turn();
-  await handle.flush();
-  assert.equal(
-    store.line(id).reads,
-    before,
-    'a binding the check refused never consults the committed tail',
-  );
-  assert.deepEqual(flags(store.line(id)), [true], 'the row is kept but not extractable');
+  ctx.emit('session/event', { id }, userMessage(1, 'ordinary dialogue'));
   await handle.close();
+
+  assert.equal(resolutions, 1);
+  assert.equal(store.line(id).reads, before + 1);
+  assert.deepEqual(flags(store.line(id)), [true, false]);
 });
 
 test('concurrent live results share a scan and cannot reuse a consumed origin', async (t) => {

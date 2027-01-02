@@ -150,7 +150,6 @@ export async function probeStorage(
         messages: [message],
       },
       undefined,
-      undefined,
       signal,
     );
     if (receipt?.count !== 1 || !matches(receipt.messages))

@@ -46,8 +46,8 @@ export interface RowHarnessMeta {
 /**
  * The platform identity a writer stamps on the Sessions it creates and on
  * every message row it reports: `actor_id` and `assistant_id` on the wire.
- * Empty fields are omitted; readers ignore the fields entirely — they are
- * platform attribution, never part of the event payload.
+ * Empty fields are omitted. The journal checks ownership before replay;
+ * the codec keeps platform attribution outside the event payload.
  */
 export interface SessionIdentity {
   actorId?: string;

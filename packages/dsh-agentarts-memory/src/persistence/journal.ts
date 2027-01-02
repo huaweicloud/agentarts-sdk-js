@@ -1,10 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { isDeepStrictEqual } from 'node:util';
 
 import {
   EXTRACT_EVENT_TYPES,
   messageId,
-  foreignRow,
   harnessMeta,
   type MessageRow,
   type RowHarnessMeta,
@@ -15,9 +13,10 @@ import {
   SessionIdentityError,
   type MemoryIdentity,
 } from '../shared/identity.js';
-import { MemoryToolOrigin, type OriginVerdict } from '../memory/tool-origin.js';
+import { MemoryToolOrigin, type OriginVerdict } from './tool-origin.js';
 import { SessionStoreError } from '../shared/session-store-error.js';
 import { MemoryNamespaceSwitchError, type PinnedConnection } from '../shared/agentarts-memory-client.js';
+import { decodeReceipt, verifyCommittedEvents, type AppendReceipt } from './message-receipt.js';
 import type { DecodedEvent, DshCodec, DshEvent } from './message-codec.js';
 import { AppendQueue, MESSAGE_LIMIT, MESSAGE_BATCH_BYTES } from './append-queue.js';
 import { pluginSource, type BuildSource } from './session-source.js';
@@ -30,6 +29,7 @@ const MESSAGE_STORAGE = 'messages/v1';
 const APPEND_DEBOUNCE_MS = 10;
 
 export { EXTRACT_EVENT_TYPES };
+export type { AppendReceipt };
 
 /** Constructor options of {@link SessionJournal}. */
 export interface JournalOptions {
@@ -42,15 +42,13 @@ export interface JournalOptions {
   /** Version and optional commit of the DSH host that creates the session. */
   hostSource?: BuildSource;
   /**
-   * The per-session platform-identity policy. Absent (direct construction)
-   * keeps the codec's constant identity and verifies nothing — the
-   * standalone-DSH behavior.
+   * The plugin supplies this policy for static and provider modes.
+   * Direct codec-only construction has no external ownership policy.
    */
   identity?: SessionIdentities;
   /**
-   * Origin index of the plugin's memory tools (RFC 0004). Present only when
-   * the instance actually registered them; the append path then classifies
-   * tool events at enqueue time and forces `skip_extract=true` on their rows.
+   * Origin index for tool events, including historical results arriving
+   * before registration or while this instance has disabled tools.
    */
   toolOrigin?: MemoryToolOrigin;
 }
@@ -81,7 +79,6 @@ export interface MemoryStore {
   appendMessages(
     id: string,
     body: Record<string, unknown>,
-    checkIdentity?: () => void,
     connection?: PinnedConnection,
   ): Promise<any>;
 }
@@ -163,30 +160,10 @@ export interface CreateSeed {
   validateLog?: (events: DshEvent[]) => void;
 }
 
-/** The receipt of one append: the accepted rows in order. */
-export interface AppendReceipt {
-  count: number;
-  messages: Array<{ seq: number; id?: string; [key: string]: unknown }>;
-}
-
-function positionConflict(position: number): SessionStoreError {
-  return new SessionStoreError(
-    'conflict',
-    `Committed messages after prev_seq=${position} do not match the pending batch`,
-    { code: 'SESSION_MESSAGE_POSITION_CONFLICT' },
-  );
-}
-
 function missingForkPrefix(): SessionStoreError {
   return new SessionStoreError('missing_fork_prefix', 'Parent fork prefix is not persisted', {
     code: 'SESSION_FORK_PREFIX_NOT_PERSISTED',
   });
-}
-
-interface PendingToolCall {
-  origin: OriginVerdict;
-  turn?: unknown;
-  step?: unknown;
 }
 
 /** The journal over one AgentArts memory space: sessions as message streams. */
@@ -207,7 +184,7 @@ export class SessionJournal {
    */
   identities?: SessionIdentities;
   /**
-   * Origin index (RFC 0004). Once tools register, keep unfinished call
+   * Origin index (RFC 0004). Keep unfinished call
    * associations through policy changes so their results still skip extraction.
    */
   toolOrigin?: MemoryToolOrigin;
@@ -378,10 +355,11 @@ export class SessionJournal {
     );
     if (session?.id !== id) throw new Error('AgentArts returned a different session ID');
     const head: SessionHead = { ...session, next_seq: 0, revision: '0' };
-    if (this.identities?.mode === 'provider' && identity) {
+    if (this.identities && identity) {
       // Some create responses only return the id. Verify a complete head
       // before writing any seed, and never delete an unverified Session.
-      if (head.actor_id === undefined || head.assistant_id === undefined || !head.meta?.harness) {
+      if (!(head.actor_id ?? head.actorId) ||
+          (identity.assistantId && !(head.assistant_id ?? head.assistantId)) || !head.meta?.harness) {
         Object.assign(head, await this.head(id, signal, { identity, connection }));
       }
       this.identities.assertOwnership(head, identity, id);
@@ -432,7 +410,7 @@ export class SessionJournal {
       }
       throw new AggregateError(
         failure === undefined ? [cleanup] : [failure, cleanup],
-        `Session "${id}" seed cleanup unconfirmed (${(cleanup as Error)?.message ?? cleanup}). ` +
+        `Session "${id}" seed cleanup unconfirmed. ` +
           'Verify the current session before removing any incomplete seed or reusing the ID.',
         { cause: failure ?? cleanup },
       );
@@ -561,12 +539,6 @@ export class SessionJournal {
     return { message, bytes: Buffer.byteLength(JSON.stringify(message), 'utf8') + 1 };
   }
 
-  /**
-   * Validate one append receipt. `expected` holds the original request's
-   * per-row booleans; the receipt is then confirmed only when every row
-   * matches exactly. Without `expected` (historical reads) any boolean is
-   * accepted, and a false row must still qualify as extractable.
-   */
   readReceipt(
     receipt: AppendReceipt,
     start: number,
@@ -574,38 +546,8 @@ export class SessionJournal {
     expected?: boolean[],
     identity?: SessionIdentity,
   ): { events: DecodedJournalEvent[] } {
-    if (
-      receipt.count !== count ||
-      !Array.isArray(receipt.messages) ||
-      receipt.messages.length !== count
-    ) {
-      throw new Error('Incomplete runtime message receipt');
-    }
-    const events = receipt.messages.map((row, index) => {
-      const messageRow = row as unknown as MessageRow & { seq: number };
-      // A row without this codec's marker was not written here: it belongs to
-      // another writer that appends to the same cloud Session. Reporting it as
-      // a lost skip_extract flag would send the operator after the wrong bug.
-      if (harnessMeta(messageRow)?.codec !== this.#codec.format) throw foreignRow();
-      if (
-        (messageRow.skip_extract !== true && messageRow.skip_extract !== false) ||
-        (expected !== undefined && messageRow.skip_extract !== expected[index])
-      ) {
-        throw new Error('AgentArts did not preserve skip_extract');
-      }
-      if (
-        identity &&
-        this.identities?.mode === 'provider' &&
-        (messageRow.actor_id !== identity.actorId ||
-          messageRow.assistant_id !== identity.assistantId)
-      ) {
-        throw positionConflict(start + index);
-      }
-      if (messageRow.seq !== start + index + 1)
-        throw new Error('Invalid runtime message receipt position');
-      return this.#codec.decodeMessage(messageRow);
-    });
-    return { events };
+    const owner = this.identities ? identity : undefined;
+    return decodeReceipt(this.#codec, receipt, start, count, expected, owner);
   }
 
   /** Bounded look-back window of the tool-call origin lookup (RFC 0004). */
@@ -618,15 +560,16 @@ export class SessionJournal {
   // never share a scan, because the same session ID on another backend is a
   // different history. Rows without the writer's actor/assistant never match,
   // so a foreign backend's history cannot decide this writer's verdicts.
-  #originReads = new Map<string, Promise<Map<string, PendingToolCall>>>();
+  #originReads = new Map<string, Promise<MemoryToolOrigin>>();
 
   async #readPendingCalls(
     id: string,
     origin: MemoryToolOrigin,
     identity?: SessionIdentity,
     connection?: PinnedConnection,
-  ): Promise<Map<string, PendingToolCall>> {
-    const pending = new Map<string, PendingToolCall>();
+  ): Promise<MemoryToolOrigin> {
+    // Historical calls retain their original names even when tools are now disabled.
+    const pending = new MemoryToolOrigin(origin.names);
     const signal = AbortSignal.timeout(5000);
     const { total } = await this.listMessages(id, 0, 1, signal, true, connection);
     const start = Math.max(0, total - SessionJournal.ORIGIN_LOOKUP_ROWS);
@@ -635,29 +578,10 @@ export class SessionJournal {
       const page = await this.listMessages(id, offset, count, signal, true, connection);
       // A gap or undecodable result could hide a completed call. Discard
       // the whole scan rather than assigning an older call to a new result.
-      // In provider mode a foreign row is a foreign history even when it
-      // decodes: the scan answers this writer's verdicts only.
-      const { events } = identity
-        ? this.readReceipt({ count, messages: page.items }, offset, count, undefined, identity)
-        : this.readReceipt({ count, messages: page.items }, offset, count);
-      for (const event of events) {
-        if (event.type !== 'tool/call' && event.type !== 'tool/result') continue;
-        const data = event.payload.data as Record<string, unknown>;
-        if (event.type === 'tool/result') {
-          const callId = (data.message as { toolCallId?: unknown } | undefined)?.toolCallId;
-          if (typeof callId === 'string') pending.delete(callId);
-          continue;
-        }
-        const { callId, name, turn, step } = data;
-        if (typeof callId !== 'string') continue;
-        const verdict =
-          typeof name !== 'string' || pending.has(callId)
-            ? 'unknown'
-            : origin.names.has(name)
-              ? 'memory'
-              : 'foreign';
-        pending.set(callId, { origin: verdict, turn, step });
-      }
+      const { events } = this.readReceipt(
+        { count, messages: page.items }, offset, count, undefined, identity,
+      );
+      for (const event of events) pending.classify(id, event);
     }
     return pending;
   }
@@ -671,9 +595,10 @@ export class SessionJournal {
   ): Promise<OriginVerdict[]> {
     const origin = this.toolOrigin;
     if (!origin || !requests.length) return [];
-    // Same key the append queue batches on: session + connection. A failed
-    // read leaves nothing cached, so the retry answers conservatively.
-    const key = connection ? connectionKey(id, connection) : id;
+    // Share only scans authorized for the same writer and connection.
+    const key = JSON.stringify([
+      connection ? connectionKey(id, connection) : id, identity?.actorId, identity?.assistantId,
+    ]);
     let read = this.#originReads.get(key);
     if (!read) {
       read = this.#readPendingCalls(id, origin, identity, connection).finally(() =>
@@ -682,17 +607,7 @@ export class SessionJournal {
       this.#originReads.set(key, read);
     }
     const pending = await read;
-    return requests.map(({ callId, turn, step }) => {
-      const call = pending.get(callId);
-      if (
-        !call ||
-        (turn !== undefined && call.turn !== undefined && turn !== call.turn) ||
-        (step !== undefined && call.step !== undefined && step !== call.step)
-      )
-        return 'unknown';
-      pending.delete(callId);
-      return call.origin;
-    });
+    return requests.map(({ callId, turn, step }) => pending.consume(id, callId, turn, step));
   }
 
   async listMessages(
@@ -739,8 +654,9 @@ export class SessionJournal {
       connection = history?.connection ?? this.captureConnection(),
     }: HeadOptions = {},
   ): Promise<SessionHead | undefined> {
-    const complete = !history && listed?.meta?.harness?.header &&
-      (this.identities?.mode !== 'provider' || (listed.actor_id && listed.assistant_id));
+    const listedOwner = (listed?.actor_id ?? listed?.actorId) &&
+      (listed?.assistant_id ?? listed?.assistantId);
+    const complete = !history && listed?.meta?.harness?.header && (!this.identities || listedOwner);
     let session: SessionHead;
     try {
       session = complete ? listed! : await this.#store.getSession(id, signal, connection);
@@ -782,9 +698,6 @@ export class SessionJournal {
       ) throw new SessionHistoryUnavailableError();
       // Even the count probe avoids reading a fork's inherited prefix.
       probeOffset = inherited;
-      this.identities.assertOwnership(session, history.identity, id, true);
-      if (!(await this.identities.confirmBinding(id, history.identity)))
-        throw new SessionHistoryUnavailableError();
     }
     if (session?.id !== id) throw new Error('AgentArts returned a different session ID');
     if (session.meta?.harness?.storage !== MESSAGE_STORAGE) {
@@ -793,10 +706,12 @@ export class SessionJournal {
     if (session.meta.harness.format !== this.#codec.format) {
       throw new Error('Unsupported AgentArts runtime format');
     }
-    // Credential rotation requires a positive owner match even in static mode.
-    if (!history && this.identities && (verifyAccess || this.identities.mode === 'provider')) {
-      const bound = identity ?? (await this.identities.resolveWriter(id));
-      this.identities.assertOwnership(session, bound, id, true);
+    // Check the session owner before even probing the message count.
+    if (this.identities) {
+      const owner = history?.identity ?? identity ?? (await this.identities.resolveWriter(id));
+      this.identities.assertOwnership(session, owner, id);
+      if (history && !(await this.identities.confirmBinding(id, history.identity)))
+        throw new SessionHistoryUnavailableError();
     }
     const { total, items } = await this.listMessages(
       id, probeOffset, 1, signal, verifyAccess, connection,
@@ -806,7 +721,7 @@ export class SessionJournal {
         (items.length && items[0]?.seq !== probeOffset + 1))
       throw new Error('Invalid AgentArts message count probe');
     if (verifyAccess && items.length && identity) {
-      this.identities?.assertOwnership(items[0], identity, id, true);
+      this.identities?.assertOwnership(items[0], identity, id);
       this.#codec.decodeMessage(items[0]);
     }
     return { ...session, next_seq: total, revision: String(total) };
@@ -841,7 +756,7 @@ export class SessionJournal {
       const { items, total } = await this.listMessages(id, offset, limit, signal, false, connection);
       if (total < end || !items.length || items.length > limit)
         throw new Error('Missing AgentArts message page');
-      if (history || this.identities?.mode === 'provider') {
+      if (history || this.identities) {
         for (const row of items) {
           if (history && (
             !row ||
@@ -850,8 +765,8 @@ export class SessionJournal {
             harnessMeta(row)?.codec !== this.#codec.format
           )) throw new SessionHistoryUnavailableError();
           if (row.actor_id !== undefined || row.assistant_id !== undefined ||
-              (history && (row.actorId !== undefined || row.assistantId !== undefined)))
-            this.identities?.assertOwnership(row, history?.identity ?? owner, id, true);
+              row.actorId !== undefined || row.assistantId !== undefined)
+            this.identities?.assertOwnership(row, history?.identity ?? owner, id);
         }
       }
       const receipt = { count: items.length, messages: items };
@@ -904,15 +819,7 @@ export class SessionJournal {
     identity?: SessionIdentity,
   ): { events: DecodedJournalEvent[] } {
     const result = this.readReceipt(receipt, start, records.length, expected, identity);
-    if (
-      result.events.some(
-        (event, index) =>
-          event.type !== records[index]!.type ||
-          !isDeepStrictEqual(event.payload, records[index]!.payload),
-      )
-    ) {
-      throw positionConflict(start);
-    }
+    verifyCommittedEvents(result.events, records, start);
     return result;
   }
 
@@ -925,14 +832,12 @@ export class SessionJournal {
     identity?: SessionIdentity,
     connection?: PinnedConnection,
   ): Promise<{ events: DecodedJournalEvent[] }> {
-    const checkIdentity = () => this.identities?.assertStaticBinding(id, identity);
-    checkIdentity();
     const body = this.messageBatch(records, start, batchId, encoded, identity);
     // The request's own rows are the per-row booleans every receipt and range
     // lookup must reproduce exactly, including across retries of this batch.
     const expected = (body.messages as MessageRow[]).map((message) => message.skip_extract);
     try {
-      const receipt = await this.#store.appendMessages(id, body, checkIdentity, connection);
+      const receipt = await this.#store.appendMessages(id, body, connection);
       return this.verifyReceipt(receipt, records, start, expected, identity);
     } catch (error) {
       if (

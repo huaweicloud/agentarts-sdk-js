@@ -5,7 +5,7 @@ import {
   ENV_SPACE_ID,
   type DeploymentConfig,
   type RawMemoryConfig,
-} from './memory/memory-config.js';
+} from './shared/memory-config.js';
 import {
   DESKTOP_STORAGE_FIELD,
   type DesktopStorage,

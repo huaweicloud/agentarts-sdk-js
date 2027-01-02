@@ -1,4 +1,4 @@
-import { parseMemorySummary } from '../shared/memory-summary.js';
+import { readFact, readPreference, readSummary } from '../shared/memory-content.js';
 
 /** Readable text for the reference UI only. Unknown shapes keep their original text. */
 export function memoryContentView(
@@ -9,7 +9,7 @@ export function memoryContentView(
   switch (strategyType) {
     case 'summary': {
       // Recognize only the emitted wrappers. Unknown markup stays literal text.
-      const parsed = parseMemorySummary(text);
+      const parsed = readSummary(text);
       if (parsed) {
         return {
           preview: parsed.summary,
@@ -19,30 +19,30 @@ export function memoryContentView(
       }
       break;
     }
-    case 'semantic':
+    case 'semantic': {
+      // The host and UI share one conservative decoder: extra fields keep the
+      // full body instead of being silently dropped from the preview.
+      const fact = readFact(text);
+      if (fact !== undefined) {
+        const body = fact.trim();
+        return { preview: body, detail: body };
+      }
+      break;
+    }
     case 'user_preference': {
-      if (!text.startsWith('{')) break;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        break;
+      const parsed = readPreference(text);
+      if (parsed) {
+        const body = parsed.preference.trim();
+        const categoryText = parsed.categories
+          ? parsed.categories.map((value) => value.trim()).filter(Boolean).join(' · ')
+          : '';
+        return {
+          preview: body,
+          detail: [body, parsed.context?.trim() ?? '', categoryText]
+            .filter(Boolean).join('\n\n'),
+        };
       }
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) break;
-      const { fact, preference, context, categories } = parsed as Record<string, unknown>;
-      if (strategyType === 'semantic' && typeof fact === 'string' && fact.trim()) {
-        return { preview: fact.trim(), detail: fact.trim() };
-      }
-      if (strategyType !== 'user_preference' || typeof preference !== 'string' || !preference.trim()) break;
-      const body = preference.trim();
-      const categoryText = Array.isArray(categories) && categories.every((value) => typeof value === 'string')
-        ? categories.map((value: string) => value.trim()).filter(Boolean).join(' · ')
-        : '';
-      return {
-        preview: body,
-        detail: [body, typeof context === 'string' ? context.trim() : '', categoryText]
-          .filter(Boolean).join('\n\n'),
-      };
+      break;
     }
     case 'episodic': {
       const segments = text.split(/\s+→\s+/).map((segment) => segment.trim()).filter(Boolean);

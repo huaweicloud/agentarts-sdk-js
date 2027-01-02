@@ -24,7 +24,7 @@
  * @module dsh-agentarts-memory/client/memory-turn
  */
 
-import { normalizedContent } from '../memory/search-shape.js';
+import { normalizedContent } from '../shared/memory-content.js';
 import type { PresentedMemory } from '../shared/memory-presentation.js';
 
 /** Chat renderer kind (and Definition kind) of one projected reference set. */

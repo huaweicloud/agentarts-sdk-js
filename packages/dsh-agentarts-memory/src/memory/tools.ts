@@ -27,10 +27,11 @@ import type { MemoryHit } from './search-shape.js';
 import { classifyFailure, MemoryError } from './failure.js';
 import { MEMORY_LIMITS, type ResolvedMemoryConfig } from './memory-config.js';
 import type { SessionIdentities } from '../shared/identity.js';
-import { truncateByCodePoints } from './query.js';
+import { MEMORY_SEARCH_TOOL, MEMORY_SAVE_TOOL } from '../shared/tool-names.js';
+import { cleanToolQuery } from './query.js';
 import { SearchCooldown } from './search-throttle.js';
 import { assertCurrent, backendOf, createSearch } from './search-run.js';
-import { within } from './abort.js';
+import { toolDeadline, within } from './abort.js';
 import type { AgentArtsMemoryClient } from '../shared/agentarts-memory-client.js';
 import type { ToolContext, ToolDefinition } from '../types.js';
 
@@ -56,7 +57,7 @@ function registerTool(
 }
 
 /** Exact names of the memory tools this plugin registers (RFC 0004 origin tracking). */
-export const MEMORY_TOOL_NAMES = ['huawei_memory_search', 'huawei_memory_save'] as const;
+export { MEMORY_TOOL_NAMES } from '../shared/tool-names.js';
 
 /** Model-facing search guidance; proactive advice depends on the recall mode. */
 const SEARCH_DESCRIPTION =
@@ -161,6 +162,7 @@ function renderSearchOutput(
  * @param identities - the plugin's platform-identity policy
  * @param cooldown - the search cooldown shared with the auto-recall lanes
  * @param sessionHistoryAvailable - whether huawei_session_history is registered in this scope
+ * @param scope - cancellation on settings changes or disposal
  * @returns one disposer that unregisters everything this call registered —
  *          the caller owns the scope (see {@link registerTool}); a failure
  *          partway through registration rolls back here and throws instead
@@ -173,6 +175,7 @@ export function applyTools(
   identities: SessionIdentities,
   cooldown: SearchCooldown,
   sessionHistoryAvailable = false,
+  scope: AbortSignal = new AbortController().signal,
 ): () => void {
   const search = createSearch(ctx, client, cooldown, 'memory search');
   /**
@@ -201,7 +204,7 @@ export function applyTools(
   const disposers: Array<() => void> = [];
   try {
     registerTool(ctx, disposers, {
-      name: 'huawei_memory_search',
+      name: MEMORY_SEARCH_TOOL,
       description: searchDescription(config.recall.mode, sessionHistoryAvailable),
       parameters: {
         type: 'object',
@@ -271,7 +274,7 @@ export function applyTools(
         // The tool shares the auto-recall final length validation (RFC 0003):
         // a blank query is a parameter error; an over-long one is capped by
         // code points, never silently rejected.
-        const query = truncateByCodePoints(String(raw.query ?? '').trim());
+        const query = typeof raw.query === 'string' ? cleanToolQuery(raw.query) : '';
         if (query === '') throw new Error('query must not be empty');
         // Clamp to the advertised limits: 0, negatives or oversized values
         // would otherwise reach the backend and fail there as a 400.
@@ -297,9 +300,8 @@ export function applyTools(
           // Every non-cancellable await below (identity, visibility) is raced
           // against this signal, so a provider that ignores it cannot park the
           // explicit tool either.
-          const timeout = hostSignal
-            ? AbortSignal.any([hostSignal, AbortSignal.timeout(config.timeoutMs)])
-            : AbortSignal.timeout(config.timeoutMs);
+          const timeout = toolDeadline(config.timeoutMs, scope, hostSignal);
+          timeout.throwIfAborted();
           const backend = backendOf(client);
           const identity = await within(identities.searchIdentity(sessionId), timeout);
           if (identity === undefined) {
@@ -322,12 +324,9 @@ export function applyTools(
           );
           timeout.throwIfAborted();
           const { total, fresh } = await within(context.select(session, hits), timeout);
-          // The query and the session reads above may span an unbind or a
-          // binding change: re-confirm before returning anything. Stale-lane
-          // results must not leak into a session another actor now owns —
-          // nor into another backend or authentication generation than the
-          // ones this call started under.
-          if (!(await within(identities.confirmBinding(sessionId, identity), timeout))) {
+          // A host can rebind the session while search or context selection is pending.
+          if (identities.mode === 'provider' &&
+              !(await within(identities.confirmBinding(sessionId, identity), timeout))) {
             throw new MemoryError(
               'conflict',
               'The memory identity of this session changed during the search; refusing to return results',
@@ -378,7 +377,7 @@ export function applyTools(
       },
     });
     registerTool(ctx, disposers, {
-      name: 'huawei_memory_save',
+      name: MEMORY_SAVE_TOOL,
       description:
         'Not available: returns saved: false and stores nothing.',
       parameters: {

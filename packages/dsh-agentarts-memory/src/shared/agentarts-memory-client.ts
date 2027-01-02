@@ -63,7 +63,6 @@ interface RequestOptions {
   singleAttempt?: boolean;
   retryAppend?: boolean;
   pin?: PinnedConnection | { target: MemoryTarget };
-  checkIdentity?: () => void;
 }
 
 export type MemoryTarget = { endpoint: URL; space: string };
@@ -345,7 +344,6 @@ export class AgentArtsMemoryClient {
   appendMessages(
     id: string,
     body: RequestBody,
-    checkIdentity?: () => void,
     connection?: PinnedConnection,
     signal?: AbortSignal,
   ): Promise<any> {
@@ -354,7 +352,6 @@ export class AgentArtsMemoryClient {
       signal,
       retryAppend: true,
       pin: connection,
-      checkIdentity,
     });
   }
 
@@ -441,7 +438,7 @@ export class AgentArtsMemoryClient {
   async #request(
     method: string,
     path: string,
-    { body, signal, singleAttempt, retryAppend, pin, checkIdentity }: RequestOptions = {},
+    { body, signal, singleAttempt, retryAppend, pin }: RequestOptions = {},
   ): Promise<any> {
     const connection = pin && 'authentication' in pin ? pin : undefined;
     const readCredentials = connection && this.#readCredentials.get(connection);
@@ -457,7 +454,6 @@ export class AgentArtsMemoryClient {
     const checkDispatch = () => {
       signal?.throwIfAborted();
       this.#assertConnection(expected);
-      checkIdentity?.();
     };
     // Retry only what repeating cannot corrupt: idempotent reads, and message
     // posts that carry an idempotency key. Creation and deletes are never

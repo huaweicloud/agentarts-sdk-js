@@ -11,6 +11,8 @@
  * @module dsh-agentarts-memory/memory/search-shape
  */
 
+import type { MemoryIdentity } from '../shared/identity.js';
+import { MemoryError } from './failure.js';
 import { DEFAULT_RERANK } from './memory-config.js';
 
 /** One normalized memory search hit. */
@@ -170,29 +172,38 @@ export function normalizeHit(raw: unknown): MemoryHit {
   };
 }
 
-/**
- * The identity of an ID-less hit: its whitespace-collapsed text. Formatting
- * differences (line breaks, runs of spaces) must not turn one memory into two.
- *
- * @param content - the memory text
- */
-export function normalizedContent(content: string): string {
-  return content.replace(/\s+/g, ' ').trim();
+export { normalizedContent } from '../shared/memory-content.js';
+
+/** Only an actual empty array is a successful search with no hits. */
+export function searchEntries(payload: unknown, limit?: number): Record<string, unknown>[] {
+  const data = payload as { records?: unknown; results?: unknown } | null;
+  const entries = data?.records ?? data?.results;
+  if (!Array.isArray(entries)) throw searchProtocolError();
+  const selected = limit === undefined ? entries : entries.slice(0, limit);
+  for (const entry of selected) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw searchProtocolError();
+  }
+  return selected;
 }
 
-/**
- * Normalise a search response envelope (`{records:[{record,score}]}` or
- * `{results:[…]}`) into hits, dropping entries with no text.
- *
- * @param payload - parsed response body
- */
-export function normalizeSearchResponse(payload: unknown): MemoryHit[] {
-  const data =
-    payload !== null && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
-  const entries = Array.isArray(data.records)
-    ? data.records
-    : Array.isArray(data.results)
-      ? data.results
-      : [];
-  return entries.map(normalizeHit).filter((hit) => hit.content !== '');
+function searchProtocolError(): MemoryError {
+  return new MemoryError('request', 'Memory search returned an unexpected response format');
+}
+
+export function normalizeSearchResponse(payload: unknown, identity?: MemoryIdentity): MemoryHit[] {
+  return searchEntries(payload).map((entry) => {
+    // The service may omit attribution, but must never contradict the requested owner.
+    const record = (entry.record ?? entry) as Record<string, unknown>;
+    if (identity) {
+      const actor = record.actor_id ?? record.actorId;
+      const assistant = record.assistant_id ?? record.assistantId;
+      if ((actor !== undefined && actor !== identity.actorId) ||
+          (identity.assistantId && assistant !== undefined && assistant !== identity.assistantId)) {
+        throw searchProtocolError();
+      }
+    }
+    const hit = normalizeHit(entry);
+    if (!hit.content) throw searchProtocolError();
+    return hit;
+  });
 }

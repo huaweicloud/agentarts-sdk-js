@@ -46,7 +46,17 @@ import { SessionStoreError } from '../shared/session-store-error.js';
 import { StorageHealth } from '../shared/storage-health.js';
 import { identityKey, SessionIdentityError, type MemoryIdentity } from '../shared/identity.js';
 import { MemoryNamespaceSwitchError, sameConnection, type PinnedConnection } from '../shared/agentarts-memory-client.js';
-import type { OriginVerdict } from '../memory/tool-origin.js';
+import { reattachResumedSession, type AgentCreatedPayload } from './workspace-restore.js';
+import type { OriginVerdict } from './tool-origin.js';
+
+function assertReadableVersion(header: SessionHeader, history?: HistoryReadAccess): void {
+  try {
+    assertVersion(header);
+  } catch (error) {
+    if (history) throw new SessionHistoryUnavailableError();
+    throw error;
+  }
+}
 
 function persistenceError(id: string, error: unknown): unknown {
   if ((error as { kind?: string })?.kind === 'missing_fork_prefix') {
@@ -114,8 +124,7 @@ function sanitizedCreateError(id: string, error: unknown): unknown {
   if ((error as { code?: string })?.code === SESSION_CREATE_CONNECTION_CHANGED) {
     return new HarnessError(message, SESSION_CREATE_CONNECTION_CHANGED);
   }
-  // An unconfirmed seed cleanup (removeSeed's AggregateError): its message
-  // embeds the cleanup's upstream text and its `cause` is serializable, so
+  // An unconfirmed seed cleanup carries a serializable upstream cause, so
   // only the fixed warning and the id survive.
   if (error instanceof AggregateError) {
     return new HarnessError(
@@ -254,75 +263,6 @@ function checkSessionLogThroughHost(
   if (SessionCtor) SessionCtor.create(meta.id, events, meta, inherited);
   else if (checkLog) checkLog(meta.id, meta, events, inherited, 'snapshot');
   else throw new Error('No session log validator available in @deepseek-ai/dsh-session');
-}
-
-/** Workspace registry/entity surface needed to restore a resumed session's group. */
-interface WorkspaceLike {
-  id?: string;
-  attachSession(sessionId: string): Promise<void>;
-}
-
-interface WorkspaceRegistryLike {
-  resolveBySession?(sessionId: string): unknown;
-  findByMainDirectory?(path: string): Promise<readonly WorkspaceLike[]>;
-}
-
-/** Payload of the host's `agent/created` event. */
-interface AgentCreatedPayload {
-  agent?: {
-    id?: string;
-    session?: {
-      id?: string;
-      header?: { id?: string; cwd?: string };
-    };
-  };
-  source?: string;
-}
-
-/**
- * Put a resumed session back under the workspace whose main directory matches
- * its header cwd.
- *
- * Workspace membership is local DSH state and is not part of the session
- * record stored in AgentArts. A session restored from the cloud therefore
- * appears in "Ungrouped" even when its original workspace still exists. On
- * resume (opening or replying to the session), attach it when exactly one
- * registered workspace starts in the session's directory. Failure is logged
- * and never blocks the resume.
- */
-async function reattachResumedSession(
-  ctx: any,
-  agent: AgentCreatedPayload['agent'],
-): Promise<void> {
-  const session = agent?.session;
-  const sessionId =
-    typeof session?.id === 'string'
-      ? session.id
-      : typeof session?.header?.id === 'string'
-        ? session.header.id
-        : '';
-  const cwd = session?.header?.cwd;
-  if (!sessionId || typeof cwd !== 'string' || !cwd) return;
-  try {
-    const registry: WorkspaceRegistryLike | undefined =
-      ctx.get?.('workspaceRegistry') ?? ctx.reflect?.get?.('workspaceRegistry');
-    if (!registry || typeof registry.findByMainDirectory !== 'function') return;
-    if (registry.resolveBySession?.(sessionId) !== undefined) return;
-    const matches = await registry.findByMainDirectory(cwd);
-    if (matches.length !== 1) {
-      if (matches.length > 1) {
-        ctx.logger?.warn?.(
-          `Session ${sessionId} matches ${matches.length} workspaces for '${cwd}'; leaving it ungrouped.`,
-        );
-      }
-      return;
-    }
-    await matches[0]!.attachSession(sessionId);
-  } catch (error) {
-    ctx.logger?.warn?.(
-      `Could not restore workspace grouping for resumed session ${sessionId}: ${String(error)}`,
-    );
-  }
 }
 
 /** The AgentArts-backed implementation of the DSH session persistence interface. */
@@ -524,7 +464,7 @@ export class DshSessionPersistence extends SessionPersistence {
     const runtime = harnessMetadata(head, { allowPendingSeed: deferredSeed });
     if (runtime.format !== 'dsh/v1') throw new Error('Unsupported DSH session format');
     assertStoredId(id, runtime.header as unknown as SessionHeader);
-    assertVersion(runtime.header as unknown as SessionHeader);
+    assertReadableVersion(runtime.header as unknown as SessionHeader, history);
     const handle = new DshSessionHandle(
       this.journal,
       id,
@@ -607,13 +547,7 @@ export class DshSessionPersistence extends SessionPersistence {
       });
       if (head === undefined) return undefined;
       const header = harnessMetadata(head).header as unknown as SessionHeader;
-      if (history) {
-        try {
-          assertVersion(header);
-        } catch {
-          throw new SessionHistoryUnavailableError();
-        }
-      }
+      if (history) assertReadableVersion(header, history);
       return {
         header,
         revision: SessionPersistenceRevision(head.revision),
@@ -806,8 +740,8 @@ class DshSessionHandle implements SessionHandle {
   }
 
   /** One live event from the `session/event` listener; a synchronous failure latches the queue. */
-  async appendLive(event: SessionEvent, allowExtraction = true): Promise<void> {
-    return this.#append([event], {}, true, allowExtraction);
+  async appendLive(event: SessionEvent): Promise<void> {
+    return this.#append([event], {}, true);
   }
 
   /**
@@ -833,7 +767,6 @@ class DshSessionHandle implements SessionHandle {
     events: readonly SessionEvent[],
     options: { signal?: AbortSignal },
     live: boolean,
-    allowExtraction = true,
   ): Promise<void> {
     this.check('append', true);
     options.signal?.throwIfAborted();
@@ -855,7 +788,6 @@ class DshSessionHandle implements SessionHandle {
         batch[0].seq,
         undefined,
         options.signal,
-        allowExtraction,
         this.#classify(batch),
       );
     } catch (error) {
@@ -905,7 +837,6 @@ class DshSessionHandle implements SessionHandle {
     }
   }
 
-  /** Drain the queue: origin verdicts and identity checks resolve inside it. */
   async #drain(): Promise<void> {
     await this.writer?.flush();
   }
@@ -929,8 +860,7 @@ class DshSessionHandle implements SessionHandle {
   async finalize(failure?: unknown): Promise<void> {
     try {
       try {
-        // Origin verdicts and identity checks resolve inside the queue, so the
-        // close flush already waits for events this handle accepted.
+        // Closing drains accepted events, including pending tool origin lookups.
         await this.writer?.close();
       } catch (error) {
         failure ??= error;

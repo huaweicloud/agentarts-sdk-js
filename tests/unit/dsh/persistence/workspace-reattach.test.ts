@@ -8,7 +8,7 @@ import {
 } from '../../../../packages/dsh-agentarts-memory/src/persistence/journal.js';
 import { dshCodec } from '../../../../packages/dsh-agentarts-memory/src/persistence/message-codec.js';
 
-const cwd = '/Users/kam/Documents/deepseek-harness/default-workspace';
+const cwd = '/workspace/example';
 const sessionId = 'session-restored';
 
 interface FakeWorkspace {
@@ -128,7 +128,7 @@ test('workspace lookup failures are logged and never fail the resume', async (t)
   const { ctx, created, dispose } = await mount(t, {
     resolveBySession: () => undefined,
     async findByMainDirectory() {
-      throw new Error('ENOENT: no such directory');
+      throw new Error(`ENOENT: ${cwd}`);
     },
   });
   const warns: string[] = [];
@@ -136,8 +136,8 @@ test('workspace lookup failures are logged and never fail the resume', async (t)
   await created(resumed());
   dispose();
   assert.equal(warns.length, 1);
-  assert.match(warns[0]!, /session-restored/);
-  assert.match(warns[0]!, /ENOENT/);
+  assert.match(warns[0]!, /workspace grouping/);
+  for (const value of [cwd, sessionId, 'ENOENT']) assert.ok(!warns[0]!.includes(value));
 });
 
 test('a host without the workspace service still resumes the session', async (t) => {

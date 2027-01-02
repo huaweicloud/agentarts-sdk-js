@@ -118,13 +118,24 @@ test('normalizeHit never throws on junk', () => {
 test('normalizeSearchResponse accepts records and results envelopes', () => {
   assert.equal(normalizeSearchResponse({ records: [{ record: RECORD, score: 0.9 }] }).length, 1);
   assert.equal(normalizeSearchResponse({ results: [{ record: RECORD, score: 0.9 }] }).length, 1);
-  assert.equal(normalizeSearchResponse({}).length, 0);
-  assert.equal(normalizeSearchResponse(undefined).length, 0);
-  // Entries without text are dropped rather than surfaced as empty memories.
-  assert.equal(
-    normalizeSearchResponse({ results: [{ record: { id: 'x' }, score: 0.9 }] }).length,
-    0,
-  );
+  assert.deepEqual(normalizeSearchResponse({ records: [] }), []);
+  for (const payload of [
+    {}, undefined, { records: 'bad' }, { results: [null] },
+    { results: [{ record: { id: 'x' }, score: 0.9 }] },
+  ]) {
+    assert.throws(() => normalizeSearchResponse(payload), { code: 'request' });
+  }
+});
+
+test('search rejects attributed hits that contradict the requested identity', () => {
+  const identity = { actorId: 'owner', assistantId: 'assistant' };
+  for (const fields of [{ actor_id: 'foreign' }, { assistantId: 'foreign' }]) {
+    const record = { ...RECORD, ...fields };
+    for (const entry of [record, { record }]) {
+      assert.throws(() => normalizeSearchResponse({ records: [entry] }, identity), { code: 'request' });
+    }
+  }
+  assert.equal(normalizeSearchResponse({ results: [RECORD] }, identity).length, 1);
 });
 
 test('searchMemories sends the Bearer header and the expected body', async () => {

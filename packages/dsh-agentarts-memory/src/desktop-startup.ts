@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolveMemoryEndpoint } from './shared/agentarts-memory-client.js';
 import { MEMORY_API_KEY_ENV } from './shared/credential-provider.js';
-import { ENV_ENDPOINT, ENV_SPACE_ID } from './memory/memory-config.js';
+import { ENV_ENDPOINT, ENV_SPACE_ID } from './shared/memory-config.js';
 import { DESKTOP_STORAGE_FIELD, type DesktopStorage } from './shared/connection-check.js';
 import { REF_NAME, type ConnectionSettings } from './connection-settings.js';
 

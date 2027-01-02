@@ -95,6 +95,8 @@ export const en = {
   desktopStorage: 'Session storage method',
   cloudStorage: 'AgentArts Memory Space',
   localStorage: 'Local (JSONL)',
+  cloudStorageHint:
+    'New sessions, including tool arguments and results, are saved to the cloud (AgentArts Memory Space). They remain saved when memory extraction or recall is turned off.',
   restartFromLocal: 'Local storage is still in use. Fully quit and reopen DSH Desktop to apply the changes.',
   restartFromCloud: 'AgentArts is still in use. Fully quit and reopen DSH Desktop to apply the changes.',
   storageListAuth: 'Stored sessions are unavailable: access was denied.',
@@ -204,6 +206,8 @@ export const zh: Record<CopyKey, string> = {
   desktopStorage: '会话存储方式',
   cloudStorage: 'AgentArts 记忆空间',
   localStorage: '本地（JSONL）',
+  cloudStorageHint:
+    '新会话（包括工具参数和结果）会保存到云端（AgentArts 记忆空间）。关闭记忆提取或召回后仍会保存。',
   restartFromLocal: '当前仍使用本地存储。请完全退出并重新打开 DSH Desktop 以应用变更',
   restartFromCloud: '当前仍使用 AgentArts。请完全退出并重新打开 DSH Desktop 以应用变更',
   storageListAuth: '云端会话暂不可用：访问被拒绝。',
