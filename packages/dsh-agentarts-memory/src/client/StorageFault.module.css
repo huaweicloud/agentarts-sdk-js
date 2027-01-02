@@ -1,0 +1,171 @@
+/*
+ * Sidebar storage-fault warning, next to the New Session row.
+ *
+ * The host shell owns the row: .newSessionRow is a flex row whose New
+ * Session button carries flex:1 (full width), turning into a column under
+ * .collapsed with a 36px icon. `display: contents` on the layer wrapper
+ * would let the warning compete with the button inside the host row, so
+ * while faulty the wrapper takes the row's stretch (flex:1 + min-width:0)
+ * and stacks the forwarded children above the compact warning itself:
+ * the button keeps its full width inside our stack, and in the collapsed
+ * rail the stack keeps the icon column geometry (36px) with a small mark.
+ */
+
+/* While faulty: plugin-owned stack that carries the row's stretch. */
+.root {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 0;
+  margin: 0;
+  min-inline-size: 0;
+}
+
+/* The host's New Session button keeps its own height/flex; inside the
+ * wrapper it is the only stretch item, so it renders full width. */
+.content {
+  display: flex;
+  align-items: center;
+  min-inline-size: 0;
+}
+
+.content > * {
+  flex: 1 1 auto;
+}
+
+/* The warning line: one small mark column plus a subordinate copy column
+ * (the copy and optional Retry flow inline inside it). No card treatment. */
+.warning {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: start;
+  column-gap: 6px;
+  margin: 0;
+  padding-block-start: 2px;
+  min-inline-size: 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+/* The copy cell: the message and optional Retry flow on one wrapped line. */
+.copy {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 6px;
+  min-inline-size: 0;
+}
+
+/* One small amber warning mark, aligned to the first text line. */
+.mark {
+  margin-block-start: 6px;
+  display: inline-block;
+  inline-size: 6px;
+  block-size: 6px;
+  rotate: 45deg;
+  border-radius: 1.5px;
+  background: var(--dsw-alias-state-warn-primary);
+}
+
+.text {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Compact DSH-style retry: plain text button, secondary label color. */
+.retry {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.retry:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid
+    var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+@media (hover: hover) {
+  .retry:hover:enabled {
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.retry:disabled {
+  color: var(--dsw-alias-label-tertiary);
+  cursor: default;
+}
+
+/* Collapsed rail (narrow): the host row is a column and the New Session
+ * renders as its plain 36px icon control. Our wrapper keeps the icon
+ * column geometry — no stretch — and the mark centers under the icon. */
+.root[data-narrow] {
+  flex: 0 0 auto;
+  align-items: center;
+}
+
+.root[data-narrow] .content {
+  display: block;
+}
+
+.root[data-narrow] .content > * {
+  flex: none;
+}
+
+.warning[data-narrow] {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  min-block-size: 28px;
+  padding-block-start: 0;
+}
+
+/* The narrow disclosure anchor: the amber mark inside a native button so
+ * Tab reaches it and Enter runs its action (Retry for a list fault; for a
+ * create fault only the Tooltip's own disclosure, never a create). The
+ * click area covers the full 28px square the row allots the mark. */
+.narrowButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 28px;
+  min-block-size: 28px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.narrowButton:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid
+    var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+.warning[data-narrow] .mark {
+  margin-block-start: 0;
+  inline-size: 8px;
+  block-size: 8px;
+}
+
+/* Narrow mode hides the textual copy: the Tooltip (or the anchor's
+   accessible name as the fallback) describes the fault instead. */
+.warning[data-narrow] .copy,
+.warning[data-narrow] .text,
+.warning[data-narrow] .retry {
+  display: none;
+}

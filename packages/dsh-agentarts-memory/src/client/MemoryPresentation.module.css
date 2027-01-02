@@ -1,0 +1,571 @@
+/* Quiet memory furniture: no section, row, or tag backgrounds — only hairline
+ * outline ink (label-secondary on border-l4) over the conversation surface.
+ * Tokens are DSH semantic aliases; nothing here defines theme values. */
+
+.root {
+  display: inline-block;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  text-align: start;
+}
+
+.summary {
+  display: inline-flex;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 29px;
+  align-items: center;
+  gap: 7px;
+  padding-inline-end: 8px;
+  border-radius: 4px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  line-height: 21px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.summary::-webkit-details-marker {
+  display: none;
+}
+
+.summary:focus-visible,
+.actionTrigger:focus-visible,
+.toggle:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-link));
+  outline-offset: 2px;
+}
+
+@media (hover: hover) {
+  .summary:hover {
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.icon {
+  flex: 0 0 13px;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.icon svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+.title {
+  min-width: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+/* The compact assistant-action trigger: same hairline-quiet ink and geometry
+ * as the neighboring icon actions, with a text label that truncates rather
+ * than pushing branch/usage/time out of the row on narrow viewports. */
+.actionTrigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: calc(28px + var(--dsh-content-font-delta, 0px));
+  max-width: min(240px, 42vw);
+  min-width: 0;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
+  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.actionIcon {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+}
+
+.actionIcon svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+.actionTrigger .chevron {
+  flex: 0 0 5px;
+}
+
+.actionTrigger[aria-expanded='true'] .chevron {
+  transform: translateY(1px) rotate(225deg);
+}
+
+@media (hover: hover) {
+  .actionTrigger:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-secondary);
+  }
+}
+
+/* Portaled list surface anchored to the trigger by the placement effect.
+ * It sits above the transcript but below tooltips/modals. */
+.panel {
+  position: fixed;
+  z-index: 100;
+  box-sizing: border-box;
+  max-width: calc(100vw - 16px);
+  padding: 8px 10px;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-panel);
+  color: var(--dsw-alias-label-primary);
+  text-align: start;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.panel .list {
+  margin: 0;
+  max-width: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .panel {
+    animation: card-arrive 120ms ease-out both;
+  }
+}
+
+.chevron {
+  flex: 0 0 5px;
+  width: 5px;
+  height: 5px;
+  border-inline-end: 1.2px solid currentColor;
+  border-block-end: 1.2px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+}
+
+.root[open] > .summary > .chevron,
+.toggle[aria-expanded='true'] .chevron {
+  transform: translateY(1px) rotate(225deg);
+}
+
+.list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  column-gap: 8px;
+  max-width: 550px;
+  margin: 1px 0 5px 27px;
+  padding: 0;
+  list-style: none;
+}
+
+.item {
+  position: relative;
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: start;
+  min-height: 30px;
+  padding-block: 2px;
+}
+
+/* Collapsed: a true single line clipped to the container width. */
+.entry {
+  display: flex;
+  min-width: 0;
+  align-items: start;
+}
+
+.snippet {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 13px;
+  line-height: 26px;
+  overflow-wrap: anywhere;
+}
+
+.snippet :global([data-markdown-variant='compact']) {
+  margin: 0;
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.snippet :global([data-markdown-variant='compact'] > :first-child) {
+  margin-top: 0;
+}
+
+.snippet :global([data-markdown-variant='compact'] > :last-child) {
+  margin-bottom: 0;
+}
+
+.item[data-expanded='false'] .snippet {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.item[data-expanded='false'] .snippet :global([data-markdown-variant='compact']) {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Collapsed rows stay a true single line regardless of Markdown blocks. */
+.item[data-expanded='false']
+  .snippet
+  :global([data-markdown-variant='compact'] :is(p, ul, ol, li, h1, h2, h3, h4, h5, h6, blockquote)) {
+  display: inline;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.item[data-expanded='false']
+  .snippet
+  :global([data-markdown-variant='compact'] li + li::before) {
+  content: ' · ';
+}
+
+.item[data-expanded='true'] .snippet {
+  line-height: 1.65;
+  padding-block: 2px;
+}
+
+.toggle {
+  flex: 0 0 28px;
+  display: grid;
+  inline-size: 28px;
+  min-height: 26px;
+  place-items: center;
+  margin-inline-start: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.toggle .chevron {
+  width: 6px;
+  height: 6px;
+  border-inline-end-width: 1.5px;
+  border-block-end-width: 1.5px;
+}
+
+@media (hover: hover) {
+  .entry:hover .toggle {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-secondary);
+  }
+
+  .toggle:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.meta {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-height: 26px;
+  gap: 7px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+  line-height: 17px;
+  white-space: nowrap;
+}
+
+.time {
+  font-variant-numeric: tabular-nums;
+}
+
+/* DSH Tag capsule geometry: fixed inline-size with border-box (every pill
+ * in the list is pixel-identical — no label-length raggedness), full pill
+ * radius, hairline border-l4, flex-shrink 0 so the meta line never crushes
+ * a capsule. No fill anywhere — no row backgrounds. The width comes from
+ * the component's own data-lang (copyFor's locale, not the host document's
+ * runtime html lang, which may not match): a compact CJK width, a wider
+ * latin one. */
+.type {
+  display: inline-flex;
+  justify-content: center;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  inline-size: 42px;
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: 999px;
+  corner-shape: round;
+  padding: 1px 8px;
+  font-size: 11px;
+  line-height: 17px;
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-secondary);
+}
+
+/* Latin labels ("Preference") are wider than CJK: their fixed width rides
+ * the component's own language state, not the host document's lang. */
+.root[data-lang='en'] .type {
+  inline-size: 76px;
+}
+
+/* Five muted inks on actual different hues — each a DSH static color mixed
+ * toward the secondary label so the pill stays quiet against the surface.
+ * The underlying hues (blue, violet, amber, green, red) sit far enough
+ * apart in hue angle that the mixes stay distinct after the mute, and each
+ * keeps enough chroma and contrast to read at 11px on the conversation
+ * surface. No italic, no underline — the hue alone carries the category.
+ *
+ *   semantic        --dsw-alias-link
+ *   episodic        --dsw-static-violet-600
+ *   user_preference --dsw-static-amber-600
+ *   summary         --dsw-static-green-500
+ *   procedural      --dsw-static-red-500
+ */
+.type[data-type='semantic'] {
+  color: color-mix(in oklab, var(--dsw-alias-link) 55%, var(--dsw-alias-label-secondary));
+}
+
+.type[data-type='episodic'] {
+  color: color-mix(in oklab, var(--dsw-static-violet-600) 65%, var(--dsw-alias-label-secondary));
+}
+
+.type[data-type='user_preference'] {
+  color: color-mix(in oklab, var(--dsw-static-amber-600) 28%, var(--dsw-alias-label-secondary));
+}
+
+.type[data-type='summary'] {
+  color: color-mix(in oklab, var(--dsw-static-green-500) 20%, var(--dsw-alias-label-secondary));
+}
+
+.type[data-type='procedural'] {
+  color: color-mix(in oklab, var(--dsw-static-red-500) 42%, var(--dsw-alias-label-secondary));
+}
+
+/* An unrecognized strategy reads as a subdued generic pill; the raw value
+ * stays reachable on the title instead of stretching the row. */
+.type[data-known='false'] {
+  border-style: dashed;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+/* The peek preview, two boxes. The outer (.card) is the invisible bridge:
+ * transparent, positioned by the placement callback against the row's
+ * start edge, padding its gap side (top when below, bottom when above) by
+ * the 8px gap — so the pointer crossing from the row to the visible card
+ * never leaves the hovered row's hover chain. It may overlap adjacent rows
+ * — that is the point: close and light, contextual to the row that asked
+ * for it. The middle (.cardBody) is the visible card: a quiet DSH surface
+ * at layer-1 with panel elevation, a hairline border, HoverCard's own
+ * radius token and the list's typography, no fill on the row itself. The
+ * clamp lives on the inner text span, the padding on the parent: a single
+ * box with both would paint clipped glyphs past the rounded edge. The
+ * excerpt stays short (~6 lines) — the full text is one explicit click
+ * away in the row's inline expansion. No reflow ever happens — the whole
+ * nest is absolutely positioned inside the row. */
+.card {
+  position: absolute;
+  z-index: 1;
+  margin: 0;
+  box-sizing: border-box;
+  background: transparent;
+  pointer-events: auto;
+}
+
+.card[data-side='above'] {
+  padding-bottom: 8px;
+}
+
+.card[data-side='below'] {
+  padding-top: 8px;
+}
+
+.cardBody {
+  box-sizing: border-box;
+  max-width: 100%;
+  padding: 9px 12px;
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-panel);
+  color: var(--dsw-alias-label-primary);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.cardText {
+  max-height: 132px;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+}
+
+.cardText :global([data-markdown-variant='compact']) {
+  margin: 0;
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.cardText :global([data-markdown-variant='compact'] > :first-child) {
+  margin-top: 0;
+}
+
+.cardText :global([data-markdown-variant='compact'] > :last-child) {
+  margin-bottom: 0;
+}
+
+/* The temporary hover preview: it appears with a brief fade only when the
+ * device can truly hover, and stays instant for the focus-driven path.
+ * The fade rides the visible body, so the invisible bridge never flickers. */
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .cardBody {
+    animation: card-arrive 120ms ease-out both;
+  }
+}
+
+@keyframes card-arrive {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cardBody {
+    animation: none;
+  }
+}
+
+/* RecallStatus: the inline "recalling" line. */
+.recall {
+  display: inline-flex;
+  width: fit-content;
+  max-width: 100%;
+  align-items: center;
+  min-height: 29px;
+  gap: 7px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  line-height: 21px;
+}
+
+.sparkles {
+  position: relative;
+  flex: 0 0 20px;
+  width: 20px;
+  height: 14px;
+}
+
+.sparkles > span {
+  position: absolute;
+  width: var(--size);
+  height: var(--size);
+  background: currentColor;
+  clip-path: polygon(
+    50% 0,
+    64% 36%,
+    100% 50%,
+    64% 64%,
+    50% 100%,
+    36% 64%,
+    0 50%,
+    36% 36%
+  );
+  animation: twinkle 1.7s ease-in-out infinite;
+}
+
+.sparkles > span:nth-child(1) {
+  --size: 11px;
+  inset: 2px auto auto 1px;
+}
+
+/* The leading star stays steady: it anchors the sparkle cluster, so the
+ * motion reads as twinkle, not travel. */
+.sparkles > span:nth-child(2) {
+  --size: 5px;
+  inset: 0 auto auto 13px;
+  animation-delay: -0.55s;
+}
+
+.sparkles > span:nth-child(3) {
+  --size: 4px;
+  inset: 9px auto auto 15px;
+  animation-delay: -1.1s;
+}
+
+@keyframes twinkle {
+  0%,
+  100% {
+    opacity: 0.48;
+    transform: scale(0.88);
+  }
+
+  50% {
+    opacity: 1;
+    transform: scale(1.08);
+  }
+}
+
+.label {
+  flex-shrink: 0;
+}
+
+.separator {
+  flex-shrink: 0;
+  opacity: 0.8;
+}
+
+.query {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.term {
+  animation: arrive 200ms ease-out both;
+}
+
+@keyframes arrive {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sparkles > span,
+  .term {
+    animation: none;
+  }
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}

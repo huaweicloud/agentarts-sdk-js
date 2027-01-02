@@ -1,0 +1,55 @@
+# Use AgentArts instead of local JSONL persistence.
+# Desktop selects its storage provider at startup. Settings saved from the
+# Desktop form take effect for session storage after restarting the app.
+# Configure extraction and recall in Advanced settings or preset them here.
+# The API key is a credential reference by default (HUAWEICLOUD_SDK_MEMORY_API_KEY);
+# a literal key goes in the 设置 page, not in files.
+# Restart DSH to apply storage or identity changes. Use Settings for validated credential rotation.
+# For IAM and per-session identity configuration, see README.md.
+- id: session-persistence-jsonl
+  disabled: !!js |
+    (() => {
+      const profile = ctx.get('profileContext')
+      if (profile?.name !== 'desktop') return true
+      try {
+        const { createRequire } = process.getBuiltinModule('node:module')
+        const { join } = process.getBuiltinModule('node:path')
+        const { desktopStartupStorage } = createRequire(join(profile.dir, 'package.json'))('@huaweicloud/dsh-agentarts-memory/desktop-startup')
+        return desktopStartupStorage(ctx) === 'agentarts'
+      } catch {
+        ctx.logger.warn('AgentArts could not load the Desktop startup selector. Local session storage remains active.')
+        return false
+      }
+    })()
+- insert:
+    - id: dsh-agentarts-memory
+      name: '@huaweicloud/dsh-agentarts-memory'
+      config:
+        authType: API_KEY
+        identity:
+          mode: static              # static: one configured actor for all sessions;
+                                    # provider: resolve per DSH session id from the
+                                    # memoryIdentity Cordis service (see README)
+        actorId: ''                  # overridden by AGENTARTS_MEMORY_USER_ID in static mode
+        assistantId: dsh             # also used when the provider omits assistantId
+        extract:
+          enabled: true                # false: every row keeps skip_extract
+          # types:                     # unset: user messages and assistant replies;
+          #  - user/message            # []: skip everything; unknown types
+          #  - assistant/message       #     fail startup
+          #  - tool/call
+          #  - tool/result
+        memory:
+          enabled: true
+          timeoutMs: 5000
+          rerank: false              # default off; true or AGENTARTS_MEMORY_RERANK enables
+          recall:
+            mode: tool               # auto | tool | off (default: tool)
+            timeoutMs: 1000          # search deadline in front of the model
+            topK: 5
+            minScore: 0.35
+            tokenBudget: 600
+            cacheMs: 60000
+            minQueryChars: 8
+          tools:
+            enabled: true

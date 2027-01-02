@@ -1,0 +1,456 @@
+/**
+ * The explicit cloud session-history tool (`huawei_session_history`): find
+ * past DSH sessions in the AgentArts memory space through their stored
+ * summaries, or read a known session id directly, and return one bounded
+ * window of that session's stored events.
+ *
+ * Authorization is layered and never widened:
+ * - The caller is resolved from the trusted `exec.agent.session` header
+ *   (`session.header`, legacy `session.meta`), and the caller's own cloud
+ *   Session is probed with the same history guard the reads use (stored
+ *   owner, cwd, Space, format) before anything is searched or
+ *   read. In static mode this is what stops a caller whose actor was switched
+ *   after the session was stored from reading that history under a new
+ *   identity.
+ * - Search filters active summaries by the caller's actor. The response must
+ *   carry that actor and a valid session id before a record can nominate a
+ *   candidate. The summary text never reaches the model.
+ * - Reads use the pinned credentials and Session authorization. A 401 is an
+ *   upstream failure, a 403/404 read target is uniformly "unreadable", and
+ *   rejected session ids never enter the model output.
+ * - Reads go through the mounted `sessionPersistence` service with a
+ *   `HistoryReadAccess` guard; the readable window starts at the child's own
+ *   events (`inheritedEventCount`), because a fork's inherited prefix may come
+ *   from another working directory. Every returned source is re-`stat`ed
+ *   after its read (credential revocation, header change), and the whole call
+ *   re-confirms the caller header, persistence service and pinned connection.
+ *   Stored sources need no live host binding of their own.
+ *
+ * Bounds: one search with `strategy_type=summary` and `top_k<=12`; at most 3
+ * validated sessions read; a default tail window of 8 events, at most 24 per
+ * window, and a whole-call text budget. Pagination continues with
+ * `session_id` + `offset`.
+ *
+ * @module dsh-agentarts-memory/memory/session-history
+ */
+
+import { SessionId } from '@deepseek-ai/dsh-session';
+import { posix, win32 } from 'node:path';
+
+import { buildSearchBody, searchEntries, validSessionId } from './search-shape.js';
+import { SESSION_HISTORY_TOOL_NAME } from '../shared/tool-names.js';
+import { cleanToolQuery } from './query.js';
+import { classifyFailure, MemoryError } from './failure.js';
+import { toolDeadline, within } from './abort.js';
+import type { ResolvedMemoryConfig } from './memory-config.js';
+import type { SessionIdentities } from '../shared/identity.js';
+import type { AgentArtsMemoryClient } from '../shared/agentarts-memory-client.js';
+import {
+  DEFAULT_WINDOW, MAX_WINDOW, readWindow, sourceUnavailable, type SessionWindow,
+} from './history-window.js';
+import type { HistoryReadAccess, SessionJournal } from '../persistence/journal.js';
+import type { DshSessionPersistence } from '../persistence/session-persistence.js';
+import type { ToolContext, ToolDefinition } from '../types.js';
+
+/** Exact name of the session-history tool (RFC 0004 origin tracking). */
+export { SESSION_HISTORY_TOOL_NAME };
+
+/** The only strategy accepted as a session-source lead. */
+const SUMMARY_STRATEGY = 'summary';
+/** Summary hits requested per query (bounded fan-out). */
+const SEARCH_TOP_K = 12;
+/** Sessions actually read per call, after source validation. */
+const MAX_SESSIONS = 3;
+/** Whole-call text budget, in UTF-16 code units. */
+const TOTAL_TEXT_CHARS = 24000;
+
+/** Execution context of a tool call, carrying the current agent session. */
+interface ToolExec {
+  agent?: { session?: unknown };
+  /** DSH `ToolRunContext` signal: the host cancelled the tool run. */
+  signal?: AbortSignal;
+}
+
+/**
+ * The trusted caller: its DSH session id and the working directory recorded
+ * in the session header (`session.header`, legacy `session.meta`).
+ */
+function callerOf(exec: unknown): { sessionId?: string; cwd?: string; createdAt?: number } {
+  const session = (exec as ToolExec | undefined)?.agent?.session;
+  if (session === null || typeof session !== 'object') return {};
+  const id = (session as { id?: unknown }).id;
+  const sessionId = validSessionId(id);
+  const header =
+    (session as { header?: unknown; meta?: unknown }).header ??
+    (session as { meta?: unknown }).meta;
+  const fields = header as { cwd?: unknown; createdAt?: unknown } | null | undefined;
+  const path = fields?.cwd;
+  const cwd = typeof path === 'string' && (posix.isAbsolute(path) || win32.isAbsolute(path))
+    ? path
+    : undefined;
+  const createdAt = typeof fields?.createdAt === 'number' ? fields.createdAt : undefined;
+  return { sessionId, cwd, createdAt };
+}
+
+/**
+ * The mounted persistence surface this tool reads through. Resolved through
+ * Cordis `ctx.get('sessionPersistence')`; the proxy reference differs between
+ * lookups, so identity is established by comparing the journal (and the
+ * disposal flag), never the proxy itself.
+ */
+function persistenceOf(ctx: ToolContext, journal: SessionJournal): DshSessionPersistence | undefined {
+  const service = ctx.get?.('sessionPersistence') as DshSessionPersistence | undefined;
+  if (service?.journal === journal && !service.disposing) return service;
+}
+
+/** The canonical tool output. */
+interface HistoryOutput {
+  no_matching_summary: boolean;
+  unreadable: number;
+  sessions: SessionWindow[];
+}
+
+/** The outcome of scanning one search response for session sources. */
+interface SummaryScan {
+  sessions: string[];
+  rejected: number;
+}
+
+/**
+ * Read session sources out of a search response. The envelope must be a
+ * `records`/`results` array of `{record, …}` entries; entries without a
+ * nested record object count as unusable hits. Keep only valid session ids
+ * from records whose actor matches the search filter.
+ */
+function summarySources(payload: unknown, actorId: string): SummaryScan {
+  const entries = searchEntries(payload, SEARCH_TOP_K);
+  let rejected = 0;
+  const sessions: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const record = (entry as { record?: Record<string, unknown> }).record;
+    const source = record?.actor_id === actorId ? validSessionId(record.session_id) : undefined;
+    if (source === undefined) {
+      rejected += 1;
+      continue;
+    }
+    if (!seen.has(source)) {
+      seen.add(source);
+      sessions.push(source);
+    }
+  }
+  return { sessions, rejected };
+}
+
+/** Validate and normalize the tool arguments. */
+function historyArgs(args: unknown): {
+  query?: string;
+  sessionId?: string;
+  offset?: number;
+  limit?: number;
+} {
+  const raw = args !== null && typeof args === 'object' ? (args as Record<string, unknown>) : {};
+  const query = typeof raw.query === 'string' ? cleanToolQuery(raw.query) : '';
+  if (raw.query !== undefined && !query) throw new Error('query must not be empty');
+  let sessionId: string | undefined;
+  if (raw.session_id !== undefined) {
+    sessionId = validSessionId(typeof raw.session_id === 'string' ? raw.session_id.trim() : raw.session_id);
+    if (sessionId === undefined) throw new Error('session_id must be a valid session id');
+  }
+  if (query === '' && sessionId === undefined) throw new Error('provide query or session_id');
+  if (query !== '' && sessionId !== undefined)
+    throw new Error('provide either query or session_id, not both');
+  let offset: number | undefined;
+  if (raw.offset !== undefined) {
+    if (!Number.isSafeInteger(raw.offset) || (raw.offset as number) < 0)
+      throw new Error('offset must be a non-negative integer');
+    offset = raw.offset as number;
+  }
+  let limit: number | undefined;
+  if (raw.limit !== undefined) {
+    if (typeof raw.limit !== 'number' || !Number.isInteger(raw.limit))
+      throw new Error('limit must be an integer');
+    limit = Math.min(MAX_WINDOW, Math.max(1, raw.limit));
+  }
+  return { query: query === '' ? undefined : query, sessionId, offset, limit };
+}
+
+/**
+ * Run one `huawei_session_history` call: resolve and probe the caller, pin
+ * the connection, locate candidate sessions (search by summary, or the given
+ * id directly), read bounded windows, then re-confirm everything before the
+ * result returns.
+ */
+async function runHistoryQuery(
+  ctx: ToolContext,
+  client: AgentArtsMemoryClient,
+  config: ResolvedMemoryConfig,
+  identities: SessionIdentities,
+  journal: SessionJournal,
+  scope: AbortSignal,
+  args: unknown,
+  exec: unknown,
+): Promise<unknown> {
+  const hostSignal = (exec as ToolExec | undefined)?.signal;
+  // Parameter errors are plain errors: they surface as-is, never through the
+  // transport taxonomy.
+  const { query, sessionId, offset, limit } = historyArgs(args);
+  try {
+    hostSignal?.throwIfAborted();
+    // The operator timeout governs the whole call — search, reads and the
+    // re-confirmation — and the host's cancellation joins it.
+    const signal = toolDeadline(config.timeoutMs, scope, hostSignal);
+    signal.throwIfAborted();
+
+    const caller = callerOf(exec);
+    if (caller.sessionId === undefined)
+      throw new MemoryError('conflict', 'session history requires the calling session');
+    if (caller.cwd === undefined)
+      throw new MemoryError(
+        'conflict',
+        'session history requires the calling session working directory',
+      );
+    const identity = await within(identities.searchIdentity(caller.sessionId), signal);
+    if (identity === undefined)
+      throw new MemoryError(
+        'conflict',
+        'No memory identity is bound to this session; refusing to read history',
+      );
+    const service = persistenceOf(ctx, journal);
+    if (service === undefined)
+      throw new MemoryError(
+        'conflict',
+        'The session persistence service is not available for history reads',
+      );
+    // Pin the endpoint, Space and the actual credentials for the whole call.
+    const connection = await within(client.captureReadConnection(signal), signal);
+    const history: HistoryReadAccess = { connection, identity, cwd: caller.cwd };
+
+    // Probe the caller with the same guard the reads use, before any search
+    // or read: a caller whose stored Session is not verifiable under the
+    // current identity and working directory reads nothing at all.
+    const callerId = SessionId(caller.sessionId);
+    const callerStat = await within(service.stat(callerId, { signal, history }), signal);
+    if (callerStat === undefined ||
+        (caller.createdAt !== undefined && callerStat.header.createdAt !== caller.createdAt))
+      throw new MemoryError('conflict', 'The calling session is not verifiable for history reads');
+
+    let candidateIds: string[];
+    let unreadable = 0;
+    let noMatchingSummary = false;
+    if (sessionId !== undefined) {
+      // A known id is read directly — no search request.
+      candidateIds = [sessionId];
+    } else {
+      const body = buildSearchBody({
+        query,
+        strategyType: SUMMARY_STRATEGY,
+        actorId: identity.actorId,
+        topK: SEARCH_TOP_K,
+        rerank: config.rerank,
+      });
+      let payload: unknown;
+      try {
+        payload = await within(client.searchMemories(body, signal, connection), signal);
+      } catch (error) {
+        signal.throwIfAborted();
+        throw classifyFailure(error, 'session history search');
+      }
+      signal.throwIfAborted();
+      const found = summarySources(payload, identity.actorId);
+      noMatchingSummary = found.sessions.length === 0 && found.rejected === 0;
+      unreadable += found.rejected;
+      candidateIds = found.sessions;
+    }
+
+    const windows: Array<{ window: SessionWindow; createdAt: number }> = [];
+    let budget = TOTAL_TEXT_CHARS;
+    for (const sourceId of candidateIds.slice(0, MAX_SESSIONS)) {
+      signal.throwIfAborted();
+      if (budget === 0) break;
+      const outcome = await within(
+        readWindow(service, SessionId(sourceId), history, signal, { offset, limit, budget }),
+        signal,
+      );
+      if ('unreadable' in outcome) {
+        unreadable += 1;
+        continue;
+      }
+      budget = outcome.budget;
+      windows.push(outcome);
+    }
+
+    // Recheck every source after collecting the windows. A revocation during
+    // another candidate's read should also discard a previously read window.
+    const sessions: SessionWindow[] = [];
+    for (const { window, createdAt } of windows) {
+      try {
+        const verify = await within(service.stat(SessionId(window.session_id), { signal, history }), signal);
+        if (verify?.header.createdAt === createdAt) {
+          sessions.push(window);
+          continue;
+        }
+      } catch (error) {
+        if (!sourceUnavailable(error)) throw error;
+      }
+      unreadable += 1;
+    }
+    if (windows.length) {
+      const verify = await within(service.stat(callerId, { signal, history }), signal);
+      if (verify?.header.createdAt !== callerStat.header.createdAt)
+        throw new MemoryError('conflict', 'The calling session changed during the history read');
+    }
+    await within(client.confirmReadConnection(connection, signal), signal);
+    const currentCaller = callerOf(exec);
+    if (
+      currentCaller.sessionId !== caller.sessionId ||
+      currentCaller.cwd !== caller.cwd ||
+      currentCaller.createdAt !== caller.createdAt
+    )
+      throw new MemoryError('conflict', 'The calling session changed during the history read');
+    if (persistenceOf(ctx, journal) === undefined)
+      throw new MemoryError(
+        'conflict',
+        'The session persistence service changed during the history read; refusing to return results',
+      );
+    signal.throwIfAborted();
+
+    const output: HistoryOutput = { no_matching_summary: noMatchingSummary, unreadable, sessions };
+    return output;
+  } catch (error) {
+    // The host's cancellation goes back unchanged; everything else keeps the
+    // stable, leak-free taxonomy.
+    const hostSignal = (exec as ToolExec | undefined)?.signal;
+    if (hostSignal?.aborted) {
+      if (error === hostSignal.reason) throw error;
+      hostSignal.throwIfAborted();
+    }
+    throw error instanceof MemoryError ? error : classifyFailure(error, 'session history');
+  }
+}
+
+/** The rendered text of one tool result. */
+function renderHistory(value: unknown): string {
+  const result = value as Partial<HistoryOutput>;
+  if (result.no_matching_summary) return 'No matching session summary found. A known session ID can still be read directly.';
+  const lines: string[] = [];
+  for (const session of result.sessions ?? []) {
+    lines.push(
+      `Session ${session.session_id}: conversation text at raw offset ${session.offset} (${session.total_events} raw events total). Internal events are omitted.`,
+    );
+    for (const event of session.events) lines.push(`[${event.seq}] ${event.type} ${event.text}`);
+    if (!session.events.length) lines.push('No conversation text in this window.');
+    if (session.truncated) lines.push('Some event text or events were omitted by the output limit.');
+    if (session.previous_offset !== undefined) lines.push(`Previous offset: ${session.previous_offset}.`);
+    if (session.next_offset !== undefined) lines.push(`Next offset: ${session.next_offset}.`);
+  }
+  if (result.unreadable) lines.push(`Unverified or unreadable sources: ${result.unreadable}.`);
+  return lines.length > 0 ? lines.join('\n') : 'No readable session history found.';
+}
+
+/**
+ * Build the session-history tool definition.
+ *
+ * The definition exists only when this scope's `sessionPersistence` service is
+ * live and owns the plugin's journal (the journal comparison, not the proxy
+ * reference — Cordis hands out a different proxy per lookup); otherwise the
+ * call returns `undefined` and the tool surface keeps its previous shape.
+ * The index registers the definition through the shared teardown stack.
+ *
+ * @param ctx - Cordis plugin context
+ * @param client - the shared AgentArts data-plane client
+ * @param config - resolved configuration
+ * @param identities - the plugin's platform-identity policy
+ * @param journal - the journal of the persistence service this scope mounted
+ * @param scope - cancellation on settings changes or disposal
+ * @returns the tool definition, or `undefined` when persistence is not usable
+ */
+export function createSessionHistoryTool(
+  ctx: ToolContext,
+  client: AgentArtsMemoryClient,
+  config: ResolvedMemoryConfig,
+  identities: SessionIdentities,
+  journal: SessionJournal,
+  scope: AbortSignal = new AbortController().signal,
+): ToolDefinition | undefined {
+  if (persistenceOf(ctx, journal) === undefined) return undefined;
+  return {
+    name: SESSION_HISTORY_TOOL_NAME,
+    host: 'independent',
+    description:
+      'Read original AgentArts conversation text for exact quotes, event order, or source evidence. ' +
+      'Use this tool directly for exact quotes or chronology; skip it if remembered facts suffice. ' +
+      'When a window matches, cite the session ID and event sequence and stop searching. ' +
+      'Page only through readable windows using the returned offsets to keep looking; do not retry or bypass unverifiable or unreadable sources.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Topic to find prior sessions by their stored summaries.',
+        },
+        session_id: {
+          type: 'string',
+          description: 'Known session ID from an earlier result; reads it directly.',
+        },
+        offset: {
+          type: 'integer',
+          description: 'Raw event offset. Use returned offsets to page. Omit for the tail.',
+        },
+        limit: {
+          type: 'integer',
+          description: `Raw events scanned per session (default ${DEFAULT_WINDOW}, clamped to 1-${MAX_WINDOW}); use 16-24 when finding quotes by topic.`,
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['sessions', 'no_matching_summary', 'unreadable'],
+        properties: {
+          no_matching_summary: { type: 'boolean' },
+          unreadable: { type: 'integer' },
+          sessions: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['session_id', 'offset', 'total_events', 'truncated', 'events'],
+              properties: {
+                session_id: { type: 'string' },
+                offset: { type: 'integer' },
+                total_events: { type: 'integer' },
+                truncated: { type: 'boolean' },
+                previous_offset: { type: 'integer' },
+                next_offset: { type: 'integer' },
+                events: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    additionalProperties: false,
+                    required: ['seq', 'type', 'time', 'text'],
+                    properties: {
+                      seq: { type: 'integer' },
+                      type: { type: 'string' },
+                      time: { type: 'integer' },
+                      text: { type: 'string' },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      render(_args: unknown, value: unknown) {
+        return [{ type: 'text', text: renderHistory(value) }];
+      },
+      // A later window may contain the result without its original call.
+      presentationMeta: () => ({ agentartsMemory: { form: 'history' } }),
+    },
+    execute: (args: unknown, exec: unknown) =>
+      runHistoryQuery(ctx, client, config, identities, journal, scope, args, exec),
+  } satisfies ToolDefinition;
+}
