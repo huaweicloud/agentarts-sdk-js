@@ -542,10 +542,13 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
             session = new AguiSession(input, event => {
               outputBytes += Buffer.byteLength(JSON.stringify(event));
               if (outputBytes > maxOutputBytes) throw new Error('Run output limit');
-              runEvents.push(event);
               if (event.type === 'RUN_FINISHED' || event.type === 'RUN_ERROR') {
+                // Run storage may still reject this event or reduce it to a minimal error.
                 terminal = protocolSnapshot(event, eventWindowBytes);
-              } else journal.publish(event);
+              } else {
+                runEvents.push(event);
+                journal.publish(event);
+              }
             });
             const skippedExecution = controller.signal.aborted;
             const result = skippedExecution ? undefined : await options.execute(input, {
@@ -589,7 +592,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
               if (!record || record.owner !== instance) throw new Error('Lost thread ownership');
               return compact({ ...record, owner: undefined, checkpoint, interrupts: skippedExecution ? record.interrupts : outcome.type === 'interrupt' ? outcome.interrupts : [], runs: record.runs.map(run => run.id === input.runId ? final : run) });
             });
-            await saveHistory(host.logger, principal, sessionScope, input.threadId, runEvents, historyRunInput);
+            await saveHistory(host.logger, principal, sessionScope, input.threadId, [...runEvents, terminal!], historyRunInput);
             journal.publish(terminal!);
           } catch (error) {
             instances.get(instance)?.add(local);
@@ -619,9 +622,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
               }
             }
             if (session && runEvents.some(event => event.type === EventType.RUN_STARTED)) {
-              if (!runEvents.some(event => event.type === EventType.RUN_FINISHED || event.type === EventType.RUN_ERROR))
-                runEvents.push(protocolSnapshot(failure, eventWindowBytes));
-              await saveHistory(host.logger, principal, sessionScope, input.threadId, runEvents, historyRunInput);
+              await saveHistory(host.logger, principal, sessionScope, input.threadId, [...runEvents, failure], historyRunInput);
             }
             journal.publish(failure);
           } finally {

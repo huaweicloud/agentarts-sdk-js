@@ -7,9 +7,11 @@ import type { AddressInfo } from 'node:net';
 import {
   AgentArtsRuntimeApp,
   FileProtocolStorage,
+  MemoryProtocolStorage,
   type ProtocolStorage,
 } from 'agentarts-sdk/sdk/runtime';
 import {
+  AguiExecutionError,
   EventType,
   createAguiAgent,
   type AguiAgentOptions,
@@ -150,6 +152,38 @@ it('returns one AG-UI event stream per completed run', async () => {
   expect(contentDeltas(body)).toEqual(['echo:first', 'echo:second']);
   expect(runIds(body)).toEqual(['run-1', 'run-2']);
 });
+
+it.each(['result bytes', 'error details'])(
+  'records the live terminal error in history when %s exceed run storage',
+  async (oversized) => {
+    let executions = 0;
+    const { base } = await aguiServer(
+      () => {
+        executions++;
+        if (oversized === 'result bytes') return { result: 'x'.repeat(2048) };
+        throw new AguiExecutionError({
+          code: 'MODEL_TIMEOUT',
+          message: 'Too late',
+          usage: Array.from({ length: 64 }, () => ({ inputTokens: 1 })),
+        });
+      },
+      {
+        storage: new MemoryProtocolStorage({ maxRecordBytes: 1024 }),
+        historyStorage: new MemoryProtocolStorage(),
+      },
+    );
+    const messages = [user('u1', 'hello')];
+    const live = await events(await postRun(base, 'run-1', messages));
+    const replay = await events(await postRun(base, 'run-1', messages));
+    const saved = await historyBody(await history(base, { threadId: 'thread' }));
+
+    expect(executions).toBe(1);
+    expect(live.at(-1)).toMatchObject({ type: EventType.RUN_ERROR, code: 'EXECUTION_FAILED' });
+    expect(replay.at(-1)).toEqual(live.at(-1));
+    expect(saved.messages[0]).toMatchObject({ type: EventType.RUN_STARTED, input: { messages } });
+    expect(saved.messages.slice(1)).toEqual(live.slice(1));
+  },
+);
 
 it('records the input of a failed run in history', async () => {
   const { base } = await aguiServer(() => {
