@@ -12,7 +12,7 @@ import {
 import { parseReplayTarget, textInput, type AguiReplayTarget } from './input.js';
 import { aguiErrorDetail } from './error-detail.js';
 import { executionFailure, terminalUsage } from './terminal.js';
-import { AguiSession } from './session.js';
+import { AguiSession, runStartedEvent } from './session.js';
 import {
   mergeHistoryEvents, historyRunCount, limitHistoryRuns, paginateHistory, parseHistoryPageIndex, parseHistoryPageSize, resolveHistoryPage,
   trimHistoryEvents, validateHistoryEvents, type AguiHistoryContext, type AguiHistoryPage, type AguiHistoryProvider,
@@ -82,6 +82,7 @@ export interface AguiAgentOptions extends ProtocolSessionOptions {
 }
 interface RunRecord {
   id: string;
+  parentRunId?: string;
   fingerprint: string;
   status: 'running' | 'finished' | 'failed';
   outcome?: RunFinishedOutcome;
@@ -180,7 +181,7 @@ function withHistoryInput(events: readonly Event[], input: RunAgentInput | undef
 /** The same bounded snapshot the strict replay path has always returned. */
 function replayEvents(threadId: string, run: RunRecord): Event[] {
   return [
-    { type: EventType.RUN_STARTED, threadId, runId: run.id, protocolVersion: '1.0' },
+    runStartedEvent({ threadId, runId: run.id, parentRunId: run.parentRunId }),
     { type: EventType.MESSAGES_SNAPSHOT, messages: run.messages },
     { type: EventType.STATE_SNAPSHOT, snapshot: run.state },
     run.status === 'failed' ? run.failure ?? executionFailure()
@@ -239,8 +240,10 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
     const run = thread?.runs?.find(candidate => candidate.id === target.runId);
     return { run, thread };
   }
-  function replayResponse(threadId: string, run: RunRecord, headers: Record<string, string>): StreamingResponse {
-    const replay = replayEvents(threadId, run);
+  function replayResponse(threadId: string, run: RunRecord, headers: Record<string, string>, matchingInput?: RunAgentInput): StreamingResponse {
+    // Older records lack the parent ID. Only a matching request can supply it.
+    const parentRunId = run.parentRunId ?? matchingInput?.parentRunId;
+    const replay = replayEvents(threadId, { ...run, parentRunId });
     return new StreamingResponse((async function* () { for (const event of replay) yield encoder.encodeSSE(event); })(), {
       headers: { ...headers, 'cache-control': 'no-store' },
     });
@@ -262,12 +265,12 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
       headers: { ...headers, 'cache-control': 'no-store', 'x-accel-buffering': 'no' },
     });
   }
-  function warnOnFingerprintMismatch(raw: unknown, run: RunRecord, logger: ProtocolHost['logger']): void {
+  function checkReplayInput(raw: unknown, run: RunRecord, logger: ProtocolHost['logger']): RunAgentInput | undefined {
     if (!hasMessagesField(raw)) return;
     try {
       const candidate = textInput(raw, () => {}, true);
-      if (protocolFingerprint(candidate) !== run.fingerprint)
-        logger.warn('AG-UI replayed a run with a mismatched input fingerprint');
+      if (protocolFingerprint(candidate) === run.fingerprint) return candidate;
+      logger.warn('AG-UI replayed a run with a mismatched input fingerprint');
     } catch {
       // Replay deliberately accepts input that is not a complete AG-UI request.
     }
@@ -410,13 +413,13 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
               if (found.run.status === 'running') {
                 const active = live.get(`${scope}:${target.threadId}`);
                 if (attachRunning && active?.runId === found.run.id) {
-                  warnOnFingerprintMismatch(raw, found.run, host.logger);
+                  checkReplayInput(raw, found.run, host.logger);
                   return attachResponse(active, cors, request.signal);
                 }
                 throw new ProtocolHttpError(409, 'RUN_INTERRUPTED', 'Interrupted execution requires a new run id');
               }
-              warnOnFingerprintMismatch(raw, found.run, host.logger);
-              return replayResponse(target.threadId, found.run, cors);
+              const matchingInput = checkReplayInput(raw, found.run, host.logger);
+              return replayResponse(target.threadId, found.run, cors, matchingInput);
             }
             if (!hasMessagesField(raw)) throw new ProtocolHttpError(404, 'RUN_NOT_FOUND', 'Run not found');
           }
@@ -446,7 +449,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
             host.logger.warn('AG-UI replayed a run with a mismatched input fingerprint');
           }
           if (old.status === 'running') throw new ProtocolHttpError(409, 'RUN_INTERRUPTED', 'Interrupted execution requires a new run id');
-          return replayResponse(input.threadId, old, cors);
+          return replayResponse(input.threadId, old, cors, old.fingerprint === fingerprint ? input : undefined);
         }
         const openInterrupts = previous?.interrupts ?? [];
         const resumeEntries = input.resume ?? [];
@@ -474,6 +477,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
             ]);
         }
         if ([...supplied.keys()].some(id => !openInterrupts.some(interrupt => interrupt.id === id))) host.logger.warn('AG-UI ignored unknown resume entries');
+        const runIdentity = { id: input.runId, fingerprint, ...(input.parentRunId ? { parentRunId: input.parentRunId } : {}) };
         let claimedPrior = previous;
         if (stopping) throw new ProtocolHttpError(503, 'SHUTTING_DOWN', 'Agent is shutting down');
         const lease = host.acquireSlot();
@@ -507,7 +511,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
             }
             claimedPrior = record;
             return compact({ ...record, owner: instance, interrupts: record?.interrupts ?? [], runs: [...(record?.runs ?? []).slice(-7), {
-              id: input.runId, fingerprint, status: 'running', messages: input.messages, state: input.state ?? record?.runs.at(-1)?.state ?? {},
+              ...runIdentity, status: 'running', messages: input.messages, state: input.state ?? record?.runs.at(-1)?.state ?? {},
             }] });
           });
         } catch (error) {
@@ -584,7 +588,7 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
             // Verify before committing success; buffer the terminal until the durable write succeeds.
             const usageFields = terminalUsage(result?.usage);
             await session.finish(outcome, outcome.type !== 'cancelled' ? resultValue : undefined, usageFields.usage);
-            final = { id: input.runId, fingerprint, status: 'finished', outcome, ...usageFields, ...(resultValue !== undefined && outcome.type !== 'cancelled' ? { result: resultValue } : {}), messages: session.messages, state: session.state };
+            final = { ...runIdentity, status: 'finished', outcome, ...usageFields, ...(resultValue !== undefined && outcome.type !== 'cancelled' ? { result: resultValue } : {}), messages: session.messages, state: session.state };
             await writeThread(storage, scope, key, record => {
               if (!record || record.owner !== instance) throw new Error('Lost thread ownership');
               return compact({ ...record, owner: undefined, checkpoint, interrupts: skippedExecution ? record.interrupts : outcome.type === 'interrupt' ? outcome.interrupts : [], runs: record.runs.map(run => run.id === input.runId ? final : run) });
