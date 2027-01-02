@@ -557,9 +557,7 @@ export class WebSocketConnection implements WebSocketLike {
     if (this._closed) {
       return;
     }
-    this._closed = true;
-    this._closeCode = code;
-    this._closeReason = reason ?? null;
+    this._finalizeClose(code, reason ?? null);
     try {
       this.raw.close(code, reason);
     } catch {
@@ -569,6 +567,9 @@ export class WebSocketConnection implements WebSocketLike {
 
   private _attach(): void {
     this.raw.on('message', (data: RawData, isBinary: boolean) => {
+      if (this._closed) {
+        return;
+      }
       if (isBinary) {
         this._dispatch({ type: 'bytes', bytes: toBuffer(data) });
       } else {
@@ -576,25 +577,38 @@ export class WebSocketConnection implements WebSocketLike {
       }
     });
     this.raw.on('close', (code: number, reason: Buffer) => {
-      this._cancellation.abort();
-      this._closed = true;
-      this._closeCode = code;
-      this._closeReason = reason ? reason.toString('utf8') : null;
-      this._dispatch({ type: 'close', code, reason: this._closeReason ?? '' });
+      this._finalizeClose(code, reason ? reason.toString('utf8') : null);
     });
     this.raw.on('error', () => {
-      this._cancellation.abort();
-      if (this._closed) {
-        return;
-      }
-      this._closed = true;
-      this._closeCode = 1011;
-      this._closeReason = 'WebSocket error';
-      this._dispatch({ type: 'close', code: 1011, reason: 'WebSocket error' });
+      this._finalizeClose(1011, 'WebSocket error');
     });
   }
 
+  private _finalizeClose(code: number, reason: string | null): void {
+    if (this._closed) {
+      return;
+    }
+    this._closed = true;
+    this._closeCode = code;
+    this._closeReason = reason;
+    const closeMsg: WebSocketMessage = { type: 'close', code, reason: reason ?? '' };
+    try {
+      this._cancellation.abort();
+    } finally {
+      if (this._waiters.length > 0) {
+        while (this._waiters.length > 0) {
+          this._waiters.shift()!(closeMsg);
+        }
+      } else {
+        this._messages.push(closeMsg);
+      }
+    }
+  }
+
   private _dispatch(message: WebSocketMessage): void {
+    if (this._closed) {
+      return;
+    }
     const waiter = this._waiters.shift();
     if (waiter) {
       waiter(message);

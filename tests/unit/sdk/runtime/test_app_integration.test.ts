@@ -31,7 +31,12 @@ import { describe, it, expect, afterAll } from 'vitest';
 import { WebSocket as WsClient } from 'ws';
 import type { RawData } from 'ws';
 
-import { AgentArtsRuntimeApp, StreamingResponse } from 'agentarts-sdk/sdk/runtime';
+import {
+  AgentArtsRuntimeApp,
+  StreamingResponse,
+  WebSocketDisconnect,
+} from 'agentarts-sdk/sdk/runtime';
+import type { WebSocketMessage } from 'agentarts-sdk/sdk/runtime';
 
 const requireFromHere = createRequire(import.meta.url);
 
@@ -478,6 +483,103 @@ describe('TestWebSocketIntegration', () => {
         client.once('close', () => resolve());
         client.close();
       });
+      await closeServer(server);
+    }
+  });
+
+  it('re-entrant close inside abort listener preserves peer and waiter close info', async () => {
+    const app = new AgentArtsRuntimeApp();
+    let waiterMsg: WebSocketMessage | undefined;
+    let handlerDone!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      handlerDone = resolve;
+    });
+
+    app.websocket(async (websocket) => {
+      try {
+        await websocket.accept();
+        websocket.signal.addEventListener('abort', () => {
+          void websocket.close(1000, 'cleanup');
+        });
+        const pending = websocket.receive();
+        await websocket.close(1011, 'failed');
+        waiterMsg = await pending;
+      } finally {
+        handlerDone();
+      }
+    });
+
+    const { server, port } = await startServer(app);
+    const client = new WsClient(`ws://127.0.0.1:${port}/ws`);
+
+    try {
+      const peerClose = await new Promise<{ code: number; reason: string }>((resolve, reject) => {
+        client.once('error', reject);
+        client.once('close', (code, reason) => resolve({ code, reason: reason.toString('utf8') }));
+      });
+      await finished;
+      expect(peerClose).toEqual({ code: 1011, reason: 'failed' });
+      expect(waiterMsg).toEqual({ type: 'close', code: 1011, reason: 'failed' });
+    } finally {
+      await closeServer(server);
+    }
+  });
+
+  it('ignores in-flight text and binary frames after active close', async () => {
+    const app = new AgentArtsRuntimeApp();
+    let handlerDone!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      handlerDone = resolve;
+    });
+    const received: WebSocketMessage[] = [];
+    let disconnectedAfterClose = false;
+
+    app.websocket(async (websocket) => {
+      await websocket.accept();
+      await websocket.close(1000, 'closing');
+      // Give in-flight client frames a chance to arrive on the raw socket before draining.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      try {
+        while (true) {
+          received.push(await websocket.receive());
+        }
+      } catch (err) {
+        if (err instanceof WebSocketDisconnect) {
+          disconnectedAfterClose = true;
+        } else {
+          throw err;
+        }
+      } finally {
+        handlerDone();
+      }
+    });
+
+    const { server, port } = await startServer(app);
+    const client = new WsClient(`ws://127.0.0.1:${port}/ws`);
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        client.once('open', () => {
+          try {
+            client.send('in-flight text');
+            client.send(Buffer.from([0xde, 0xad]));
+          } catch {
+            // Peer close may race with client send.
+          }
+          resolve();
+        });
+        client.once('close', () => resolve());
+        client.once('error', reject);
+      });
+
+      await finished;
+      const closeIdx = received.findIndex((m) => m.type === 'close');
+      expect(closeIdx).toBeGreaterThanOrEqual(0);
+      // No text/bytes frame may ever appear after the close message.
+      expect(received.slice(closeIdx + 1)).toEqual([]);
+      expect(disconnectedAfterClose).toBe(true);
+    } finally {
+      client.terminate();
       await closeServer(server);
     }
   });

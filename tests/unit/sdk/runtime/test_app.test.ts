@@ -19,6 +19,7 @@
  * copying becomes `AsyncLocalStorage` scopes (`runInNewContext`).
  */
 
+import { EventEmitter } from 'node:events';
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
@@ -29,6 +30,7 @@ import {
   AgentArtsRuntimeContext,
   PingStatus,
   RequestContext,
+  WebSocketConnection,
   WebSocketDisconnect,
 } from 'agentarts-sdk/sdk/runtime';
 
@@ -948,6 +950,90 @@ describe('TestHandleWebsocket', () => {
     const mockWebsocket = { headers: {} as Record<string, string> };
 
     await expect(app._handleWebsocket(mockWebsocket)).resolves.toBeUndefined();
+  });
+});
+
+describe('TestWebSocketConnectionLifecycle', () => {
+  function makeMockRawSocket() {
+    const emitter = new EventEmitter();
+    const closeSpy = vi.fn();
+    return Object.assign(emitter, { close: closeSpy });
+  }
+
+  it('close aborts signal and drains all pending receive waiters', async () => {
+    const raw = makeMockRawSocket();
+    const ws = new WebSocketConnection({ raw: raw as any });
+
+    const w1 = ws.receive();
+    const w2 = ws.receive();
+    expect(ws.signal.aborted).toBe(false);
+
+    await ws.close(1001, 'going away');
+
+    expect(ws.closed).toBe(true);
+    expect(ws.signal.aborted).toBe(true);
+    expect(raw.close).toHaveBeenCalledWith(1001, 'going away');
+    await expect(w1).resolves.toEqual({ type: 'close', code: 1001, reason: 'going away' });
+    await expect(w2).resolves.toEqual({ type: 'close', code: 1001, reason: 'going away' });
+    await expect(ws.receive()).rejects.toThrow(WebSocketDisconnect);
+  });
+
+  it('error event aborts signal and drains all pending receive waiters', async () => {
+    const raw = makeMockRawSocket();
+    const ws = new WebSocketConnection({ raw: raw as any });
+
+    const w1 = ws.receive();
+    const w2 = ws.receive();
+
+    raw.emit('error', new Error('boom'));
+    // Subsequent close event after error must not duplicate close frames or overwrite code.
+    raw.emit('close', 1006, Buffer.from('abnormal'));
+
+    expect(ws.closed).toBe(true);
+    expect(ws.signal.aborted).toBe(true);
+    await expect(w1).resolves.toEqual({ type: 'close', code: 1011, reason: 'WebSocket error' });
+    await expect(w2).resolves.toEqual({ type: 'close', code: 1011, reason: 'WebSocket error' });
+    await expect(ws.receive()).rejects.toThrow(WebSocketDisconnect);
+  });
+
+  it('re-entrant close inside abort listener preserves original close code and reason', async () => {
+    const raw = makeMockRawSocket();
+    const ws = new WebSocketConnection({ raw: raw as any });
+
+    ws.signal.addEventListener('abort', () => {
+      void ws.close(1000, 'cleanup');
+    });
+
+    const waiter = ws.receive();
+    await ws.close(1011, 'failed');
+
+    expect(raw.close).toHaveBeenCalledTimes(1);
+    expect(raw.close).toHaveBeenCalledWith(1011, 'failed');
+    await expect(waiter).resolves.toEqual({ type: 'close', code: 1011, reason: 'failed' });
+    await expect(ws.receive()).rejects.toMatchObject({
+      code: 1011,
+      reason: 'failed',
+    });
+  });
+
+  it('preserves already-queued frames before close and drops in-flight frames after close', async () => {
+    const raw = makeMockRawSocket();
+    const ws = new WebSocketConnection({ raw: raw as any });
+
+    // Already-queued frames before close must remain ahead of the close event.
+    raw.emit('message', Buffer.from('before-text'), false);
+    raw.emit('message', Buffer.from([1, 2]), true);
+
+    await ws.close(1000, 'done');
+
+    // In-flight text and binary frames arriving during close teardown must be ignored.
+    raw.emit('message', Buffer.from('after-text'), false);
+    raw.emit('message', Buffer.from([3, 4]), true);
+
+    await expect(ws.receive()).resolves.toEqual({ type: 'text', text: 'before-text' });
+    await expect(ws.receive()).resolves.toEqual({ type: 'bytes', bytes: Buffer.from([1, 2]) });
+    await expect(ws.receive()).resolves.toEqual({ type: 'close', code: 1000, reason: 'done' });
+    await expect(ws.receive()).rejects.toThrow(WebSocketDisconnect);
   });
 });
 
