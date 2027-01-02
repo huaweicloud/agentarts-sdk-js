@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
-import { AgentArtsRuntimeApp, MemoryProtocolStorage } from 'agentarts-sdk/sdk/runtime';
+import { AgentArtsRuntimeApp, MemoryProtocolStorage, type ProtocolStorage } from 'agentarts-sdk/sdk/runtime';
 import {
   EventType, createAguiAgent, type AguiAgentOptions,
 } from '../../packages/agentarts-protocol-agui/src/index.js';
@@ -191,6 +191,56 @@ it('attaches by replay target when replayByRunId and attachRunning are both enab
   await new Promise((resolve) => setTimeout(resolve, 100));
 
   const attached = await post(base, { threadId: 'thread', runId: 'run-1' });
+  const attachedEvents = frames(attached);
+  release();
+  const events = await attachedEvents;
+  expect(events.filter((event) => event.type === EventType.TEXT_MESSAGE_CONTENT)
+    .map((event) => event.delta).join('')).toBe('working done');
+  expect(events.at(-1)).toMatchObject({
+    type: EventType.RUN_FINISHED,
+    outcome: { type: 'success' },
+  });
+});
+
+it('attaches mismatched full input to a live run when replayByRunId is enabled', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const begun = new Promise<void>((resolve) => { started = resolve; });
+  const memory = new MemoryProtocolStorage();
+  let hideLookup = false;
+  const storage: ProtocolStorage = {
+    async get<T>(scope: string, key: string) {
+      if (hideLookup) {
+        hideLookup = false;
+        return undefined;
+      }
+      return memory.get<T>(scope, key);
+    },
+    update: (scope, key, change) => memory.update(scope, key, change),
+    list: scope => memory.list(scope),
+  };
+  const { base } = await aguiServer(async (_input, context) => {
+    context.emitText('working');
+    started();
+    await gate;
+    context.emitText(' done');
+  }, { storage, detachOnDisconnect: true, attachRunning: true, replayByRunId: true });
+
+  const abort = new AbortController();
+  await post(base, input('thread', 'run-1', 'hello'), abort.signal);
+  await begun;
+  abort.abort();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  // Hide the persisted run once so the replay lookup misses and the request
+  // reaches the live-run branch, as it does when the record is unavailable.
+  // The retry only regenerates the message id, which still changes the
+  // protocolFingerprint of the whole normalized input.
+  hideLookup = true;
+  const attached = await post(base, {
+    threadId: 'thread', runId: 'run-1', messages: [{ id: 'u2', role: 'user', content: 'hello' }],
+  });
   const attachedEvents = frames(attached);
   release();
   const events = await attachedEvents;

@@ -184,9 +184,10 @@ createAguiAgent({
 The run continues to completion (or `executionTimeoutMs`) and is stored normally.
 `attachRunning` lets a request for the same `threadId` and `runId` join the live
 run and replay its retained events from the start, then continue streaming. A
-full AG-UI input must still match the original normalized fingerprint;
-`replayByRunId` allows a `{ threadId, runId }` attach target with its relaxed
-fingerprint check. Attaching never calls `execute` again.
+full AG-UI input normally must match the original normalized fingerprint; with
+`replayByRunId`, a differing fingerprint on a full input is logged and the
+request still attaches, just like a `{ threadId, runId }` attach target.
+Attaching never calls `execute` again.
 
 When a request cannot join the active run (attachment is disabled, or it uses a
 different `runId`), the conflict response identifies that run:

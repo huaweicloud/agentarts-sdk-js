@@ -430,8 +430,11 @@ export function createAguiAgent(options: AguiAgentOptions): RuntimeProtocol {
         if (active) {
           if (!attachRunning || active.runId !== input.runId)
             return activeRunConflict(key, active.runId, cors);
-          if (active.fingerprint !== fingerprint)
-            throw new ProtocolHttpError(409, 'RUN_CONFLICT', 'Run id already used with different input');
+          if (active.fingerprint !== fingerprint) {
+            if (!replayByRunId)
+              throw new ProtocolHttpError(409, 'RUN_CONFLICT', 'Run id already used with different input');
+            host.logger.warn('AG-UI replayed a run with a mismatched input fingerprint');
+          }
           return attachResponse(active, cors, request.signal);
         }
         // Reuse the record read by the lookup instead of reading it twice.
