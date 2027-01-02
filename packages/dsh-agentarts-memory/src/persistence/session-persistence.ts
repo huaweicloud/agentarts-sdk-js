@@ -31,6 +31,7 @@ import { HarnessError } from '@deepseek-ai/dsh-llm';
 
 import {
   harnessMetadata,
+  sessionOwner,
   SessionHistoryUnavailableError,
   SessionSeedPendingError,
   type CreateSeed,
@@ -474,11 +475,16 @@ export class DshSessionPersistence extends SessionPersistence {
       deferredSeed,
       connection,
       (closed) => {
+        release?.();
         this.handles.delete(closed);
         if (this.writers.get(id) === closed) this.writers.delete(id);
       },
       history,
     );
+    // A history tool's temporary source reader cannot bind a host session.
+    const release = !writer && !history && handle.identity
+      ? this.journal.identities?.retain(id, handle.identity)
+      : undefined;
     this.handles.add(handle);
     if (writer) this.writers.set(id, handle);
     return handle;
@@ -493,11 +499,11 @@ export class DshSessionPersistence extends SessionPersistence {
     if (!available()) throw new RotationBusyError();
     const snapshots = new Map<DshSessionHandle, number>();
     const queues: Awaited<ReturnType<AppendQueue['prepareRotation']>>[] = [];
-    const bindings = new Map<string, MemoryIdentity>();
-    const policy = this.journal.identities!;
+    const identities = new Map<string, MemoryIdentity>();
     for (const handle of handles) {
       signal.throwIfAborted();
-      const identity = await policy.resolveWriter(handle.id);
+      const identity = handle.identity;
+      if (!identity) throw new RotationBusyError();
       const queue = await handle.writer?.prepareRotation(candidate, signal);
       const head = queue?.head ?? await candidate.head(handle.id, signal, { identity, verifyAccess: true });
       const meta = harnessMetadata(head);
@@ -506,16 +512,10 @@ export class DshSessionPersistence extends SessionPersistence {
       }
       if (queue) queues.push(queue);
       snapshots.set(handle, handle.lastCount);
-      bindings.set(handle.id, identity);
+      identities.set(identityKey(identity), identity);
     }
     return {
-      identities: new Map([...bindings.values()].map(owner => [identityKey(owner), owner])),
-      async confirm() {
-        for (const [id, owner] of bindings) {
-          signal.throwIfAborted();
-          if (!await policy.confirmBinding(id, owner)) throw new Error('Session binding changed');
-        }
-      },
+      identities,
       stable: () => available() && queues.every(queue => queue.stable()) &&
         handles.every(handle => handle.lastCount === snapshots.get(handle)),
       resume: () => {
@@ -653,6 +653,7 @@ class DshSessionHandle implements SessionHandle {
   closed = false;
   retiring?: Promise<void>;
   lastCount: number;
+  readonly identity?: MemoryIdentity;
 
   constructor(
     journal: SessionJournal,
@@ -674,6 +675,7 @@ class DshSessionHandle implements SessionHandle {
     this.writer = writer;
     this.deferredSeed = deferredSeed;
     this.lastCount = head.next_seq;
+    this.identity = history?.identity ?? sessionOwner(head);
   }
 
   check(operation: string, write = false): void {
@@ -708,7 +710,7 @@ class DshSessionHandle implements SessionHandle {
     // splicing two backends into one history under one contiguity check.
     const connection = this.history?.connection ?? this.journal.captureConnection(this.connection);
     const head = await this.journal.head(this.id, options.signal, {
-      connection, history: this.history,
+      connection, history: this.history, identity: this.identity,
     });
     const runtime = harnessMetadata(head);
     if (this.history && (

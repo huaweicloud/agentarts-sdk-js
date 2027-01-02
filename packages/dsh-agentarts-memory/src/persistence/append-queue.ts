@@ -26,6 +26,7 @@ export class RotationBusyError extends Error {}
 // is split at the 100-record and 2 MiB request limits.
 export class AppendQueue {
   #journal: SessionJournal;
+  readonly #releaseIdentity?: () => void;
   #entries: QueueEntry[] = [];
   #pendingRecords = 0;
   #pendingBytes = 0;
@@ -44,7 +45,7 @@ export class AppendQueue {
   id: string;
   session: SessionHead;
   // All rows of this writer carry the same identity.
-  identity?: SessionIdentity;
+  readonly identity?: SessionIdentity;
   // The target remains bound even when credentials rotate.
   connection?: PinnedConnection;
   failure?: unknown;
@@ -67,7 +68,8 @@ export class AppendQueue {
     this.next = session.next_seq;
     this.#line = session.next_seq;
     // Register the fixed identity for the search paths; close() releases it.
-    if (identity?.actorId) journal.identities?.bindWriter(id, identity as MemoryIdentity);
+    if (identity?.actorId)
+      this.#releaseIdentity = journal.identities?.retain(id, identity as MemoryIdentity);
   }
 
   append(
@@ -498,9 +500,7 @@ export class AppendQueue {
         throw error;
       })
       .finally(() => {
-        if (this.identity?.actorId) {
-          this.#journal.identities?.unbindWriter(this.id, this.identity as MemoryIdentity);
-        }
+        this.#releaseIdentity?.();
         // RFC 0004: the session's call-association table dies with its writer.
         this.#journal.toolOrigin?.releaseSession(this.id);
       });

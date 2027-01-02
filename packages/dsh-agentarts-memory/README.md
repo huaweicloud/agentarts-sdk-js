@@ -204,7 +204,7 @@ Desktop/Web 的聊天视图在用户消息下方显示「正在回忆」和正�
 
 主题查询用当前连接的凭据，以调用会话的 `actor_id` 搜索活跃的 `summary` 记忆。凭据和服务端策略决定可见范围。工具只从顶层 `record.actor_id` 与调用会话一致的记录取得 `record.session_id`，随后核验来源 Session 的读取权限。已知 ID 可以直接进入原始事件的读取路径。参见 [搜索记忆](https://support.huaweicloud.com/api-agentarts/SearchCoreSpaceMemories.html) 和 [数据面 IAM 授权](https://support.huaweicloud.com/api-agentarts/Permission6.html)。
 
-历史读取要求来源在当前工作目录内、属于同一 Actor 和 Assistant，且当前凭据可读其 DSH 会话与消息。Session 专用 API Key 即使能查到相关长期记忆，原始消息权限仍限于它绑定的会话。凭据、连接或身份在查询期间变化时，丢弃尚未返回的结果。返回内容来自已校验的原始事件；摘要仅用于定位。fork 只从子会话自身的事件开始返回。参见 [Session Key 权限](https://support.huaweicloud.com/api-agentarts/CreateCoreSpaceSession.html)。
+历史读取要求来源在当前工作目录内、属于同一 Actor 和 Assistant，且当前凭据可读其 DSH 会话与消息。Session 专用 API Key 即使能查到相关长期记忆，原始消息权限仍限于它绑定的会话。工具按调用会话的固定身份核对云端来源，历史会话无需在宿主保留活动绑定。查询期间凭据、连接或调用会话发生变化时，丢弃尚未返回的结果。返回内容来自已校验的原始事件；摘要仅用于定位。fork 只从子会话自身的事件开始返回。参见 [Session Key 权限](https://support.huaweicloud.com/api-agentarts/CreateCoreSpaceSession.html)。
 
 无摘要匹配、来源会话不可读、上游服务失败会分别报告。新会话、未抽取摘要的旧会话或摘要尚未可检索的会话，仍可凭 ID 尝试点读。这条工具调用只使用摘要检索、会话点查和有界消息读取。宿主的侧栏列表与后台索引维护各自按原有入口运行。
 
@@ -235,10 +235,10 @@ ctx.provide(MEMORY_IDENTITY_SERVICE, provider);
 ```
 
 - 在首次检查、创建或恢复会话前提供绑定。返回值应包含非空的 `actorId`，可选的 `assistantId` 缺省时使用插件配置。为外部查询设置超时。
-- 宿主负责校验调用者权限，复用会话前须重新确认归属。插件的 `list` 会列出能确认绑定的会话，宿主还需按调用者限制访问。
-- 打开会话时，插件校验已存储的身份。无法解析绑定、会话缺少用户或身份不匹配时，分别返回 `SESSION_IDENTITY_UNBOUND`、`SESSION_IDENTITY_UNATTRIBUTED` 或 `SESSION_IDENTITY_CONFLICT`。
-- 写入句柄沿用创建或打开会话时确定的用户和助手。插件按[提取规则](EXTRACTION.md)设置 `skip_extract`，不会逐批查询 `memoryIdentity`。宿主解绑或切换身份后，已有句柄仍可能写入可提取的消息。要撤销写入权限，请在服务端收回相应的凭据或权限。
-- 检索工具和自动召回会在返回结果前重新确认绑定。绑定被撤销、发生变化或查询失败时，检索工具返回 `conflict`，自动召回跳过。
+- 一个 DSH 会话 ID 对应固定的用户和助手。切换用户或助手时请创建新会话。宿主负责控制调用者对会话及列表的访问，AgentArts 根据请求凭据校验数据权限。
+- 首次创建或打开会话时，插件解析身份。恢复会话时还会核对云端归属。无法解析绑定、会话缺少用户或身份不匹配时，分别返回 `SESSION_IDENTITY_UNBOUND`、`SESSION_IDENTITY_UNATTRIBUTED` 或 `SESSION_IDENTITY_CONFLICT`。
+- 同一会话的读写句柄共享身份。写入、[提取](EXTRACTION.md)、检索、自动召回和凭据轮换均复用该身份。修改或撤销宿主绑定不会中断这些操作。最后一个句柄关闭后，插件释放身份，再次打开时重新解析。
+- 没有活动句柄时，检索和自动召回在每次调用开始时解析一次身份。解析失败时，检索工具返回 `conflict`，自动召回跳过。
 - 创建分支或子代理会话时，只有新 ID 的查询明确返回 `undefined` 才能继承父会话身份。再次打开派生会话前，宿主须为其自身 ID 提供绑定。
 
 ## 会话写入要求

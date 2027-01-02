@@ -237,11 +237,13 @@ interface Mount {
 async function mount(
   t: { onTestFinished(fn: () => unknown): void },
   plane: ReturnType<typeof dataPlane>,
+  resolve?: (id: string) => Promise<{ actorId: string } | undefined>,
 ): Promise<Mount> {
   const ctx = new Context();
   t.onTestFinished(() => ctx.fiber.dispose());
   t.onTestFinished(() => plane.close());
   await plane.ready;
+  if (resolve) ctx.provide('memoryIdentity', { resolve });
   const tools = new Map<string, ToolDefinition>();
   ctx.provide('tools', {
     register: (definition: ToolDefinition) => {
@@ -256,6 +258,7 @@ async function mount(
     apiKey: KEY,
     endpoint: plane.url,
     actorId: ACTOR,
+    identity: { mode: resolve ? 'provider' : 'static' },
     memory: { enabled: true, tools: { enabled: true }, recall: { mode: 'off' } },
   } as DshConfig);
   const persistence = ctx.get('sessionPersistence') as DshSessionPersistence;
@@ -348,6 +351,28 @@ test('a known session_id is read directly with no search request', async (t) => 
     ),
     'no GET /sessions directory listing',
   );
+});
+
+test('history uses the caller identity without requiring live bindings for stored sources', async (t) => {
+  const plane = dataPlane();
+  const resolve = vi.fn(async (id: string) => ({ actorId: id === 'foreign' ? 'other' : ACTOR }));
+  const run = await mount(t, plane, resolve);
+  await run.writeSession('archive', ['previous work']);
+  await run.writeSession('foreign', ['private work']);
+  const caller = await run.persistence.open(SessionId(CALLER), 'write');
+  resolve.mockClear();
+  resolve.mockImplementation(async () => { throw new Error('provider offline'); });
+
+  const read = (id: string) => run.history.execute({ session_id: id }, execOf(CALLER));
+  const result = await read('archive') as { sessions: Array<{ events: Array<{ text: string }> }> };
+  assert.match(result.sessions[0].events[0].text, /previous work/);
+  assert.deepEqual(await read('foreign'), { no_matching_summary: false, unreadable: 1, sessions: [] });
+  assert.equal(resolve.mock.calls.length, 0);
+  await caller.close();
+
+  resolve.mockImplementation(async (id) => ({ actorId: id === CALLER ? ACTOR : 'other' }));
+  await read('archive');
+  assert.deepEqual(resolve.mock.calls, [[CALLER]]);
 });
 
 test('pagination continues with session_id and offset, bounded per window', async (t) => {

@@ -556,7 +556,8 @@ test('tools and recall run under the session identity and refuse without one', a
   const search = tools.find((tool) => tool.name === 'huawei_memory_search')!;
   const agent = { session: { id: 'session-t' } };
 
-  // The provider confirms the open writer's identity before every search.
+  assert.deepEqual(mock.calls, ['session-t']);
+  mock.bindings.set('session-t', new Error('provider offline'));
   await search.execute({ query: 'preferences' }, { agent });
   assert.equal(plane.searches.at(-1)!.actor_id, 'user-t');
 
@@ -570,23 +571,14 @@ test('tools and recall run under the session identity and refuse without one', a
   assert.match(decision.messages[0].content[0].text, /fact for user-t/);
   assert.equal(plane.searches.at(-1)!.actor_id, 'user-t');
 
-  // Neither a newly bound user nor an unbound turn may see the old user's cache.
-  const count = plane.searches.length;
-  for (const binding of [
-    { actorId: 'someone-else' },
-    { actorId: 'user-t', assistantId: 'other-bot' },
-    new Error('unavailable'),
-    undefined,
-  ]) {
-    if (binding) mock.bindings.set('session-t', binding);
-    else mock.bindings.delete('session-t');
-    await assert.rejects(search.execute({ query: 'preferences' }, { agent }), { code: 'conflict' });
-    assert.deepEqual(
-      await waterfall('agent/pre-step', { step: 1, agent }, async () => enter),
-      enter,
-    );
-    assert.equal(plane.searches.length, count);
-  }
+  mock.bindings.set('session-t', { actorId: 'other', assistantId: 'other-bot' });
+  await search.execute({ query: 'preferences' }, { agent });
+  assert.equal(plane.searches.at(-1)!.actor_id, 'user-t');
+  assert.equal(plane.searches.at(-1)!.assistant_id, 'cfg-bot');
+  const cached = await waterfall('agent/pre-step', { step: 1, agent }, async () => enter);
+  assert.match(cached.messages[0].content[0].text, /fact for user-t/);
+  assert.deepEqual(mock.calls, ['session-t']);
+
   // A session without a confirmable identity is refused, not defaulted.
   mock.bindings.delete('session-t');
   await writer.close();
@@ -725,19 +717,31 @@ test('when tools start disabled, unknown and marked results still skip extractio
     [true, true, false, false]);
 });
 
-test('foreign session checks reject before fetching any message page', async (t) => {
+test('readers and writers share an owner until the last handle closes', async (t) => {
   const plane = dataPlane();
   await plane.ready;
   const mock = mockProvider();
   const { persistence } = await mount(t, plane, mock.service, providerConfig());
   mock.bindings.set('s', { actorId: 'a' });
   const writer = await persistence.create(header('s'));
+  mock.bindings.delete('s');
+  const first = await persistence.open('s', 'read');
+  const second = await persistence.open('s', 'read');
   await writer.close();
-  const reader = await persistence.open('s', 'read');
+  await first.close();
+  await first.close();
+  await second.read();
+  await persistence.stat('s');
+  const resumed = await persistence.open('s', 'write');
+  await second.close();
+  await resumed.read();
+  await resumed.close();
+  assert.deepEqual(mock.calls, ['s']);
+
   plane.requests.length = 0;
   for (const binding of [{ actorId: 'b' }, { actorId: 'a', assistantId: 'other' }]) {
     mock.bindings.set('s', binding);
-    await assert.rejects(reader.read(), identityError('SESSION_IDENTITY_CONFLICT'));
+    await assert.rejects(persistence.open('s', 'read'), identityError('SESSION_IDENTITY_CONFLICT'));
     await assert.rejects(
       persistence.open('s', 'write'),
       identityError('SESSION_IDENTITY_CONFLICT'),
@@ -748,7 +752,6 @@ test('foreign session checks reject before fetching any message page', async (t)
     plane.requests.some((request) => request.url?.includes('/messages')),
     false,
   );
-  await reader.close();
 });
 
 test('failed or malformed child bindings never use the parent as fallback', async (t) => {
@@ -773,7 +776,7 @@ test('failed or malformed child bindings never use the parent as fallback', asyn
   await parent.close();
 });
 
-test('an unseeded subagent inherits only while its parent binding is verified', async (t) => {
+test('a subagent keeps its inherited owner after the parent closes', async (t) => {
   const plane = dataPlane();
   await plane.ready;
   const mock = mockProvider();
@@ -789,11 +792,13 @@ test('an unseeded subagent inherits only while its parent binding is verified', 
   const exec = { agent: { session: { id: 'child' } } };
   await tools[0]!.execute({ query: 'q' }, exec);
   assert.equal(plane.searches[0]!.actor_id, 'p');
-  mock.bindings.delete('parent');
-  await assert.rejects(tools[0]!.execute({ query: 'q' }, exec), { code: 'conflict' });
-  assert.equal(plane.searches.length, 1);
-  await child.close();
   await parent.close();
+  mock.bindings.delete('parent');
+  await tools[0]!.execute({ query: 'q' }, exec);
+  assert.equal(plane.searches[1]!.actor_id, 'p');
+  assert.deepEqual(mock.calls, ['parent', 'child']);
+  await child.close();
+  await assert.rejects(persistence.open('child', 'read'), identityError('SESSION_IDENTITY_UNBOUND'));
 });
 
 test('a mismatched message identity in history is rejected before replay', async (t) => {

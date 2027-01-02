@@ -25,9 +25,9 @@ export interface MemoryIdentity {
 /**
  * The host-supplied binding of DSH session ids to {@link MemoryIdentity}.
  *
- * `resolve` answers "which platform identity owns this DSH session id" — it
- * is a property of the session, not of the caller. Return `undefined` for a
- * new child to inherit its parent binding. Throw to reject even inheritance.
+ * Each session id has one owner. Use a new id for a new actor or assistant.
+ * Open handles share that owner until the last one closes. Return `undefined`
+ * for a new child to inherit its parent binding. Throw to reject inheritance.
  */
 export interface MemoryIdentityProvider {
   resolve(sessionId: string): Promise<MemoryIdentity | undefined>;
@@ -43,17 +43,6 @@ export type IdentityMode = 'static' | 'provider';
  */
 export function identityKey(identity: { actorId: string; assistantId?: string }): string {
   return JSON.stringify([identity.actorId, identity.assistantId ?? '']);
-}
-
-function sameIdentity(a: SessionIdentity, b: SessionIdentity): boolean {
-  return a.actorId === b.actorId && (a.assistantId ?? '') === (b.assistantId ?? '');
-}
-
-function changedIdentity(sessionId: string): SessionIdentityError {
-  return new SessionIdentityError(
-    `Session ${sessionId} identity changed while its writer was open`,
-    'SESSION_IDENTITY_CONFLICT',
-  );
 }
 
 /** Stable error codes of {@link SessionIdentityError}. */
@@ -124,14 +113,11 @@ export function matchesOwner(stored: StoredOwner, expected: SessionIdentity): bo
     (stored.assistantId === undefined || stored.assistantId === expected.assistantId);
 }
 
-/** Resolve session ownership and track the fixed identity of each open writer. */
+/** Resolve an owner once for the lifetime of the open session. */
 export class SessionIdentities {
   readonly #provider?: MemoryIdentityProvider;
   readonly #configured: MemoryIdentity;
-  #writers = new Map<string, MemoryIdentity>();
-  // Only a newly created, explicitly unbound child may inherit. Remember its
-  // source for the lifetime of that writer, never across unrelated reopens.
-  #inherited = new WeakMap<MemoryIdentity, string>();
+  readonly #active = new Map<string, { owner: MemoryIdentity; handles: number }>();
 
   constructor(settings: SessionIdentitiesOptions) {
     if (!settings.actorId.trim()) throw new Error('A static memory identity requires an actorId');
@@ -143,59 +129,40 @@ export class SessionIdentities {
     this.#configured = Object.freeze(assistantId.trim() ? { actorId, assistantId } : { actorId });
   }
 
-  get mode(): IdentityMode {
-    return this.#provider ? 'provider' : 'static';
+  /** Readers and writers share a binding until the last handle closes. */
+  retain(id: string, owner: MemoryIdentity): (() => void) | undefined {
+    if (!this.#provider) return;
+    const entry = this.#active.get(id) ?? { owner, handles: 0 };
+    // Two concurrent opens may have resolved independently.
+    if (entry.handles) this.assertOwnership(owner, entry.owner, id);
+    else this.#active.set(id, entry);
+    entry.handles++;
+    return () => {
+      entry.handles--;
+      if (!entry.handles) this.#active.delete(id);
+    };
   }
 
-  /** Record the fixed identity of a writer this process opened. */
-  bindWriter(sessionId: string, identity: MemoryIdentity): void {
-    if (this.#provider) this.#writers.set(sessionId, identity);
-  }
-
-  /** Drop a writer's registration; a newer binding for the id survives. */
-  unbindWriter(sessionId: string, identity: MemoryIdentity): void {
-    if (this.#writers.get(sessionId) === identity) this.#writers.delete(sessionId);
-  }
-
-  /** Verify the current binding even when a writer or a recall cache is warm. */
+  /** A standalone query without an open session resolves once per operation. */
   async searchIdentity(sessionId: string | undefined): Promise<MemoryIdentity | undefined> {
     if (!this.#provider) return this.#configured;
     if (!sessionId) return undefined;
     try {
-      return await this.resolveWriter(sessionId);
+      return await this.resolve(sessionId);
     } catch {
       return undefined;
     }
   }
 
-  /** A provider binding can change while a search or history read is in flight. */
-  async confirmBinding(sessionId: string | undefined, identity: MemoryIdentity): Promise<boolean> {
-    const current = this.#provider ? await this.searchIdentity(sessionId) : this.#configured;
-    return current !== undefined && sameIdentity(current, identity);
-  }
-
-  async resolveWriter(
-    sessionId: string,
-    parent?: { sessionId: string },
-    visited = new Set<string>(),
-  ): Promise<MemoryIdentity> {
+  async resolve(sessionId: string, parent?: MemoryIdentity): Promise<MemoryIdentity> {
     if (!this.#provider) return this.#configured;
-    const writer = this.#writers.get(sessionId);
-    if (visited.has(sessionId))
-      throw new SessionIdentityError('Circular session ancestry', 'SESSION_IDENTITY_UNBOUND');
-    visited.add(sessionId);
-    const parentId = parent?.sessionId ?? (writer && this.#inherited.get(writer));
+    const owner = this.#active.get(sessionId)?.owner;
+    if (owner) return owner;
     let bound: MemoryIdentity | undefined;
     try {
       const raw = await this.#provider.resolve(sessionId);
-      if (raw === undefined && parentId && parentId !== sessionId) {
-        // An error or malformed answer is never permission to inherit.
-        const owner = await this.resolveWriter(parentId, undefined, visited);
-        bound = { ...owner };
-        this.#inherited.set(bound, parentId);
-      } else {
-        bound = normalizeIdentity(raw, this.#configured.assistantId);
-      }
+      // Only an explicitly unbound new child inherits its verified parent.
+      bound = raw === undefined ? parent : normalizeIdentity(raw, this.#configured.assistantId);
     } catch {
       bound = undefined;
     }
@@ -205,8 +172,7 @@ export class SessionIdentities {
         'SESSION_IDENTITY_UNBOUND',
       );
     }
-    if (writer && !sameIdentity(writer, bound)) throw changedIdentity(sessionId);
-    return bound;
+    return Object.freeze(bound);
   }
 
   /** Check ownership before requesting any part of the message stream. */

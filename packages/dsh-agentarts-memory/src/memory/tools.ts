@@ -324,14 +324,6 @@ export function applyTools(
           );
           timeout.throwIfAborted();
           const { total, fresh } = await within(context.select(session, hits), timeout);
-          // A host can rebind the session while search or context selection is pending.
-          if (identities.mode === 'provider' &&
-              !(await within(identities.confirmBinding(sessionId, identity), timeout))) {
-            throw new MemoryError(
-              'conflict',
-              'The memory identity of this session changed during the search; refusing to return results',
-            );
-          }
           timeout.throwIfAborted();
           assertCurrent(client, backend);
           const output = {

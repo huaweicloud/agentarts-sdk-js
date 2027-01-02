@@ -538,11 +538,11 @@ test('a confirmed commit is reconciled without replay', async () => {
 test('provider probes each effective identity once, never the ignored static actor', async () => {
   const { requests } = dataPlane();
   const config = { ...settings(), identity: { mode: 'provider' as const } };
-  const run = await mountCheck(config, {
-    memoryIdentity: { resolve: async (id: string) => ({ actorId: id[0], assistantId: 'bot' }) },
-  });
+  const resolve = vi.fn(async (id: string) => ({ actorId: id[0], assistantId: 'bot' }));
+  const run = await mountCheck(config, { memoryIdentity: { resolve } });
   for (const id of ['a1', 'a2', 'b1']) await run.persistence!.create(header(id));
   assert.deepEqual(await run.check({ apiKey: 'candidate' }), { ok: true });
+  assert.deepEqual(resolve.mock.calls, [['a1'], ['a2'], ['b1']]);
   const probes = requests.filter(
     (r) => r.key === 'Bearer candidate' && r.body?.actor_id && r.path.endsWith('/sessions'),
   );

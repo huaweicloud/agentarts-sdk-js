@@ -8,7 +8,7 @@
  * - The caller is resolved from the trusted `exec.agent.session` header
  *   (`session.header`, legacy `session.meta`), and the caller's own cloud
  *   Session is probed with the same history guard the reads use (stored
- *   owner, cwd, Space, format, live binding) before anything is searched or
+ *   owner, cwd, Space, format) before anything is searched or
  *   read. In static mode this is what stops a caller whose actor was switched
  *   after the session was stored from reading that history under a new
  *   identity.
@@ -23,8 +23,8 @@
  *   events (`inheritedEventCount`), because a fork's inherited prefix may come
  *   from another working directory. Every returned source is re-`stat`ed
  *   after its read (credential revocation, header change), and the whole call
- *   re-confirms the caller header, the identity binding, the persistence
- *   service and the pinned connection before any result returns.
+ *   re-confirms the caller header, persistence service and pinned connection.
+ *   Stored sources need no live host binding of their own.
  *
  * Bounds: one search with `strategy_type=summary` and `top_k<=12`; at most 3
  * validated sessions read; a default tail window of 8 events, at most 24 per
@@ -301,11 +301,6 @@ async function runHistoryQuery(
         throw new MemoryError('conflict', 'The calling session changed during the history read');
     }
     await within(client.confirmReadConnection(connection, signal), signal);
-    if (!(await within(identities.confirmBinding(caller.sessionId, identity), signal)))
-      throw new MemoryError(
-        'conflict',
-        'The memory identity of this session changed during the history read; refusing to return results',
-      );
     const currentCaller = callerOf(exec);
     if (
       currentCaller.sessionId !== caller.sessionId ||

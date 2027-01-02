@@ -519,48 +519,27 @@ test('a stalled identity lookup cannot park the explicit tool either', async (t)
 });
 
 test('a post-HTTP cancel still frees the scope for the next request', async (t) => {
-  // The HTTP search succeeds, then the host cancels while the identity
-  // re-confirmation is pending: the admission was already released at the
-  // success, so the very next request is admitted.
-  const stub = await startStub({ delayMs: 100 });
+  const stub = await startStub();
   t.onTestFinished(stub.close);
-  // resolve #1 (the identity) answers immediately; the later re-confirmation
-  // after the HTTP round-trip hangs until released, giving the host a real
-  // in-flight await to cancel.
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let calls = 0;
-  const resolveIdentity = vi.fn(() =>
-    calls++ === 0 ? { actorId: 'P' } : (gate.then(() => ({ actorId: 'P' })) as any),
-  );
-  const { ctx, log } = makeCtx({ memoryIdentity: { resolve: resolveIdentity } });
-  await apply(
-    ctx,
-    Config({
-      endpoint: stub.url,
-      apiKey: 'stub-key',
-      spaceId: 'space-1',
-      identity: { mode: 'provider' },
-      memory: { timeoutMs: 5000, recall: { mode: 'off' } },
-    }) as DshConfig,
-  );
-  const search = log.tools.find((tool) => tool.name === 'huawei_memory_search')!;
+  const { ctx, log } = makeCtx();
+  await apply(ctx, configured(stub.url));
+  const search = log.tools[0];
   const controller = new AbortController();
-  const pending = search.execute(
-    { query: 'q' },
-    { signal: controller.signal, agent: { session: { id: 's1' } } },
+  // Context selection runs after the HTTP request has released its admission.
+  const session = {
+    id: 's1',
+    seq: 1,
+    surface: { nodes: [0], contentGeneration: 0, replaceGeneration: 0 },
+    async readEvents() {
+      controller.abort();
+      return [];
+    },
+  };
+  await assert.rejects(
+    search.execute({ query: 'q' }, { signal: controller.signal, agent: { session } }),
+    (error) => error === controller.signal.reason,
   );
-  // Cancel after the HTTP round-trip completed, while confirmBinding hangs.
-  await new Promise((resolve) => setTimeout(resolve, 200));
-  controller.abort();
-  await pending.then(
-    () => assert.fail('expected rejection'),
-    (error: any) => assert.equal(error, controller.signal.reason),
-  );
-  release();
-  const immediate = await search.execute({ query: 'q2' }, { agent: { session: { id: 's1' } } });
+  const immediate = await search.execute({ query: 'q2' }, undefined);
   assert.equal((immediate as any).total, 1);
   assert.equal(stub.requests.length, 2);
 });

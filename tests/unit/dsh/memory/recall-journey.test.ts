@@ -786,7 +786,7 @@ test('one shared deadline bounds the history look-back (S10)', async (t) => {
   assert.equal(stub.requests.length, 0);
 });
 
-test('a binding revoked while the search is in flight skips injection entirely (S1)', async (t) => {
+test('standalone recall uses the identity captured before the search', async (t) => {
   let bound: { actorId: string } | undefined = { actorId: 'P' };
   const stub = await startStub({
     responseFor() {
@@ -794,7 +794,8 @@ test('a binding revoked while the search is in flight skips injection entirely (
     },
   });
   t.onTestFinished(stub.close);
-  const { ctx, log } = makeCtx({ memoryIdentity: { resolve: async () => bound } });
+  const resolve = vi.fn(async () => bound);
+  const { ctx, log } = makeCtx({ memoryIdentity: { resolve } });
   await apply(
     ctx,
     Config({
@@ -808,11 +809,13 @@ test('a binding revoked while the search is in flight skips injection entirely (
   const hook = log.listeners[0].handler;
   const decision = { kind: 'enter', messages: [userMessage('sufficient query length')] };
   const pending = hook({ step: 1, agent: { session: { id: 's1' } } }, async () => decision);
-  assert.deepEqual(await pending, decision, 'results of the revoked lane must not be injected');
+  assert.equal((await pending).messages.length, 2);
+  assert.equal(resolve.mock.calls.length, 1);
+  assert.equal(stub.requests[0].body.actor_id, 'P');
   assert.equal(stub.requests.length, 1);
 });
 
-test('a binding changed while the tool search is in flight conflicts (S1)', async (t) => {
+test('standalone search resolves once per invocation', async (t) => {
   let bound: { actorId: string } | undefined = { actorId: 'P' };
   const stub = await startStub({
     responseFor() {
@@ -820,7 +823,8 @@ test('a binding changed while the tool search is in flight conflicts (S1)', asyn
     },
   });
   t.onTestFinished(stub.close);
-  const { ctx, log } = makeCtx({ memoryIdentity: { resolve: async () => bound } });
+  const resolve = vi.fn(async () => bound);
+  const { ctx, log } = makeCtx({ memoryIdentity: { resolve } });
   await apply(
     ctx,
     Config({
@@ -834,8 +838,10 @@ test('a binding changed while the tool search is in flight conflicts (S1)', asyn
   const search = log.tools[0];
   const agent = { session: { id: 's1' } };
   const pending = search.execute({ query: 'q' }, { agent });
-  await assert.rejects(pending, { name: 'MemoryError', code: 'conflict' });
-  assert.equal(stub.requests.length, 1);
+  assert.equal((await pending as { total: number }).total, 1);
+  await search.execute({ query: 'q2' }, { agent });
+  assert.equal(resolve.mock.calls.length, 2);
+  assert.deepEqual(stub.requests.map(({ body }) => body.actor_id), ['P', 'Q']);
 });
 
 test('pre-step cancellation during HTTP lookup returns the original decision', async (t) => {

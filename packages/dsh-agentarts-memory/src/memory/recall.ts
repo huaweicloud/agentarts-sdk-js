@@ -16,12 +16,8 @@
  *   so the injected message is built and frozen here.
  * - Every recall failure preserves the downstream decision: memory recall must never be able to
  *   break a conversation.
- * - One shared deadline bounds everything a turn's recall waits on — the
- *   history look-back, both searches, the identity re-check and the session
- *   reads — so recall can never stall a conversation; what arrives in time is
- *   used, what does not is dropped for this turn.
- * - The acting identity is re-confirmed after those waits: a binding revoked
- *   or changed mid-flight must not leak its search results into the session.
+ * - One deadline covers initial identity resolution, both searches and
+ *   session reads. Results use the identity captured for this turn.
  *
  * @module dsh-agentarts-memory/memory/recall
  */
@@ -357,8 +353,7 @@ export function applyRecall(
       const { agent } = payload;
       const session = agent?.session;
       const sessionId = session !== undefined ? String(session.id ?? '') : undefined;
-      // Reserve the last part of the turn budget for visibility and authorization
-      // checks, even when one search never responds.
+      // Reserve time for context selection even when one search never responds.
       const ms = config.recall.timeoutMs;
       const limit = AbortSignal.timeout(ms);
       const deadline = AbortSignal.any(
@@ -472,8 +467,6 @@ export function applyRecall(
           : { block: '', included: [], refs: [] as MemoryRef[] };
 
       if (!preference.block && !task.block) return decision;
-      if (identities.mode === 'provider' &&
-          !(await within(identities.confirmBinding(sessionId, identity), deadline))) return decision;
       deadline.throwIfAborted();
       assertCurrent(client, backend);
       if (preference.block !== '') {

@@ -101,6 +101,13 @@ export interface SessionHead {
   revision: string;
 }
 
+/** Read the identity already verified when the session head was loaded. */
+export function sessionOwner(head: SessionHead): MemoryIdentity | undefined {
+  const actorId = head.actor_id ?? head.actorId;
+  if (!actorId) return undefined;
+  return Object.freeze({ actorId, assistantId: head.assistant_id ?? head.assistantId });
+}
+
 /** Additional checks for a model-facing history read in one workspace. */
 export interface HistoryReadAccess {
   connection: PinnedConnection;
@@ -243,23 +250,6 @@ export class SessionJournal {
     return this.extractEnabled && type !== undefined && this.#extractTypes().includes(type);
   }
 
-  /**
-   * The fixed identity of the writer being created or opened. Provider mode
-   * resolves the session's binding (falling back to the parent's for a
-   * derived session) and refuses when unbound; absent policy keeps the
-   * codec's constant identity.
-   */
-  async #resolveWriterIdentity(
-    sessionId: string,
-    parentSessionId?: string,
-  ): Promise<SessionIdentity | undefined> {
-    if (this.identities === undefined) return this.#codec.identity;
-    return this.identities.resolveWriter(
-      sessionId,
-      parentSessionId !== undefined ? { sessionId: parentSessionId } : undefined,
-    );
-  }
-
   async create(
     id: string,
     format: string,
@@ -279,12 +269,10 @@ export class SessionJournal {
       (header.origin === 'subagent' && typeof header.parentSession === 'string'
         ? header.parentSession
         : undefined);
-    const identity = given ?? (await this.#resolveWriterIdentity(id, parentId));
-    if (this.identities?.mode === 'provider' && identity && parentId && !seed.parent_session_id) {
-      // A subagent without a seed still belongs to the parent's owner.
-      const parent = await this.identities.resolveWriter(parentId);
-      this.identities.assertOwnership(parent, identity, parentId);
-    }
+    const parent = parentId && !given ? await this.identities?.resolve(parentId) : undefined;
+    const identity = given ?? (await this.identities?.resolve(id, parent)) ?? this.#codec.identity;
+    if (parentId && parent && identity && !seed.parent_session_id)
+      this.identities?.assertOwnership(parent, identity, parentId);
     let records: DshEvent[] = seed.records ?? [];
     if (seed.parent_session_id !== undefined) {
       // DSH 0.4 fork contract: this process's open parent writer stores its
@@ -293,7 +281,7 @@ export class SessionJournal {
       signal?.throwIfAborted();
       let source: SessionHead;
       try {
-        source = await this.head(seed.parent_session_id, signal, { connection });
+        source = await this.head(seed.parent_session_id, signal, { connection, identity: parent });
       } catch (error) {
         // A missing parent is a not-found pointing at the parent; only a
         // parent that exists with fewer than `endSeq` stored events refuses
@@ -419,7 +407,7 @@ export class SessionJournal {
 
   async open(id: string, signal?: AbortSignal): Promise<AppendQueue> {
     const connection = this.captureConnection();
-    const identity = await this.#resolveWriterIdentity(id);
+    const identity = await this.identities?.resolve(id) ?? this.#codec.identity;
     const session = await this.head(id, signal, { identity, connection });
     harnessMetadata(session);
     return new AppendQueue(this, id, session, identity, connection);
@@ -708,10 +696,8 @@ export class SessionJournal {
     }
     // Check the session owner before even probing the message count.
     if (this.identities) {
-      const owner = history?.identity ?? identity ?? (await this.identities.resolveWriter(id));
+      const owner = history?.identity ?? identity ?? (await this.identities.resolve(id));
       this.identities.assertOwnership(session, owner, id);
-      if (history && !(await this.identities.confirmBinding(id, history.identity)))
-        throw new SessionHistoryUnavailableError();
     }
     const { total, items } = await this.listMessages(
       id, probeOffset, 1, signal, verifyAccess, connection,
@@ -746,10 +732,7 @@ export class SessionJournal {
     if (session.id !== id) throw new Error('Session snapshot belongs to a different session');
     harnessMetadata(session);
     const end = length === undefined ? session.next_seq : Math.min(session.next_seq, offset + length);
-    const owner = {
-      actorId: session.actor_id ?? session.actorId,
-      assistantId: session.assistant_id ?? session.assistantId,
-    };
+    const owner = history?.identity ?? sessionOwner(session) ?? {};
     const rows: DecodedJournalEvent[] = [];
     while (offset < end) {
       const limit = Math.min(MESSAGE_LIMIT, end - offset);
@@ -766,7 +749,7 @@ export class SessionJournal {
           )) throw new SessionHistoryUnavailableError();
           if (row.actor_id !== undefined || row.assistant_id !== undefined ||
               row.actorId !== undefined || row.assistantId !== undefined)
-            this.identities?.assertOwnership(row, history?.identity ?? owner, id);
+            this.identities?.assertOwnership(row, owner, id);
         }
       }
       const receipt = { count: items.length, messages: items };
@@ -873,7 +856,7 @@ export class SessionJournal {
     const connection = this.#store.captureConnection?.();
     const source = await this.head(id, undefined, { connection });
     const format = harnessMetadata(source);
-    const identity = await this.#resolveWriterIdentity(target, id);
+    const identity = await this.identities?.resolve(target, sessionOwner(source)) ?? this.#codec.identity;
     if (identity) this.identities?.assertOwnership(source, identity, id);
     const records = await this.records(id, 0, undefined, undefined, source, connection);
     return this.create(

@@ -110,7 +110,7 @@ type WindowOutcome =
  * Read one window of one session through the mounted persistence service.
  *
  * The read is guarded end-to-end by the history access (stored owner, cwd,
- * Space, format, live binding) and pinned to the connection captured when the
+ * Space, format) and pinned to the connection captured when the
  * call started. The window never reaches into a fork's inherited prefix: the
  * floor is the child's own first event, and an offset inside the prefix is
  * transparently clamped up to it. The handle is closed even if cancellation

@@ -184,11 +184,6 @@ async function check(
   }
   // A provider without a loaded identity can save for restart only.
   if (!client || !access || !owners.size) return;
-  try {
-    await access.confirm();
-  } catch {
-    return 'activeDenied';
-  }
   if (!access.stable()) return 'busy';
   // The host credential store may ignore abort and settle this check after
   // the route deadline already answered. The last lookups are the only
